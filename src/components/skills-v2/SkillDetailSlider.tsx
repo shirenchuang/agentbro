@@ -14,6 +14,7 @@ import { isMarkdownPath } from './filePreview'
 import { extractSkillDescription as extractFrontmatterDescription, stripSkillFrontmatter as stripFrontmatter } from './frontmatter'
 import { MarkdownContent } from './MarkdownContent'
 import { writeClipboardText } from './clipboard'
+import { SkillPathButton } from './SkillPathButton'
 
 type DetailTab = 'overview' | 'files' | 'agents' | 'source'
 type FileViewMode = 'preview' | 'source'
@@ -362,9 +363,9 @@ export function SkillDetailSlider({
                 分发
               </button>
             )}
-            <button className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(summary.centerPath)}>
+            <SkillPathButton path={summary.centerPath} className="sm2__btn sm2__btn--ghost">
               打开目录
-            </button>
+            </SkillPathButton>
             {!readOnly && onDelete && (
               <button className="sm2__btn sm2__btn--danger" onClick={() => onDelete(summary.id)}>
                 删除
@@ -869,9 +870,9 @@ function AgentsTab({
                   )}
                 </div>
                 <div className="sm2__agent-target-actions-tail">
-                  <button className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(target.targetPath)}>
+                  <SkillPathButton path={target.targetPath} className="sm2__btn sm2__btn--ghost">
                     {t('skills.actions.open', { defaultValue: 'Open' })}
-                  </button>
+                  </SkillPathButton>
                   <button className="sm2__btn sm2__btn--danger-ghost" disabled={batchDeleteMode} onClick={() => onDeleteTarget(target.id)}>
                     删除分发
                   </button>

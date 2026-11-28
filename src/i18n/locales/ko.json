@@ -700,6 +700,9 @@
     "dismiss": "닫기"
   },
   "skills": {
+    "pathCopied": "경로를 복사했습니다.",
+    "pathCopyFailed": "경로를 복사할 수 없습니다. {{error}}",
+    "pathActionFailed": "경로를 열거나 표시할 수 없습니다. {{error}}",
     "projectLibrary": {
       "remove": "프로젝트 제거",
       "removeTitle": "{{name}} 프로젝트를 제거할까요?",
@@ -1407,6 +1410,7 @@
         "latestVersion": "최신 버전",
         "notDetected": "감지되지 않음",
         "localResources": "로컬 리소스",
+        "remoteResources": "원격 리소스",
         "resourceCount": "{{count}}개",
         "emptyTitle": "로컬 리소스가 감지되지 않음",
         "emptyDescription": "이 Agent를 설치하거나 다시 스캔하면 폴더와 설정 파일이 여기에 표시됩니다.",
@@ -1428,7 +1432,7 @@
         },
         "notices": {
           "directoryOpened": "“{{name}}”을(를) 열었습니다",
-          "resourceLocated": "Finder에서 “{{name}}”을(를) 표시했습니다"
+          "resourceLocated": "파일 관리자에서 “{{name}}”을(를) 표시했습니다"
         },
         "editor": {
           "title": "{{name}} 편집",

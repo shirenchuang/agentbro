@@ -740,6 +740,9 @@
     "dismiss": "关闭"
   },
   "skills": {
+    "pathCopied": "已复制路径。",
+    "pathCopyFailed": "无法复制路径。{{error}}",
+    "pathActionFailed": "无法打开或定位此路径。{{error}}",
     "projectLibrary": {
       "remove": "移除项目",
       "removeTitle": "移除「{{name}}」？",
@@ -1447,6 +1450,7 @@
         "latestVersion": "最新版本",
         "notDetected": "未检测到",
         "localResources": "本地资源",
+        "remoteResources": "远程资源",
         "resourceCount": "{{count}} 项",
         "emptyTitle": "未检测到本地资源",
         "emptyDescription": "安装或重新扫描此 Agent 后，目录和配置文件会显示在这里。",
@@ -1468,7 +1472,7 @@
         },
         "notices": {
           "directoryOpened": "已打开「{{name}}」",
-          "resourceLocated": "已在 Finder 中定位「{{name}}」"
+          "resourceLocated": "已在文件管理器中定位「{{name}}」"
         },
         "editor": {
           "title": "编辑{{name}}",

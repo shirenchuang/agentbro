@@ -13,17 +13,10 @@ import { ProjectImportPanel } from './ProjectImportPanel'
 import { ProjectPathDialog } from './ProjectPathDialog'
 import { ProjectRemoveDialog } from './ProjectRemoveDialog'
 import { ProjectSkillLockPanel } from './ProjectSkillLockPanel'
+import { SkillPathButton } from './SkillPathButton'
 import { writeClipboardText } from './clipboard'
 
 type ProjectTab = 'overview' | 'skills' | 'mcp' | 'plugins' | 'instructions' | 'config' | 'conversations'
-
-function runProjectPathAction(action: () => Promise<void>) {
-  const view = captureProjectView(useSkillStoreV2.getState().selectedProjectId)
-  if (!view.isSelected()) return
-  void action().catch((error: unknown) => {
-    if (view.isSelected()) useSkillStoreV2.getState().setError(String(error))
-  })
-}
 
 function projectButtons(container: HTMLElement | null): HTMLButtonElement[] {
   return [...(container?.querySelectorAll<HTMLButtonElement>('button[data-project-id]') ?? [])]
@@ -369,7 +362,7 @@ function ProjectDetailView({
           >
             <span aria-hidden="true">{pinned ? '★ ' : '☆ '}</span>{t(pinned ? 'skills.projectLibrary.favorited' : 'skills.projectLibrary.favorite')}
           </button>
-          <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => runProjectPathAction(() => skillApiV2.openPath(detail.rootPath))}>打开</button>
+          {local && <SkillPathButton path={detail.rootPath} disabled={projectDetailLoading}>打开</SkillPathButton>}
           <button type="button" className="sm2__btn" aria-disabled={copying || undefined} onClick={() => void copyDirectory()}>{t('skills.projectPath.copy')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading || scanning} onClick={() => void scanProject()}>{scanning ? t('skills.projectActivity.scanning') : t('skills.projectActivity.scan')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => setEditingPath(true)}>{t('skills.projectPath.change')}</button>
@@ -623,7 +616,7 @@ function ProjectSkills({ projectId, agents }: { projectId: string; agents: Proje
             {skill.description && <p>{skill.description}</p>}
             <code>{skill.path}</code>
             <div className="sm2__btn-row">
-              <button className="sm2__btn" onClick={() => runProjectPathAction(() => skillApiV2.revealPath(skill.path))}>定位</button>
+              <SkillPathButton path={skill.path} action="reveal">定位</SkillPathButton>
               <button className="sm2__btn sm2__btn--primary" disabled={importing === importKey} onClick={() => importSkill(agent, skill)}>
                 {importing === importKey ? '导入中…' : skill.status === 'centerDiff' ? '更新中心库' : '导入中心库'}
               </button>
@@ -689,7 +682,7 @@ function ProjectInstructions({ detail, agentFilter }: { detail: ProjectDetail; a
             <span>{file.bytes ? `${Math.round(file.bytes / 1024)} KB` : '已检测'}</span>
             <code>{file.path}</code>
           </div>
-          <button className="sm2__btn" onClick={() => runProjectPathAction(() => skillApiV2.openPath(file.path))}>打开</button>
+          <SkillPathButton path={file.path}>打开</SkillPathButton>
         </div>
       ))}
     </div>
@@ -714,7 +707,7 @@ function ProjectConfig({ agents }: { agents: ProjectAgentDetail[] }) {
             <span>{agent.displayName}</span>
             <code>{path}</code>
           </div>
-            <button className="sm2__btn" onClick={() => runProjectPathAction(() => skillApiV2.revealPath(path))}>定位</button>
+          <SkillPathButton path={path} action="reveal">定位</SkillPathButton>
         </div>
       ))}
     </div>

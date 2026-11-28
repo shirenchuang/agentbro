@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, waitFor, act, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { AgentIconBadge } from '../components/skills-v2/AgentIconBadge'
+import * as clipboard from '../components/skills-v2/clipboard'
 import { useSkillStoreV2 } from '../stores/skillStoreV2'
 import { useSessionStore } from '../stores/sessionStore'
 import { skillApiV2 } from '../services/skillApiV2'
@@ -1386,6 +1387,8 @@ describe('Agent sync local agent chips', () => {
   beforeEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    useRuntimeEnvironmentStore.getState().selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
+    useSkillStoreV2.setState({ runtimeEnvironmentId: LOCAL_RUNTIME_ENVIRONMENT_ID })
   })
 
   it('shows a task-focused pending inbox by default and hides managed skills', async () => {
@@ -7376,6 +7379,49 @@ describe('Skill detail slider + agent page render without crashing', () => {
 
     fireEvent.click(within(configRow as HTMLElement).getByRole('button', { name: '定位' }))
     await waitFor(() => expect(revealPath).toHaveBeenCalledWith('/c/config.json'))
+  })
+
+  it('copies SSH resource paths, opens web links locally, and discards an earlier host error', async () => {
+    const remote = {
+      ...agentDetail,
+      configPath: '/srv/Agent data/配置.json',
+      mcpConfigPath: 'https://example.com/mcp',
+    }
+    let failLocalReveal!: (error: Error) => void
+    const reveal = vi.spyOn(skillApiV2, 'revealPath').mockReturnValueOnce(new Promise((_, reject) => {
+      failLocalReveal = reject
+    }))
+    const copy = vi.spyOn(clipboard, 'writeClipboardText').mockResolvedValue()
+    const openPath = vi.spyOn(skillApiV2, 'openPath').mockResolvedValue()
+    vi.spyOn(agentApi, 'refresh').mockResolvedValue([makeProgram()])
+    vi.spyOn(skillApiV2, 'getAgentDetail').mockImplementation(async () =>
+      useRuntimeEnvironmentStore.getState().selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID ? agentDetail : remote)
+    const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
+    render(<AgentManagementPage />)
+    fireEvent.click(screen.getByText('路径与设置'))
+    const localRow = screen.getByText('/c/config.json').closest('.sm2__config-resource') as HTMLElement
+    fireEvent.click(within(localRow).getByRole('button', { name: '定位' }))
+    expect(reveal).toHaveBeenCalledExactlyOnceWith('/c/config.json')
+
+    await act(async () => {
+      useRuntimeEnvironmentStore.getState().selectEnvironment('remote-runtime')
+      useSkillStoreV2.setState({ runtimeEnvironmentId: 'remote-runtime', selectedAgentDetail: remote })
+      failLocalReveal(new Error('Previous host reveal failure'))
+    })
+    fireEvent.click(screen.getByText('路径与设置'))
+    expect(await screen.findByText('远程资源')).toBeInTheDocument()
+    expect(screen.queryByText(/Previous host reveal failure/)).not.toBeInTheDocument()
+    const remoteRow = screen.getByText(remote.configPath).closest('.sm2__config-resource') as HTMLElement
+    fireEvent.click(within(remoteRow).getByRole('button', { name: '复制路径' }))
+    expect(await within(remoteRow).findByRole('status')).toHaveTextContent('已复制路径。')
+    expect(copy).toHaveBeenCalledExactlyOnceWith(remote.configPath)
+    expect(openPath).not.toHaveBeenCalled()
+    expect(reveal).toHaveBeenCalledTimes(1)
+
+    const linkRow = screen.getByText(remote.mcpConfigPath).closest('.sm2__config-resource') as HTMLElement
+    fireEvent.click(within(linkRow).getByRole('button', { name: '打开链接' }))
+    expect(openPath).toHaveBeenCalledExactlyOnceWith(remote.mcpConfigPath, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(copy).toHaveBeenCalledTimes(1)
   })
 
   it('keeps Agent config edits typed during a save and saves them with the new revision', async () => {

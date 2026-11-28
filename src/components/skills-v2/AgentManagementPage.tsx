@@ -22,6 +22,7 @@ import { PluginManagementTab } from './PluginManagementTab'
 import { RemoteAgentHooksTab } from './RemoteAgentHooksTab'
 import { RemoteSourcePicker } from './RemoteSourcePicker'
 import { SkillDetailSlider, type SkillDetailFallback } from './SkillDetailSlider'
+import { SkillPathButton, type SkillPathAction } from './SkillPathButton'
 import { distributionBlockerReason, isAdoptOptionUnavailableError, skillErrorMessage, skillModeLabel, skillSourceTypeLabel, skillStatusLabel, targetClaimLabel, unmanagedReasonLabel } from './skillLabels'
 import { buildAgentUsageScores, readStoredAgentOrder, sortAgentSummaries } from '../../utils/agentOrdering'
 import { isAgentProgramInstalled } from '../../utils/agentPrograms'
@@ -3300,9 +3301,9 @@ function PackApplyConflictDialog({
                   {blocker.existingPath && (
                     <div className="sm2-distribute__path-row" style={{ marginTop: 8 }}>
                       <code>{blocker.existingPath}</code>
-                      <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(blocker.existingPath!)}>
+                      <SkillPathButton path={blocker.existingPath} className="sm2__btn sm2__btn--ghost">
                         打开
-                      </button>
+                      </SkillPathButton>
                     </div>
                   )}
                   <div className="sm2-agent-install__decision-row">
@@ -4522,14 +4523,14 @@ function LocalHooksTab({ detail, scope, disabled, runHookMutation }: {
         </div>
         <div className="sm2__btn-row sm2__hook-actions">
           {hook.configPath && (
-            <button className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled} onClick={() => skillApiV2.openPath(hook.configPath!)}>
+            <SkillPathButton path={hook.configPath} className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled}>
               打开配置
-            </button>
+            </SkillPathButton>
           )}
           {hook.configDir && (
-            <button className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled} onClick={() => skillApiV2.openPath(hook.configDir!)}>
+            <SkillPathButton path={hook.configDir} className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled}>
               打开目录
-            </button>
+            </SkillPathButton>
           )}
           {hook.installed && (
             <ActionButton className="sm2__btn sm2__btn--danger" disabled={actionsDisabled} busy={busy === 'uninstall'} busyLabel="正在卸载" onClick={uninstall}>卸载 Hook</ActionButton>
@@ -4546,9 +4547,9 @@ function LocalHooksTab({ detail, scope, disabled, runHookMutation }: {
           <div className="sm2__panel-head">
             <h3>桥接命令</h3>
             {hook.bridgePath && (
-              <button className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled} onClick={() => skillApiV2.openPath(hook.bridgePath!)}>
+              <SkillPathButton path={hook.bridgePath} className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled}>
                 打开脚本
-              </button>
+              </SkillPathButton>
             )}
           </div>
           {hook.bridgeCommand && <code>{hook.bridgeCommand}</code>}
@@ -4695,7 +4696,6 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
   const skillsDir = detail.skillsDir ?? program?.skillsDir ?? null
   const [editorTarget, setEditorTarget] = useState<{ resource: ConfigResource; scope: AgentSkillScope } | null>(null)
   const activeEditor = editorTarget && isCurrentAgentSkillScope(editorTarget.scope) ? editorTarget : null
-  const [actionError, setActionError] = useState<string | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
   const resources = useMemo(() => {
     const candidates: Array<Omit<ConfigResource, 'value' | 'editable'> & { value: string | null; editable?: boolean }> = [
@@ -4761,27 +4761,6 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
     t,
   ])
 
-  const runResourceAction = async (action: () => Promise<void>, notice: string) => {
-    if (!isCurrentAgentSkillScope(scope)) return
-    setActionError(null)
-    setActionNotice(null)
-    try {
-      await action()
-      if (isCurrentAgentSkillScope(scope)) setActionNotice(notice)
-    } catch (error) {
-      if (isCurrentAgentSkillScope(scope)) setActionError(skillErrorMessage(t, error))
-    }
-  }
-
-  const openResource = (resource: ConfigResource) => runResourceAction(
-    () => resource.kind === 'directory' || resource.kind === 'link'
-      ? skillApiV2.openPath(resource.value)
-      : skillApiV2.revealPath(resource.value),
-    resource.kind === 'directory'
-      ? t('skills.agentManagement.pathSettings.notices.directoryOpened', { name: resource.label })
-      : t('skills.agentManagement.pathSettings.notices.resourceLocated', { name: resource.label }),
-  )
-
   return (
     <>
       <section className="sm2__panel sm2__config-panel">
@@ -4806,7 +4785,7 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
           </div>
         </div>
         <div className="sm2__config-resource-heading">
-          <strong>{t('skills.agentManagement.pathSettings.localResources')}</strong>
+          <strong>{t(environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID ? 'skills.agentManagement.pathSettings.localResources' : 'skills.agentManagement.pathSettings.remoteResources')}</strong>
           <span>{t('skills.agentManagement.pathSettings.resourceCount', { count: resources.length })}</span>
         </div>
         <div className="sm2__config-resource-list">
@@ -4816,60 +4795,60 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
               <span>{t('skills.agentManagement.pathSettings.emptyDescription')}</span>
             </div>
           )}
-          {resources.map((resource) => (
-            <div key={resource.id} className="sm2__config-resource">
-              <span className="sm2__config-resource-type">{configResourceBadge(resource)}</span>
-              <div className="sm2__config-resource-main">
-                <strong>{resource.label}</strong>
-                <code title={resource.value}>{resource.value}</code>
-              </div>
-              <div className="sm2__config-resource-actions">
-                {resource.editable && (
-                  <button
-                    type="button"
-                    className="sm2__btn sm2__btn--primary sm2__config-resource-primary"
-                    onClick={() => {
-                      if (!isCurrentAgentSkillScope(scope)) return
-                      setActionError(null)
-                      setEditorTarget({ resource, scope })
-                    }}
+          {resources.map((resource) => {
+            const action: SkillPathAction = resource.kind === 'link' ? 'link' : resource.kind === 'directory' ? 'open' : 'reveal'
+            const actionLabel = action === 'open'
+              ? 'skills.agentManagement.pathSettings.actions.openDirectory'
+              : action === 'link'
+                ? 'skills.agentManagement.pathSettings.actions.openLink'
+                : 'skills.agentManagement.pathSettings.actions.reveal'
+            const successMessage = t(action === 'reveal'
+              ? 'skills.agentManagement.pathSettings.notices.resourceLocated'
+              : 'skills.agentManagement.pathSettings.notices.directoryOpened', { name: resource.label })
+            return (
+              <div key={resource.id} className="sm2__config-resource">
+                <span className="sm2__config-resource-type">{configResourceBadge(resource)}</span>
+                <div className="sm2__config-resource-main">
+                  <strong>{resource.label}</strong>
+                  <code title={resource.value}>{resource.value}</code>
+                </div>
+                <div className="sm2__config-resource-actions">
+                  {resource.editable && (
+                    <button
+                      type="button"
+                      className="sm2__btn sm2__btn--primary sm2__config-resource-primary"
+                      onClick={() => {
+                        if (!isCurrentAgentSkillScope(scope)) return
+                        setActionNotice(null)
+                        setEditorTarget({ resource, scope })
+                      }}
+                    >
+                      {t('skills.agentManagement.pathSettings.actions.edit')}
+                    </button>
+                  )}
+                  <SkillPathButton
+                    key={`${detail.id}:${agentSelectionRevision}:${resource.id}`}
+                    path={resource.value}
+                    action={action}
+                    className="sm2__btn sm2__btn--ghost"
+                    disabled={!isCurrentAgentSkillScope(scope)}
+                    successMessage={successMessage}
                   >
-                    {t('skills.agentManagement.pathSettings.actions.edit')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="sm2__btn sm2__btn--ghost"
-                  onClick={() => void openResource(resource)}
-                >
-                  {resource.kind === 'directory'
-                    ? t('skills.agentManagement.pathSettings.actions.openDirectory')
-                    : resource.kind === 'link'
-                      ? t('skills.agentManagement.pathSettings.actions.openLink')
-                      : t('skills.agentManagement.pathSettings.actions.reveal')}
-                </button>
+                    {t(actionLabel)}
+                  </SkillPathButton>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
-        {(actionError || actionNotice) && (
-          <div
-            className={`sm2__config-action-status${actionError ? ' sm2__config-action-status--error' : ''}`}
-            role={actionError ? 'alert' : 'status'}
-          >
-            {actionError || actionNotice}
-          </div>
-        )}
+        {actionNotice && <div className="sm2__config-action-status" role="status">{actionNotice}</div>}
       </section>
       {activeEditor && (
         <ConfigFileEditorDialog
           scope={activeEditor.scope}
           resource={activeEditor.resource}
           onClose={() => setEditorTarget(null)}
-          onSaved={() => {
-            setActionError(null)
-            setActionNotice(t('skills.agentManagement.pathSettings.editor.saved'))
-          }}
+          onSaved={() => setActionNotice(t('skills.agentManagement.pathSettings.editor.saved'))}
         />
       )}
     </>
