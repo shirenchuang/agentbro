@@ -23,6 +23,17 @@ async function invoke<T>(
   })
 }
 
+function invokeNativePath(
+  command: 'open_skill_path' | 'reveal_skill_path',
+  path: string,
+  environmentId = useRuntimeEnvironmentStore.getState().selectedEnvironmentId,
+): Promise<void> {
+  if (environmentId !== LOCAL_RUNTIME_ENVIRONMENT_ID) {
+    return Promise.reject(new Error('This path belongs to an SSH host. Use Copy path to access it.'))
+  }
+  return isTauriRuntime() ? invoke<void>(command, { path }, environmentId) : Promise.resolve()
+}
+
 // ── Skill Manager v2 DTO types ────────────────────────────────────
 
 export interface SkillManagerMetrics {
@@ -1757,8 +1768,8 @@ export const skillApiV2 = {
   executeSafeFixes: () => (isTauriRuntime() ? invoke<number>('execute_safe_fixes') : Promise.resolve(0)),
 
   exportSnapshot: () => (isTauriRuntime() ? invoke<string>('skill_manager_export_snapshot') : Promise.resolve('')),
-  openPath: (path: string) => (isTauriRuntime() ? invoke<void>('open_skill_path', { path }) : Promise.resolve()),
-  revealPath: (path: string) => (isTauriRuntime() ? invoke<void>('reveal_skill_path', { path }) : Promise.resolve()),
+  openPath: (path: string, environmentId?: string) => invokeNativePath('open_skill_path', path, environmentId),
+  revealPath: (path: string) => invokeNativePath('reveal_skill_path', path),
   searchMarketplaceSkills: (registryId?: string | null, query?: string | null, board?: string | null) =>
     isTauriRuntime()
       ? invoke<MarketplaceSkill[]>('search_marketplace_skills', { registryId: registryId ?? null, query: query ?? null, board: board ?? null })

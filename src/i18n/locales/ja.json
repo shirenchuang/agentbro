@@ -700,6 +700,9 @@
     "dismiss": "閉じる"
   },
   "skills": {
+    "pathCopied": "パスをコピーしました。",
+    "pathCopyFailed": "パスをコピーできませんでした。{{error}}",
+    "pathActionFailed": "パスを開くか表示できませんでした。{{error}}",
     "projectLibrary": {
       "remove": "プロジェクトを削除",
       "removeTitle": "「{{name}}」を削除しますか？",
@@ -1407,6 +1410,7 @@
         "latestVersion": "最新バージョン",
         "notDetected": "未検出",
         "localResources": "ローカルリソース",
+        "remoteResources": "リモートリソース",
         "resourceCount": "{{count}} 件",
         "emptyTitle": "ローカルリソースが見つかりません",
         "emptyDescription": "この Agent をインストールまたは再スキャンすると、フォルダと設定ファイルが表示されます。",
@@ -1428,7 +1432,7 @@
         },
         "notices": {
           "directoryOpened": "「{{name}}」を開きました",
-          "resourceLocated": "Finder で「{{name}}」を表示しました"
+          "resourceLocated": "ファイルマネージャーで「{{name}}」を表示しました"
         },
         "editor": {
           "title": "{{name}}を編集",

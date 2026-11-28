@@ -699,6 +699,9 @@
     "dismiss": "Dismiss"
   },
   "skills": {
+    "pathCopied": "Path copied.",
+    "pathCopyFailed": "Could not copy the path. {{error}}",
+    "pathActionFailed": "Could not open or reveal the path. {{error}}",
     "projectLibrary": {
       "remove": "Remove project",
       "removeTitle": "Remove {{name}}?",
@@ -1406,6 +1409,7 @@
         "latestVersion": "Latest version",
         "notDetected": "Not detected",
         "localResources": "Local resources",
+        "remoteResources": "Remote resources",
         "resourceCount": "{{count}} items",
         "emptyTitle": "No local resources detected",
         "emptyDescription": "Install or rescan this Agent to discover its folders and configuration files.",
@@ -1427,7 +1431,7 @@
         },
         "notices": {
           "directoryOpened": "Opened “{{name}}”",
-          "resourceLocated": "Revealed “{{name}}” in Finder"
+          "resourceLocated": "Revealed “{{name}}” in the file manager"
         },
         "editor": {
           "title": "Edit {{name}}",

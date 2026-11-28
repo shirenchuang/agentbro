@@ -594,6 +594,9 @@
     "dismiss": "Kapat"
   },
   "skills": {
+    "pathCopied": "Yol kopyalandı.",
+    "pathCopyFailed": "Yol kopyalanamadı. {{error}}",
+    "pathActionFailed": "Yol açılamadı veya gösterilemedi. {{error}}",
     "projectLibrary": {
       "remove": "Projeyi kaldır",
       "removeTitle": "{{name}} kaldırılsın mı?",
@@ -1255,6 +1258,7 @@
         "latestVersion": "En son sürüm",
         "notDetected": "Algılanmadı",
         "localResources": "Yerel kaynaklar",
+        "remoteResources": "Uzak kaynaklar",
         "resourceCount": "{{count}} öğe",
         "emptyTitle": "Yerel kaynak algılanmadı",
         "emptyDescription": "Klasörleri ve yapılandırma dosyalarını bulmak için bu Agent'ı kurun veya yeniden tarayın.",
@@ -1276,7 +1280,7 @@
         },
         "notices": {
           "directoryOpened": "“{{name}}” açıldı",
-          "resourceLocated": "“{{name}}” Finder'da gösterildi"
+          "resourceLocated": "“{{name}}” dosya yöneticisinde gösterildi"
         },
         "editor": {
           "title": "{{name}} düzenle",

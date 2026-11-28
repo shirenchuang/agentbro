@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import { skillApiV2 } from '../../services/skillApiV2'
+import { SkillPathButton } from './SkillPathButton'
 import type { ConflictBlocker, DistributionPreview, AgentSummary, SkillSummary } from '../../services/skillApiV2'
 import { PreviewDialog } from './PreviewDialog'
 import { AgentIconBadge } from './AgentIconBadge'
@@ -375,9 +376,9 @@ export function DistributeDialog({
                 <div className="sm2-distribute__path-row">
                   <code>{b.existingPath}</code>
                   {pathKind && <span className="sm2__tag sm2__tag--unmanaged">{pathKind}</span>}
-                  <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(b.existingPath!)}>
+                  <SkillPathButton path={b.existingPath} className="sm2__btn sm2__btn--ghost">
                     {t('skills.actions.openFolder', { defaultValue: 'Open Folder' })}
-                  </button>
+                  </SkillPathButton>
                 </div>
               )}
               {b.resolvedExistingPath && (

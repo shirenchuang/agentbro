@@ -591,6 +591,39 @@ describe('ProjectManagementPage', () => {
     expect(await screen.findByText(/Project path no longer exists/)).toBeInTheDocument()
   })
 
+  it('copies a remote instruction path and exposes one root path action', async () => {
+    await i18n.changeLanguage('en')
+    const rootPath = '/srv/workspaces/Team project'
+    const path = rootPath + '/AGENTS.md'
+    const project = { ...makeProject(), rootPath, instructions: [{ ...makeProject().instructions[0], path }] }
+    useRuntimeEnvironmentStore.getState().selectEnvironment('other-machine')
+    useSkillStoreV2.setState({ runtimeEnvironmentId: 'other-machine', projects: [project] })
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([project])
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(project)
+    const launch = vi.spyOn(skillApiV2, 'openPath')
+    const copy = vi.spyOn(clipboard, 'writeClipboardText').mockResolvedValue()
+    render(<ProjectManagementPage />)
+
+    expect(await screen.findByRole('button', { name: 'Copy path' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '打开' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '指令 (1)' }))
+    const row = screen.getByText(path).closest('.sm2__project-object-row')
+    expect(row).not.toBeNull()
+    fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Copy path' }))
+
+    expect(await within(row as HTMLElement).findByRole('status')).toHaveTextContent('Path copied.')
+    expect(copy).toHaveBeenCalledExactlyOnceWith(path)
+    expect(launch).not.toHaveBeenCalled()
+  })
+
+  it('refuses desktop path commands for an SSH runtime', async () => {
+    vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
+    useRuntimeEnvironmentStore.getState().selectEnvironment('other-machine')
+    const path = '/srv/project/AGENTS.md'
+    await expect(skillApiV2.openPath(path)).rejects.toThrow('This path belongs to an SSH host.')
+    await expect(skillApiV2.revealPath(path)).rejects.toThrow('This path belongs to an SSH host.')
+  })
+
   it('shows recent scoped conversations and opens the selected original Codex thread', async () => {
     await i18n.changeLanguage('en')
     vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)

@@ -140,40 +140,40 @@ fn ensure_destination_not_inside_source(src: &Path, dst: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Open a path or URL in the OS-default app. Best-effort.
+/// Open a path or URL in the OS-default app.
 pub fn open_path(target: &str) -> Result<(), String> {
-    let target = target.trim();
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("open: target path is empty".to_string());
+    }
+    let target = if is_url(trimmed) { trimmed } else { target };
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(expand_tilde(target));
-        c
-    };
+    {
+        macos_path_action(&expand_tilde(target), false)
+    }
     #[cfg(target_os = "windows")]
     {
-        return open_path_windows(target);
+        open_path_windows(target)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(expand_tilde(target));
-        c
-    };
-    #[cfg(not(target_os = "windows"))]
-    cmd.spawn().map(|_| ()).map_err(|e| format!("open: {}", e))
+    {
+        std::process::Command::new("xdg-open")
+            .arg(expand_tilde(target))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("open: {error}"))
+    }
 }
 
 /// Reveal a path in the file manager without resolving symlinks to their destination.
 pub fn reveal_path(target: &str) -> Result<(), String> {
+    if target.trim().is_empty() {
+        return Err("reveal: target path is empty".to_string());
+    }
     let target = expand_tilde(target);
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("reveal: {}", e))
+        macos_path_action(&target, true)
     }
     #[cfg(target_os = "windows")]
     {
@@ -185,12 +185,32 @@ pub fn reveal_path(target: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_path_action(path: &Path, reveal: bool) -> Result<(), String> {
+    let action = if reveal { "reveal" } else { "open" };
+    let mut command = std::process::Command::new("/usr/bin/open");
+    if reveal {
+        command.arg("-R");
+    }
+    let output = command
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|error| format!("{action} {}: {error}", path.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!("{action} {}: {}", path.display(), output.status))
+    } else {
+        Err(detail.to_owned())
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn open_path_windows(target: &str) -> Result<(), String> {
-    if target.is_empty() {
-        return Err("open: target path is empty".to_string());
-    }
-
     if is_url(target) {
         return std::process::Command::new("rundll32.exe")
             .args(["url.dll,FileProtocolHandler", target])
@@ -362,7 +382,6 @@ mod windows_shell {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn is_url(target: &str) -> bool {
     target.starts_with("http://")
         || target.starts_with("https://")

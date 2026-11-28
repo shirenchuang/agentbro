@@ -90,6 +90,20 @@ mod tests {
     use super::*;
     use crate::skills::installer::TempInstallDir;
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn project_path_actions_report_missing_unicode_path() {
+        use crate::skills::v2::fsutil::{open_path, reveal_path};
+
+        let fixture = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let missing = fixture.path().join("Missing 项目");
+        let path = missing.to_str().unwrap();
+        for action in [open_path, reveal_path] {
+            let error = action(path).unwrap_err();
+            assert!(error.contains("Missing 项目"), "{error}");
+        }
+    }
+
     #[test]
     fn project_favorites_preserve_scan_metadata_and_list_detected_agents() {
         let fixture = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();

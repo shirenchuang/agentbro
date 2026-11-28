@@ -522,6 +522,31 @@
 
 .sm2__btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 
+.sm2__path-action {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sm2__path-action > button[aria-busy='true'] {
+  cursor: progress;
+  opacity: 0.65;
+}
+
+.sm2__path-action-feedback {
+  color: var(--text-secondary, #64748b);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sm2__path-action-feedback--error {
+  color: var(--error, #dc2626);
+}
+
 .sm2__view-toggle {
   display: inline-flex;
   border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
