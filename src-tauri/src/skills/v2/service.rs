@@ -1620,6 +1620,21 @@ impl Service {
         })
     }
 
+    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<(), String> {
+        self.db.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET pinned = ?2 WHERE id = ?1",
+                    params![project_id, pinned],
+                )
+                .map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(format!("Project not found: {project_id}"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn get_project_detail(&self, project_id: &str) -> Result<ProjectDetail, String> {
         let row = self
             .project_row(project_id)?
@@ -1725,7 +1740,7 @@ impl Service {
         self.db.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, name, root_path, created_at, updated_at, last_scanned_at
+                    "SELECT id, name, root_path, created_at, updated_at, last_scanned_at, pinned
                      FROM projects ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1738,6 +1753,7 @@ impl Service {
                         created_at: r.get(3)?,
                         updated_at: r.get(4)?,
                         last_scanned_at: r.get(5)?,
+                        pinned: r.get(6)?,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -1752,7 +1768,7 @@ impl Service {
     fn project_row(&self, project_id: &str) -> Result<Option<ProjectRow>, String> {
         self.db.with_conn(|c| {
             c.query_row(
-                "SELECT id, name, root_path, created_at, updated_at, last_scanned_at
+                "SELECT id, name, root_path, created_at, updated_at, last_scanned_at, pinned
                  FROM projects WHERE id = ?1",
                 params![project_id],
                 |r| {
@@ -1763,6 +1779,7 @@ impl Service {
                         created_at: r.get(3)?,
                         updated_at: r.get(4)?,
                         last_scanned_at: r.get(5)?,
+                        pinned: r.get(6)?,
                     })
                 },
             )
@@ -1806,6 +1823,11 @@ impl Service {
             created_at: row.created_at.clone(),
             updated_at: row.updated_at.clone(),
             last_scanned_at: row.last_scanned_at.clone(),
+            pinned: row.pinned,
+            detected_agents: agents
+                .iter()
+                .map(|agent| (agent.agent_id.clone(), agent.display_name.clone()))
+                .collect(),
             detected_agent_count: agents.len(),
             skill_count,
             mcp_count,
@@ -6611,6 +6633,7 @@ struct ProjectRow {
     created_at: String,
     updated_at: String,
     last_scanned_at: Option<String>,
+    pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

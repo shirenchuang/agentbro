@@ -700,6 +700,14 @@
     "dismiss": "닫기"
   },
   "skills": {
+    "projectLibrary": {
+      "favorite": "즐겨찾기",
+      "favorited": "즐겨찾기에 추가됨",
+      "filterAgent": "에이전트로 프로젝트 필터링",
+      "allAgents": "모든 에이전트",
+      "search": "프로젝트 이름 또는 경로 검색",
+      "noResults": "일치하는 프로젝트가 없습니다"
+    },
     "projectPath": {
       "change": "프로젝트 폴더 변경",
       "save": "새 폴더 저장",

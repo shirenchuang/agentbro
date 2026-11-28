@@ -110,6 +110,8 @@ pub struct ProjectSummary {
     pub created_at: String,
     pub updated_at: String,
     pub last_scanned_at: Option<String>,
+    pub pinned: bool,
+    pub detected_agents: BTreeMap<String, String>,
     pub detected_agent_count: usize,
     pub skill_count: usize,
     pub mcp_count: usize,

@@ -4,7 +4,9 @@ import { captureProjectView, useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { skillApiV2 } from '../../services/skillApiV2'
 import type { ProjectAgentDetail, ProjectDetail, ProjectSkillItem } from '../../services/skillApiV2'
 import { isTauri } from '../../services/tauriApi'
+import { useRemoteServerStore } from '../../stores/remoteServerStore'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
+import { isWindowsPlatform } from '../../utils/platform'
 import { AgentIconBadge } from './AgentIconBadge'
 import { ProjectConversationMigration } from './ProjectConversationMigration'
 import { ProjectActivityPanel } from './ProjectActivityPanel'
@@ -25,47 +27,72 @@ function runProjectPathAction(action: () => Promise<void>) {
 export function ProjectManagementPage() {
   const { t } = useTranslation()
   const state = useSkillStoreV2()
+  const { selectedProjectId, selectProject } = state
   const environmentId = useRuntimeEnvironmentStore((value) => value.selectedEnvironmentId)
   const environmentRevision = useRuntimeEnvironmentStore((value) => value.selectionRevision)
+  const recent = useRuntimeEnvironmentStore((value) => value.recentProjects[environmentId])
+  const remoteHostName = useRemoteServerStore((value) => value.remoteHosts.find((host) => host.id === environmentId)?.name)
+  const hostName = environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID
+    ? t(isWindowsPlatform() ? 'skills.runtimeEnvironment.localWindowsName' : 'skills.runtimeEnvironment.localName')
+    : remoteHostName ?? t('skills.runtimeEnvironment.remoteMeta')
+  const sameHost = environmentId === state.runtimeEnvironmentId
   const [query, setQuery] = useState('')
+  const [listAgent, setListAgent] = useState('')
   const [tab, setTab] = useState<ProjectTab>('overview')
   const [agentFilter, setAgentFilter] = useState('all')
-  const [busy, setBusy] = useState(false)
+  const [refreshingRevision, setRefreshingRevision] = useState<number | null>(null)
+  const busy = refreshingRevision === environmentRevision
+
+  const orderedProjects = useMemo(() => {
+    if (!sameHost) return []
+    const order = new Map(recent?.map((id, index) => [id, index]))
+    const rank = (id: string) => order.get(id) ?? order.size
+    return [...state.projects].sort((a, b) => Number(b.pinned) - Number(a.pinned) || rank(a.id) - rank(b.id))
+  }, [state.projects, sameHost, recent])
 
   useEffect(() => {
-    if (state.initialized && !state.startupScanInFlight) void state.loadOverview()
-    state.loadProjects(true)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const current = useSkillStoreV2.getState()
+    if (current.initialized && !current.startupScanInFlight) void current.loadOverview()
+    void current.loadProjects(true)
   }, [])
 
   useEffect(() => {
-    if (state.selectedProjectId || state.projects.length === 0) return
-    state.selectProject(state.projects[0].id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.projects, state.selectedProjectId])
+    if (selectedProjectId || orderedProjects.length === 0) return
+    const registered = new Set(orderedProjects.map((project) => project.id))
+    const previous = recent?.find((id) => registered.has(id))
+    void selectProject(previous ?? orderedProjects[0].id)
+  }, [orderedProjects, recent, selectedProjectId, selectProject])
+
+  useEffect(() => {
+    setQuery('')
+    setListAgent('')
+  }, [environmentId])
 
   useEffect(() => {
     setTab('overview')
     setAgentFilter('all')
   }, [state.selectedProjectId])
 
-  const filteredProjects = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return state.projects
-    return state.projects.filter((project) =>
-      [project.name, project.rootPath].join(' ').toLowerCase().includes(q),
-    )
-  }, [query, state.projects])
+  const detectedAgents = useMemo(() => new Map(orderedProjects.flatMap((project) =>
+    Object.entries(project.detectedAgents),
+  )), [orderedProjects])
+  const activeListAgent = detectedAgents.has(listAgent) ? listAgent : ''
+  const search = query.trim().toLowerCase()
+  const filteredProjects = orderedProjects.filter((project) =>
+    (!activeListAgent || Object.hasOwn(project.detectedAgents, activeListAgent))
+    && (!search || project.name.toLowerCase().includes(search) || project.rootPath.toLowerCase().includes(search)),
+  )
 
-  const detail = environmentId === state.runtimeEnvironmentId && state.selectedProjectDetail?.id === state.selectedProjectId ? state.selectedProjectDetail : null
+  const detail = sameHost && state.selectedProjectDetail?.id === state.selectedProjectId ? state.selectedProjectDetail : null
+  const pinned = detail ? state.projects.find((project) => project.id === detail.id)?.pinned ?? detail.pinned : false
 
   const refreshProjects = async () => {
-    setBusy(true)
+    setRefreshingRevision(environmentRevision)
     state.setError(null)
     try {
       await state.refreshProject(state.selectedProjectId)
     } finally {
-      setBusy(false)
+      setRefreshingRevision((current) => current === environmentRevision ? null : current)
     }
   }
 
@@ -77,37 +104,52 @@ export function ProjectManagementPage() {
           <p className="sm2__header-subtitle">按项目查看 Claude / Codex 的 Skills、技能包、MCP、插件与指令文件。</p>
         </div>
         <div className="sm2__tabs">
-          <button className="sm2__btn" disabled={busy || state.projectDetailLoading} onClick={refreshProjects}>
+          <button className="sm2__btn" disabled={!sameHost || busy || state.projectDetailLoading} onClick={refreshProjects}>
             {busy ? '刷新中…' : '刷新项目'}
           </button>
         </div>
       </div>
 
-      {state.error && <div className="sm2__error">{state.error}</div>}
+      {sameHost && state.error && <div className="sm2__error" role="alert">{state.error}</div>}
 
       <div className="sm2__project-layout">
         <aside className="sm2__project-sidebar settings-scroll">
-          {environmentId === state.runtimeEnvironmentId && <ProjectImportPanel key={`${environmentId}:${environmentRevision}`} environmentId={environmentId} />}
+          <strong className="sm2__project-host" title={hostName}>{hostName}</strong>
+          {sameHost && <ProjectImportPanel key={`${environmentId}:${environmentRevision}`} environmentId={environmentId} />}
 
-          <input
+          {orderedProjects.length > 0 && <input
             className="sm2__search sm2__search--full"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索项目名或路径"
-          />
+            aria-label={t('skills.projectLibrary.search')}
+            placeholder={t('skills.projectLibrary.search')}
+          />}
 
-          {environmentId === state.runtimeEnvironmentId && state.projects.length > 0 && (filteredProjects.length === 0 ? (
-            <div className="sm2__empty sm2__empty--compact">没有匹配的项目</div>
+          {detectedAgents.size > 0 && (
+            <select
+              className="sm2__select sm2__project-agent-filter"
+              aria-label={t('skills.projectLibrary.filterAgent')}
+              value={activeListAgent}
+              onChange={(event) => setListAgent(event.target.value)}
+            >
+              <option value="">{t('skills.projectLibrary.allAgents')}</option>
+              {[...detectedAgents].sort((a, b) => a[1].localeCompare(b[1])).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          )}
+
+          {orderedProjects.length > 0 && (filteredProjects.length === 0 ? (
+            <div className="sm2__empty sm2__empty--compact">{t('skills.projectLibrary.noResults')}</div>
           ) : (
             <div className="sm2__project-list">
               {filteredProjects.map((project) => (
                 <button
                   key={project.id}
                   className={`sm2__project-item${state.selectedProjectId === project.id ? ' sm2__project-item--active' : ''}`}
+                  aria-current={state.selectedProjectId === project.id ? 'true' : undefined}
                   onClick={() => state.selectProject(project.id)}
                 >
-                  <strong>{project.name}</strong>
-                  <code>{project.rootPath}</code>
+                  <strong>{project.pinned && <i className="sm2__project-star" aria-hidden="true">★ </i>}{project.name}</strong>
+                  <code title={project.rootPath}>{project.rootPath}</code>
                   <span>
                     {project.detectedAgentCount} Agent · {project.skillCount} Skills · {project.mcpCount + project.pluginCount} MCP/插件
                   </span>
@@ -120,7 +162,7 @@ export function ProjectManagementPage() {
         <main className="sm2__project-canvas settings-scroll">
           {!detail ? (
             <div className="sm2__empty">
-              {state.projectDetailLoading ? '加载项目详情…' : state.projects.length ? '选择或导入一个项目' : t('skills.projectImport.empty')}
+              {!sameHost || state.projectDetailLoading ? '加载项目详情…' : orderedProjects.length ? '选择或导入一个项目' : t('skills.projectImport.empty')}
             </div>
           ) : (
             <ProjectDetailView
@@ -131,6 +173,9 @@ export function ProjectManagementPage() {
               agentFilter={agentFilter}
               onAgentFilter={setAgentFilter}
               busy={state.projectDetailLoading}
+              pinned={pinned}
+              pinPending={state.projectPinUpdates[detail.id]?.pending ?? false}
+              onPin={() => void state.setProjectPinned(detail.id, !pinned)}
               onScan={() => state.scanProject(detail.id)}
               onRemove={() => state.removeProject(detail.id)}
             />
@@ -148,6 +193,9 @@ function ProjectDetailView({
   agentFilter,
   onAgentFilter,
   busy: projectDetailLoading,
+  pinned,
+  pinPending,
+  onPin,
   onScan: scanProject,
   onRemove,
 }: {
@@ -157,6 +205,9 @@ function ProjectDetailView({
   agentFilter: string
   onAgentFilter: (agentId: string) => void
   busy: boolean
+  pinned: boolean
+  pinPending: boolean
+  onPin: () => void
   onScan: () => Promise<void>
   onRemove: () => void
 }) {
@@ -207,6 +258,16 @@ function ProjectDetailView({
           ))}
         </div>
         <div className="sm2__btn-row sm2__project-actions">
+          <button
+            type="button"
+            className="sm2__btn"
+            aria-label={t('skills.projectLibrary.favorite')}
+            aria-pressed={pinned}
+            disabled={pinPending}
+            onClick={onPin}
+          >
+            <span aria-hidden="true">{pinned ? '★ ' : '☆ '}</span>{t(pinned ? 'skills.projectLibrary.favorited' : 'skills.projectLibrary.favorite')}
+          </button>
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => runProjectPathAction(() => skillApiV2.openPath(detail.rootPath))}>打开</button>
           <button className="sm2__btn" disabled={projectDetailLoading || scanning} onClick={() => void scanProject()}>{scanning ? t('skills.projectActivity.scanning') : t('skills.projectActivity.scan')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => setEditingPath(true)}>{t('skills.projectPath.change')}</button>

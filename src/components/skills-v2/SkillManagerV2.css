@@ -5556,8 +5556,22 @@
   padding: 14px 18px 18px;
 }
 
-.sm2__project-sidebar > .sm2__search {
+.sm2__project-sidebar > .sm2__search,
+.sm2__project-agent-filter {
   flex: none;
+}
+
+.sm2__project-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary, #64748b);
+  font-size: 12px;
+}
+
+.sm2__project-star {
+  color: var(--accent, #007aff);
+  font-style: normal;
 }
 
 .sm2__project-import {

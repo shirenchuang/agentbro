@@ -800,6 +800,47 @@ json.dump = fail_snapshot_write
     }
 
     #[test]
+    fn remote_project_favorites_persist_without_scanning_and_return_agent_names() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("project");
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::write(root.join(".codex/config.toml"), "").unwrap();
+        let project = run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({ "rootPath": root }),
+        );
+        assert_eq!(project["pinned"], false);
+        assert_eq!(project["detectedAgents"]["codex"], "Codex");
+        let command = "set_skill_project_pinned_v2";
+        let args = |pinned| serde_json::json!({ "projectId": project["id"], "pinned": pinned });
+
+        run_script(home.path(), command, args(true));
+        let list = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        let updated = &list[0];
+        assert_eq!(updated["id"], project["id"]);
+        assert_eq!(updated["pinned"], true);
+        assert_eq!(updated["lastScannedAt"], project["lastScannedAt"]);
+        assert_eq!(updated["updatedAt"], project["updatedAt"]);
+        assert_eq!(updated["detectedAgents"], project["detectedAgents"]);
+
+        run_script(home.path(), command, args(false));
+        let detail = run_script(
+            home.path(),
+            "get_skill_project_detail_v2",
+            serde_json::json!({ "projectId": project["id"] }),
+        );
+        assert_eq!(detail["pinned"], false);
+        run_script(
+            home.path(),
+            "remove_skill_project_v2",
+            serde_json::json!({ "projectId": project["id"] }),
+        );
+        assert!(run_script_error(home.path(), command, args(true)).contains("Project not found"));
+    }
+
+    #[test]
     fn remote_project_relocation_keeps_legacy_registration_and_persists_the_new_path() {
         const LEGACY_ID: &str = "0123456789abcdef";
         const CREATED: &str = "2000-01-01T00:00:00Z";
