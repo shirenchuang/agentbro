@@ -47,6 +47,10 @@ type AgentRuntimeSelection = {
   environmentId: string
   selectionRevision: number
 }
+type AgentProgramRequests = {
+  hooks?: number
+  inventory?: number
+}
 type RunHookMutation = (agentId: string, mutate: () => Promise<void>) => Promise<void>
 type AgentSkillDetailTarget = AgentRuntimeSelection & {
   skillId: string
@@ -99,7 +103,10 @@ const PAGE_SIZE = 28
 const SHARED_SKILLS_AGENT_ID = 'agents'
 const NOTICE_DISMISS_MS = 3200
 const PACK_PROGRESS_DONE_DISMISS_MS = 2400
-let latestAgentProgramRequest = 0
+let agentProgramRequestSequence = 0
+let latestAgentHookRequest = 0
+let latestAgentInventoryRequest = 0
+let publishedAgentHookRequest = 0
 
 function isRuntimeEnvironment(expectedId: string, expectedRevision?: number) {
   const current = useRuntimeEnvironmentStore.getState()
@@ -209,7 +216,7 @@ export function AgentManagementPage() {
   const [uninstallTarget, setUninstallTarget] = useState<AgentUninstallTarget | null>(null)
   const [deleteAgentTarget, setDeleteAgentTarget] = useState<AgentActionTarget | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
-  const programRequestRef = useRef(0)
+  const programRequestRef = useRef<AgentProgramRequests | null>(null)
   const packApplyResolverRef = useRef<((applied: boolean) => void) | null>(null)
   const currentPackApplyConflict = packApplyConflict && isAgentRuntimeSelection(packApplyConflict.runtime)
     ? packApplyConflict
@@ -223,29 +230,46 @@ export function AgentManagementPage() {
 
   const loadPrograms = useCallback(async (runtime: AgentRuntimeSelection, hooksOnly = false) => {
     if (!isAgentRuntimeSelection(runtime)) return
-    const request = ++latestAgentProgramRequest
-    programRequestRef.current = request
-    const isLatest = () => request === latestAgentProgramRequest
-      && request === programRequestRef.current
-      && isAgentRuntimeSelection(runtime)
+    const request = ++agentProgramRequestSequence
+    const kind = hooksOnly ? 'hooks' : 'inventory'
+    const requests = programRequestRef.current ??= {}
+    requests[kind] = request
+    if (hooksOnly) latestAgentHookRequest = request
+    else latestAgentInventoryRequest = request
+    const isActive = () => programRequestRef.current === requests && isAgentRuntimeSelection(runtime)
+    const canPublish = () => isActive()
+      && (hooksOnly
+        ? request === latestAgentHookRequest && request > publishedAgentHookRequest
+        : request === latestAgentInventoryRequest)
     setSettledProgramRuntime(null)
     try {
       const next = await (hooksOnly ? agentApi.list(runtime.environmentId) : agentApi.refresh(runtime.environmentId))
       if (!isAgentRuntimeSelection(runtime)) return
       const snapshot = useSkillStoreV2.getState().agentProgramSnapshot
-      const previous = hooksOnly && snapshot?.environmentId === runtime.environmentId
+      const previous = snapshot?.environmentId === runtime.environmentId
         && snapshot.selectionRevision === runtime.selectionRevision ? snapshot.programs : undefined
-      const programs = { ...previous }
+      const keepHooks = !hooksOnly && previous !== undefined && publishedAgentHookRequest > request
+      const programs: Record<string, AgentProgramInfo> = hooksOnly ? { ...previous } : {}
       for (const agent of next) {
         const existing = previous?.[agent.id]
-        programs[agent.id] = existing ? { ...existing, hooksInstalled: agent.hooksInstalled } : agent
+        if (hooksOnly && existing) {
+          programs[agent.id] = { ...existing, hooksInstalled: agent.hooksInstalled }
+        } else {
+          programs[agent.id] = keepHooks && existing ? { ...agent, hooksInstalled: existing.hooksInstalled } : agent
+        }
       }
-      if (isLatest()) useSkillStoreV2.setState({ agentProgramSnapshot: { ...runtime, programs } })
+      if (canPublish()) {
+        if (!keepHooks) publishedAgentHookRequest = request
+        useSkillStoreV2.setState({ agentProgramSnapshot: { ...runtime, programs } })
+      }
       return programs
     } catch (e) {
-      if (isLatest()) setError(skillErrorMessage(t, e))
+      if (canPublish()) setError(skillErrorMessage(t, e))
     } finally {
-      if (request === programRequestRef.current && isAgentRuntimeSelection(runtime)) setSettledProgramRuntime(runtime)
+      if (requests[kind] === request) {
+        delete requests[kind]
+        if (!requests.hooks && !requests.inventory && isActive()) setSettledProgramRuntime(runtime)
+      }
     }
   }, [setError, t])
 
@@ -270,7 +294,7 @@ export function AgentManagementPage() {
     const runtime = { environmentId: runtimeEnvironmentId, selectionRevision: runtimeSelectionRevision }
     if (!isLocal) {
       void loadPrograms(runtime)
-      return () => { programRequestRef.current = 0 }
+      return () => { programRequestRef.current = null }
     }
 
     let closed = false
@@ -302,7 +326,7 @@ export function AgentManagementPage() {
     return () => {
       closed = true
       unlisten?.()
-      programRequestRef.current = 0
+      programRequestRef.current = null
     }
   }, [isLocal, loadAgentDetail, loadOverview, loadPrograms, runtimeEnvironmentId, runtimeSelectionRevision, setError, t])
 
