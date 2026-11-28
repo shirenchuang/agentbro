@@ -9,6 +9,7 @@
     "working": "Working...",
     "thinking": "Thinking...",
     "needsApproval": "Needs approval",
+    "permissionRequest": "Permission request",
     "waitingInput": "Waiting for input...",
     "compacting": "Compacting context...",
     "taskComplete": "Task complete",

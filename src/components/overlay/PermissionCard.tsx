@@ -6,7 +6,7 @@ import { getPermissionReply, useSessionStore } from '../../stores/sessionStore'
 import { OverlayCard } from './OverlayCard'
 import { DiffView } from '../notch/DiffView'
 import { setNotchFocusable, jumpToTerminal } from '../../services/tauriApi'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getPendingPermissionLabel } from '../../utils/toolLabels'
 import { getWritePermissionPreview, parseToolInput, shortenPath, WRITE_PERMISSION_PREVIEW_LINES } from '../../utils/permissionPreview'
 import { isCompactPermissionPrompt } from '../../utils/notificationLayout'
 import { supportsPersistentPermissionActions } from '../../utils/sessionCapabilities'
@@ -192,7 +192,7 @@ export function PermissionCard({ overlay, session, onAllow, onAllowAlways, onAut
 
   let parsedInput: Record<string, unknown> = {}
   parsedInput = parseToolInput(data.toolInput)
-  const toolLabel = getToolActivityLabel(t, data.toolName)
+  const heading = getPendingPermissionLabel(t, data.toolName)
   const supportsPersistentActions = supportsPersistentPermissionActions(session.agentType)
   const isCompactPermission = isCompactPermissionPrompt(overlay.data)
   const cardClassName = `overlay-card--permission${isCompactPermission ? ' overlay-card--permission-compact' : ''}`
@@ -298,7 +298,7 @@ export function PermissionCard({ overlay, session, onAllow, onAllowAlways, onAut
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
             </svg>
           </div>
-          <div className="perm-card__tool-name">{data.toolName || toolLabel}</div>
+          <div className="perm-card__tool-name" title={heading}>{heading}</div>
         </div>
 
         {/* Tool detail box with preview */}

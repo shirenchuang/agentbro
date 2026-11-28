@@ -445,10 +445,12 @@
 
 .msg__perm-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   font-size: 11px;
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .msg__perm-icon {

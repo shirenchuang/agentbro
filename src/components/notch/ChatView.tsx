@@ -54,7 +54,15 @@ function groupMessages(messages: ChatMessage[]): MessageGroup[] {
 }
 
 function remoteDisplayMessages(session: SessionState): ChatMessage[] {
-  const messages = [...session.chatHistory]
+  const pendingToolId = session.pendingPermission?.toolUseId
+  const isPendingTool = (tool: { status: ToolStatus; toolUseId?: string }) =>
+    pendingToolId !== undefined && tool.status === 'running' && tool.toolUseId === pendingToolId
+  const messages = session.chatHistory
+    .filter((message) => message.role !== 'tool_use' || !isPendingTool(message))
+    .map((message) => {
+      if (message.role !== 'assistant' || !message.toolCalls?.some(isPendingTool)) return message
+      return { ...message, toolCalls: message.toolCalls.filter((tool) => !isPendingTool(tool)) }
+    })
 
   if (!messages.some((message) => message.role === 'user')) {
     const text = session.lastUserMessage?.trim()
@@ -79,6 +87,7 @@ function remoteDisplayMessages(session: SessionState): ChatMessage[] {
   }
 
   for (const tool of (session.activeTools || [])) {
+    if (isPendingTool(tool)) continue
     if (!messages.some((m) => m.role === 'tool_use' && m.toolName === tool.toolName && m.toolUseId === tool.toolUseId)) {
       messages.push({
         role: 'tool_use',

@@ -15,7 +15,7 @@ import { setNotchFocusable } from '../../services/tauriApi'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { formatDurationShort } from '../../utils/time'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getToolActivityLabel, getToolDisplayName } from '../../utils/toolLabels'
 import { formatModelName, getAgentDisplayName, getSessionAppLabel, getSessionTerminalLabel, isPassiveSession, isTtyLabel, shouldShowAgentBadge } from '../../utils/sessionDisplay'
 import { getSessionListSubagents } from '../../utils/subagents'
 import { getStringField, getWritePermissionPreview, parseToolInput, WRITE_PERMISSION_PREVIEW_LINES } from '../../utils/permissionPreview'
@@ -608,9 +608,8 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
   const perm = permission
 
   const parsedInput = parseToolInput(perm.toolInput)
-  const toolLabel = getToolActivityLabel(t, perm.toolName)
-  const target = getPermissionTarget(perm, parsedInput)
-  const previewText = getPermissionPreviewText(parsedInput)
+  const toolName = getToolDisplayName(perm.toolName)
+  const previewText = getPermissionTarget(perm, parsedInput) || getPermissionPreviewText(parsedInput)
   const writePreview = perm.toolName === 'Write'
     ? getWritePermissionPreview(parsedInput, WRITE_PERMISSION_PREVIEW_LINES)
     : null
@@ -631,8 +630,8 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             <path d="M12 17h.01" />
           </svg>
         </span>
-        <span className="hover-list__inline-perm-tool">{toolLabel}</span>
-        <span className="hover-list__inline-perm-tool-name">{perm.toolName}</span>
+        <span className="hover-list__inline-perm-tool">{t('notch.needsApproval')}</span>
+        {toolName && <span className="hover-list__inline-perm-tool-name" title={toolName}>{toolName}</span>}
       </div>
 
       {perm.diff ? (
@@ -654,16 +653,13 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             </pre>
           )}
         </div>
-      ) : (
+      ) : previewText ? (
         <div className="hover-list__inline-perm-preview">
-          <div className="hover-list__inline-perm-preview-label">{getToolActivityLabel(t, perm.toolName)}</div>
-          {(target || previewText) && (
-            <code className="hover-list__inline-perm-preview-text">
-              {shortenMiddle(target || previewText, 140)}
-            </code>
-          )}
+          <code className="hover-list__inline-perm-preview-text">
+            {shortenMiddle(previewText, 140)}
+          </code>
         </div>
-      )}
+      ) : null}
 
       {reply?.error !== undefined && (
         <div className="permission-reply-error" role="alert">{reply.error || t('notch.unexpectedError')}</div>
@@ -1210,6 +1206,8 @@ function SessionCard({
   const showPassiveDot = isPassiveSession(session) && session.phase !== 'ready'
   const canJump = canJumpToSession(session)
   const inlinePermission = session.pendingPermission ?? getOverlayPermissionForSession(session, activeOverlay)
+  const repeatsPendingTool = inlinePermission && inlinePermission.toolName === session.lastToolName
+    && (!session.lastToolTarget || session.lastToolTarget === getPermissionPreviewText(parseToolInput(inlinePermission.toolInput)))
   const inlineQuestion = session.pendingQuestion
   const showInlinePlan = !!(session.planTitle || session.planContent)
   const qoderApprovalFallback = session.agentType === 'qoder-desktop' && session.permissionInHostApp
@@ -1368,7 +1366,7 @@ function SessionCard({
             )}
 
             {/* Row 3: tool action or status */}
-            {session.lastToolName ? (
+            {session.lastToolName && !repeatsPendingTool ? (
               <>
                 <div className="hover-list__row3">
                   <span className={`hover-list__tool-label${session.lastToolName.startsWith('Compacting') ? ' hover-list__tool-label--compact' : ''}`}>

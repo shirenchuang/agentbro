@@ -540,7 +540,7 @@ describe('PetSurface (companion)', () => {
     )
 
     expect(container.querySelector('.pet-surface__overlay')).toBeInTheDocument()
-    expect(getByText('Bash')).toBeInTheDocument()
+    expect(getByText('notch.needsApprovalTool')).toBeInTheDocument()
 
     await act(async () => { fireEvent.click(getByText('notch.allowOnce').closest('button') as HTMLElement) })
 
