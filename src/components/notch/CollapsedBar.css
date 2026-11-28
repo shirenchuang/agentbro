@@ -360,7 +360,8 @@
 }
 
 .collapsed-bar__waiting-label {
-  min-width: 0;
+  flex: 0 0 auto;
+  max-width: 70%;
   overflow: hidden;
   color: var(--island-warning-text);
   font-weight: 800;
