@@ -360,9 +360,12 @@
 }
 
 .collapsed-bar__waiting-label {
-  flex: 0 0 auto;
+  min-width: 0;
+  overflow: hidden;
   color: var(--island-warning-text);
   font-weight: 800;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .collapsed-bar__waiting-target {

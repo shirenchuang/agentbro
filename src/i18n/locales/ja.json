@@ -9,6 +9,7 @@
     "working": "作業中...",
     "thinking": "思考中...",
     "needsApproval": "承認が必要",
+    "permissionRequest": "権限リクエスト",
     "waitingInput": "入力を待機中...",
     "compacting": "コンテキストを圧縮中...",
     "taskComplete": "タスク完了",

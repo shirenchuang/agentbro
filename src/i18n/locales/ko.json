@@ -9,6 +9,7 @@
     "working": "작업 중...",
     "thinking": "생각 중...",
     "needsApproval": "승인 필요",
+    "permissionRequest": "권한 요청",
     "waitingInput": "입력 대기 중...",
     "compacting": "컨텍스트 압축 중...",
     "taskComplete": "작업 완료",

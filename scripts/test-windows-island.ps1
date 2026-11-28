@@ -324,6 +324,15 @@ function Find-IslandButton([Windows.Automation.AutomationElement]$Root, [scriptb
     }
 }
 
+function Test-IslandVisibleText([Windows.Automation.AutomationElement]$Root, [string]$Text) {
+    $name = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $Text)
+    foreach ($element in $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $name)) {
+        if (-not $element.Current.IsOffscreen) { return $true }
+    }
+    return $false
+}
+
 function Find-IslandSessionGroup(
     [Windows.Automation.AutomationElement]$Root,
     [scriptblock]$MatchesTitle,
@@ -335,13 +344,7 @@ function Find-IslandSessionGroup(
         $state = $group.Current
         if ($state.IsOffscreen -or ($state.ClassName -split '\s+') -notcontains 'hover-list__card' -or
             -not (& $MatchesTitle ([string]$state.Name))) { continue }
-        if ($VisibleText) {
-            $textName = [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::NameProperty, $VisibleText)
-            $visible = $group.FindAll([Windows.Automation.TreeScope]::Descendants, $textName) |
-                Where-Object { -not $_.Current.IsOffscreen } | Select-Object -First 1
-            if (-not $visible) { continue }
-        }
+        if ($VisibleText -and -not (Test-IslandVisibleText $group $VisibleText)) { continue }
         return $group
     }
 }
@@ -527,10 +530,12 @@ function Test-KeyboardPermissionDenial(
         $reader = [System.IO.StreamReader]::new($stream)
         $reply = $reader.ReadLineAsync()
 
-        $showSessions = Wait-IslandValue 'the permission card and its session list button' {
-            Find-IslandButton $Island {
-                param($Name)
-                $Name -eq 'Make agents easier to use' -or $Name -match '^Show all \d+ sessions$'
+        $showSessions = Wait-IslandValue 'the pending Bash permission card and its session list button' {
+            if (Test-IslandVisibleText $Island 'Needs approval: Bash') {
+                Find-IslandButton $Island {
+                    param($Name)
+                    $Name -eq 'Make agents easier to use' -or $Name -match '^Show all \d+ sessions$'
+                }
             }
         }
         if ($TracePermissionUi -and $Attempt -eq 1) {
@@ -541,7 +546,7 @@ function Test-KeyboardPermissionDenial(
         }
         Click-IslandElement $showSessions 'Permission card session list button' -CenterAfterLayout
         $session = Wait-IslandValue 'the waiting session opener and independent actions' {
-            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) } 'Needs approval'
             $open = Find-IslandSessionOpener $group
             if ($open -and
                 (Find-IslandButton $group { param($Name) $Name.StartsWith('Mute notifications') }) -and
@@ -560,8 +565,10 @@ function Test-KeyboardPermissionDenial(
 
         $detailClock = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $deny = Wait-IslandValue 'Deny in the session detail' {
-                if (Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }) {
+            $deny = Wait-IslandValue 'the pending Bash request and Deny button in the session detail' {
+                if ((Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }) -and
+                    (Test-IslandVisibleText $Island 'Needs approval') -and
+                    (Test-IslandVisibleText $Island 'Bash')) {
                     Find-IslandButton $Island { param($Name) $Name -eq 'Deny' }
                 }
             }
@@ -583,6 +590,7 @@ function Test-KeyboardPermissionDenial(
         if ($TracePermissionUi) {
             Write-Host "Before requesting Deny focus at $([DateTimeOffset]::UtcNow.ToString('O')): $([AgentBroSmokeInput]::DescribeForegroundFocus())."
         }
+        Write-Output 'Windows Island showed Needs approval and Bash before keyboard denial.'
         $denyHasFocus = {
             if ([AgentBroSmokeInput]::GetForegroundWindow() -ne $WindowHandle) { return $false }
             $focused = [Windows.Automation.AutomationElement]::FocusedElement

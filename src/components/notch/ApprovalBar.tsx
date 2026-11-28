@@ -7,7 +7,7 @@ import { restoreNotchWebviewFocus, setNotchFocusable } from '../../services/taur
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { isWindowsPlatform } from '../../utils/platform'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getToolDisplayName } from '../../utils/toolLabels'
 import { composerHints, getComposerCapability, supportsPersistentPermissionActions, type ComposerLockReason } from '../../utils/sessionCapabilities'
 import './ApprovalBar.css'
 
@@ -171,28 +171,29 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   }
 
   if (session.phase === 'waiting_approval') {
-    const toolName = session.pendingPermission?.toolName || ''
-    const toolLabel = toolName ? getToolActivityLabel(t, toolName) : ''
+    const toolName = getToolDisplayName(session.pendingPermission?.toolName)
     const toolInput = session.pendingPermission?.toolInput || ''
 
     return (
       <div className="approval-bar">
-        {/* Warning header */}
         <div className="approval-bar__warning">
-          <span className="approval-bar__warning-icon">{'\u26A0'}</span>
-          <span className="approval-bar__warning-text">{toolLabel}</span>
+          <span className="approval-bar__warning-icon" aria-hidden="true">{'\u26A0'}</span>
+          <span className="approval-bar__warning-text">{t('notch.needsApproval')}</span>
         </div>
 
-        {/* Tool detail card */}
-        <div className="approval-bar__tool-card">
-          <div className="approval-bar__tool-header">
-            <span className="approval-bar__tool-icon">{'\uD83D\uDD0D'}</span>
-            <span className="approval-bar__tool-name">{toolLabel}</span>
+        {(toolName || toolInput) && (
+          <div className="approval-bar__tool-card">
+            {toolName && (
+              <div className="approval-bar__tool-header">
+                <span className="approval-bar__tool-icon" aria-hidden="true">{'\uD83D\uDD0D'}</span>
+                <span className="approval-bar__tool-name" title={toolName}>{toolName}</span>
+              </div>
+            )}
+            {toolInput && (
+              <div className="approval-bar__tool-input">{toolInput}</div>
+            )}
           </div>
-          {toolInput && (
-            <div className="approval-bar__tool-input">{toolInput}</div>
-          )}
-        </div>
+        )}
 
         {/* 4 action buttons */}
         <div className="approval-bar__buttons" ref={permissionButtonsRef}>

@@ -9,6 +9,7 @@
     "working": "工作中...",
     "thinking": "思考中...",
     "needsApproval": "需要审批",
+    "permissionRequest": "权限请求",
     "waitingInput": "等待输入...",
     "compacting": "正在压缩上下文...",
     "taskComplete": "任务完成",

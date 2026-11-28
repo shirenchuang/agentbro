@@ -70,8 +70,9 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, fallback?: string | { defaultValue?: string }) => {
+    t: (key: string, fallback?: string | { defaultValue?: string; tool?: string }) => {
       if (typeof fallback === 'string') return fallback
+      if (key === 'notch.needsApprovalTool') return `Needs approval: ${fallback?.tool}`
       return fallback?.defaultValue ?? key
     },
   }),
@@ -1416,10 +1417,23 @@ describe('NotchPanel island shell', () => {
     await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes detail approval bar actions on mouse down', async () => {
+  it('shows the pending tool and routes detail approval actions on mouse down', async () => {
+    const toolInput = '{"command":"pnpm test"}'
     mountIsland(null, {
       phase: 'waiting_approval',
-      pendingPermission: { toolName: 'Bash', toolInput: '{"command":"pnpm test"}' },
+      pendingPermission: { toolUseId: 'pending-bash', toolName: 'Bash', toolInput },
+      chatHistory: [
+        { role: 'permission', toolName: 'Bash', toolInput, timestamp: 1 },
+        { role: 'tool_use', toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running', timestamp: 2 },
+        {
+          role: 'assistant', content: '', trailingContent: 'Waiting for confirmation', timestamp: 3,
+          toolCalls: [{ toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running' }],
+        },
+      ],
+      activeTools: [
+        { toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running', startedAt: 2 },
+        { toolUseId: 'other-bash', toolName: 'Bash', toolInput: 'echo background', status: 'running', startedAt: 3 },
+      ],
     })
 
     act(() => {
@@ -1427,11 +1441,21 @@ describe('NotchPanel island shell', () => {
     })
     await waitFor(() => expect(document.querySelector('.chat-view')).toBeInTheDocument())
 
+    expect(document.querySelector('.approval-bar__warning-text')).toHaveTextContent('notch.needsApproval')
+    expect(document.querySelector('.approval-bar__tool-name')).toHaveTextContent('Bash')
+    expect(document.querySelector('.approval-bar__tool-input')).toHaveTextContent('pnpm test')
+    expect(document.querySelector('.msg__perm-header')).toHaveTextContent('notch.permissionRequest')
+    expect(screen.getByText('Waiting for confirmation')).toBeInTheDocument()
+    expect(document.querySelector('.msg__process')).not.toBeInTheDocument()
+    const runningTools = document.querySelectorAll('.msg--tool')
+    expect(runningTools).toHaveLength(1)
+    fireEvent.click(runningTools[0])
+    expect(runningTools[0]).toHaveTextContent('echo background')
     const allowButton = document.querySelector('.approval-bar__btn--allow') as HTMLElement
     expect(allowButton).toBeInTheDocument()
     fireEvent.mouseDown(allowButton)
 
-    expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, false, undefined)
+    expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, false, 'pending-bash')
     await waitFor(() => {
       expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
     })
@@ -1986,6 +2010,7 @@ describe('NotchPanel island shell', () => {
     const scrollRegion = document.querySelector('.perm-card__scroll')
     const actions = document.querySelector('.perm-card__actions')
     expect(scrollRegion).toBeInTheDocument()
+    expect(scrollRegion).toHaveTextContent('Needs approval: Bash')
     expect(actions).toBeInTheDocument()
     expect(scrollRegion).not.toContainElement(actions as HTMLElement)
   })
@@ -2000,10 +2025,13 @@ describe('NotchPanel island shell', () => {
     }, {
       phase: 'waiting_approval',
       pendingPermission: { toolName: 'Bash', toolInput: '{"command":"pnpm test"}' },
+      lastToolName: 'Bash',
+      lastToolTarget: 'pnpm test',
     })
 
     fireEvent.keyDown(document.body, { key: 'Escape' })
     expect(useSessionStore.getState().panelState).toBe('collapsed')
+    expect(document.querySelector('.collapsed-bar__waiting-label')).toHaveTextContent('Needs approval: Bash')
 
     fireEvent.pointerEnter(screen.getByRole('region', { name: 'AgentBro' }).parentElement!)
     await waitFor(() => expect(useSessionStore.getState().panelState).toBe('hover'))
@@ -2013,7 +2041,11 @@ describe('NotchPanel island shell', () => {
       expect(document.querySelector('.notch-panel__alert-content')).not.toBeInTheDocument()
       expect(document.querySelector('.hover-list')).toBeInTheDocument()
       expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
-      expect(document.querySelector('.hover-list__inline-perm')).toBeInTheDocument()
+      const permission = document.querySelector('.hover-list__inline-perm')
+      expect(permission).toHaveTextContent('notch.needsApproval')
+      expect(permission).toHaveTextContent('Bash')
+      expect(permission).toHaveTextContent('pnpm test')
+      expect(screen.queryByText('notch.tool.running')).not.toBeInTheDocument()
     })
   })
 

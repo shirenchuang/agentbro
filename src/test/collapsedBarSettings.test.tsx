@@ -19,7 +19,8 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, options?: { defaultValue?: string }) => {
+    t: (key: string, options?: { defaultValue?: string; tool?: string }) => {
+      if (key === 'notch.needsApprovalTool') return `Needs approval: ${options?.tool}`
       const translations: Record<string, string> = {
         'notch.needsApproval': 'Needs approval',
         'notch.waitingInput': 'Waiting for input',
@@ -110,7 +111,7 @@ describe('collapsed bar settings button', () => {
     )
 
     expect(screen.getByText('agentbro')).toHaveClass('collapsed-bar__waiting-project')
-    expect(screen.getByText('Needs approval: Writing')).toHaveClass('collapsed-bar__waiting-label')
+    expect(screen.getByText('Needs approval: Write')).toHaveClass('collapsed-bar__waiting-label')
     expect(screen.getByText('auth.ts')).toHaveClass('collapsed-bar__waiting-target')
   })
 

@@ -9,6 +9,7 @@
     "working": "Çalışıyor...",
     "thinking": "Düşünüyor...",
     "needsApproval": "Onay gerekli",
+    "permissionRequest": "İzin isteği",
     "waitingInput": "Girdi bekleniyor...",
     "compacting": "Bağlam sıkıştırılıyor...",
     "taskComplete": "Görev tamamlandı",
