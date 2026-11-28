@@ -594,6 +594,18 @@
     "dismiss": "Kapat"
   },
   "skills": {
+    "projectActivity": {
+      "recent": "Son konuşmalar",
+      "viewHistory": "Geçmişi görüntüle",
+      "earlierMessages": "Kaynak konuşmada {{count}} önceki mesaj daha var.",
+      "close": "Kapat",
+      "lastScan": "Son tamamlanan tarama {{date}}",
+      "notScanned": "Henüz tamamlanan tarama yok",
+      "scan": "Yeniden tara",
+      "scanning": "Taranıyor…",
+      "scanFailed": "Tarama başarısız oldu. {{error}}",
+      "localHistory": "Son konuşma geçmişi bu cihazdaki projelerde görüntülenebilir."
+    },
     "projectImport": {
       "chooseFolder": "Proje klasörünü seç",
       "discover": "Son projeler",

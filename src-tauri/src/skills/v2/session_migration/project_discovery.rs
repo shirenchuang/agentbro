@@ -32,12 +32,7 @@ pub(in crate::skills::v2) fn discover(
         unavailable_sources: Vec::new(),
     };
     let mut by_directory = HashMap::new();
-    for source in [
-        ConversationAgent::Codex,
-        ConversationAgent::ClaudeCode,
-        ConversationAgent::Zcode,
-        ConversationAgent::Antigravity,
-    ] {
+    for source in ConversationAgent::SOURCES {
         match source_summaries(home, source, None) {
             Ok(rows) => insert_source(
                 &mut by_directory,
