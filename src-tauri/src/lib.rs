@@ -6964,6 +6964,7 @@ pub fn run() {
             skills::v2::commands::get_project_activity_v2,
             skills::v2::commands::read_project_conversation_v2,
             skills::v2::commands::add_skill_project_v2,
+            skills::v2::commands::update_skill_project_path_v2,
             skills::v2::commands::remove_skill_project_v2,
             skills::v2::commands::get_skill_project_detail_v2,
             skills::v2::commands::list_project_conversations,

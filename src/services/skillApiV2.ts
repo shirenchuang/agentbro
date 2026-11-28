@@ -1707,6 +1707,10 @@ export const skillApiV2 = {
     invoke<ProjectConversationHistory>('read_project_conversation_v2', { projectId, source, sessionId }, LOCAL_RUNTIME_ENVIRONMENT_ID),
   addProject: (rootPath: string) =>
     isTauriRuntime() ? invoke<ProjectDetail>('add_skill_project_v2', { rootPath }) : Promise.resolve(demoProjectDetail(rootPath)),
+  updateProjectPath: (projectId: string, expectedRootPath: string, rootPath: string) =>
+    isTauriRuntime()
+      ? invoke<ProjectDetail>('update_skill_project_path_v2', { projectId, expectedRootPath, rootPath })
+      : Promise.resolve({ ...demoProjectDetail(rootPath), id: projectId }),
   removeProject: (projectId: string) =>
     isTauriRuntime() ? invoke<void>('remove_skill_project_v2', { projectId }) : Promise.resolve(),
   getProjectDetail: (projectId: string) =>
@@ -1731,14 +1735,14 @@ export const skillApiV2 = {
     isTauriRuntime()
       ? invoke<Record<string, ProjectLockedSkill['status']>>('verify_project_skill_lock_v2', { projectId, revision })
       : Promise.resolve<Record<string, ProjectLockedSkill['status']>>({}),
-  installCenterSkillsToProject: (projectId: string, agentId: string, skillIds: string[], requestedMode: 'link' | 'copy') =>
+  installCenterSkillsToProject: (projectId: string, expectedRootPath: string, agentId: string, skillIds: string[], requestedMode: 'link' | 'copy') =>
     isTauriRuntime()
-      ? invoke<ProjectDetail>('install_center_skills_to_project_v2', { projectId, agentId, skillIds, requestedMode })
-      : Promise.resolve(demoProjectDetail(projectId)),
-  installSkillPackToProject: (projectId: string, agentId: string, packId: string, requestedMode: 'link' | 'copy') =>
+      ? invoke<ProjectDetail>('install_center_skills_to_project_v2', { projectId, expectedRootPath, agentId, skillIds, requestedMode })
+      : Promise.resolve(demoProjectDetail(expectedRootPath)),
+  installSkillPackToProject: (projectId: string, expectedRootPath: string, agentId: string, packId: string, requestedMode: 'link' | 'copy') =>
     isTauriRuntime()
-      ? invoke<ProjectDetail>('install_skill_pack_to_project_v2', { projectId, agentId, packId, requestedMode })
-      : Promise.resolve(demoProjectDetail(projectId)),
+      ? invoke<ProjectDetail>('install_skill_pack_to_project_v2', { projectId, expectedRootPath, agentId, packId, requestedMode })
+      : Promise.resolve(demoProjectDetail(expectedRootPath)),
 
   runDiagnosis: () => (isTauriRuntime() ? invoke<DiagnosisIssue[]>('run_skill_manager_diagnosis') : Promise.resolve([])),
   listDiagnosisIssues: () => (isTauriRuntime() ? invoke<DiagnosisIssue[]>('list_diagnosis_issues') : Promise.resolve([])),

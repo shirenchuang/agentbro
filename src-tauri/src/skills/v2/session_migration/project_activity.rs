@@ -91,6 +91,130 @@ mod tests {
     use crate::skills::installer::TempInstallDir;
 
     #[test]
+    fn relocating_a_project_preserves_legacy_registration_and_reuses_the_new_path() {
+        const LEGACY_ID: &str = "project-0123456789abcdef";
+        const CREATED: &str = "2000-01-01T00:00:00Z";
+        const SKILL_LOCK: &str = r#"{"version":2,"skills":{}}"#;
+        let scratch = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let old = scratch.path().join("Old project");
+        let new = scratch.path().join("新项目 dir");
+        let booked = scratch.path().join("Other project");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&booked).unwrap();
+        std::fs::write(old.join("AGENTS.md"), "# Project fixture").unwrap();
+        std::fs::write(old.join("skills-lock.json"), SKILL_LOCK).unwrap();
+        let service = Service::new(
+            &scratch.path().join("projects.sqlite"),
+            scratch.path().to_owned(),
+        )
+        .unwrap();
+        let old_root = old.canonicalize().unwrap().display().to_string();
+        service.db.with_conn(|conn| {
+            conn.execute("INSERT INTO projects (id, name, root_path, created_at, updated_at, pinned) VALUES (?1, 'Old project', ?2, ?3, ?3, 1)",
+                rusqlite::params![LEGACY_ID, old_root, CREATED]).map_err(|error| error.to_string())?;
+            Ok(())
+        }).unwrap();
+        let revision = service
+            .get_project_detail(LEGACY_ID)
+            .unwrap()
+            .skill_lock
+            .unwrap()
+            .revision;
+        service.add_project(booked.display().to_string()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+
+        assert!(service
+            .update_project_path(LEGACY_ID, &old_root, &booked.display().to_string())
+            .unwrap_err()
+            .contains("already registered"));
+        assert!(service
+            .update_project_path(LEGACY_ID, &old_root, &old.display().to_string())
+            .is_err());
+        assert_eq!(
+            service
+                .get_project_detail(LEGACY_ID)
+                .unwrap()
+                .summary
+                .root_path,
+            old_root
+        );
+
+        let updated = service
+            .update_project_path(LEGACY_ID, &old_root, &new.display().to_string())
+            .unwrap();
+        assert_eq!(updated.summary.id, LEGACY_ID);
+        assert_eq!(updated.summary.created_at, CREATED);
+        assert_eq!(updated.summary.instruction_count, 1);
+        assert!(updated
+            .instructions
+            .iter()
+            .all(|instruction| instruction.path.starts_with(&updated.summary.root_path)));
+        assert!(service
+            .restore_project_skill_lock(LEGACY_ID, &revision, Vec::new())
+            .unwrap_err()
+            .contains("directory or lock file changed"));
+        let updated_lock = updated.skill_lock.unwrap();
+        assert_eq!(updated_lock.version, Some(2));
+        assert!(service
+            .verify_project_skill_lock(LEGACY_ID, &updated_lock.revision)
+            .unwrap()
+            .is_empty());
+        assert!(service
+            .install_center_skills_to_project(
+                LEGACY_ID,
+                &old_root,
+                "codex",
+                vec!["unavailable".to_string()],
+                "copy".to_string()
+            )
+            .unwrap_err()
+            .contains("The project path changed"));
+        assert!(!new.join(".agents").exists());
+        let pinned = service
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pinned FROM projects WHERE id = ?1",
+                    [LEGACY_ID],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(pinned, 1);
+        assert!(service
+            .update_project_path(LEGACY_ID, &old_root, &booked.display().to_string())
+            .unwrap_err()
+            .contains("path changed"));
+        assert_eq!(
+            service
+                .add_project(new.display().to_string())
+                .unwrap()
+                .summary
+                .id,
+            LEGACY_ID
+        );
+        std::fs::create_dir(&old).unwrap();
+        assert_ne!(
+            service
+                .add_project(old.display().to_string())
+                .unwrap()
+                .summary
+                .id,
+            LEGACY_ID
+        );
+        assert_eq!(service.list_projects().unwrap().len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(new.join("AGENTS.md")).unwrap(),
+            "# Project fixture"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("skills-lock.json")).unwrap(),
+            SKILL_LOCK
+        );
+    }
+
+    #[test]
     fn missing_project_scan_keeps_the_last_completed_timestamp() {
         let tmp = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
         let root = tmp.path().join("Workspace 项目");

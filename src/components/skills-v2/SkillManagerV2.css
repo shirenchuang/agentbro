@@ -5684,6 +5684,11 @@
   overflow-wrap: anywhere;
 }
 
+.sm2__project-directory dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .sm2__project-recent-conversations {
   list-style: none;
   margin: 0;

@@ -594,6 +594,14 @@
     "dismiss": "Kapat"
   },
   "skills": {
+    "projectPath": {
+      "change": "Proje dizinini değiştir",
+      "save": "Yeni dizini kaydet",
+      "saving": "Dizin kaydediliyor…",
+      "explanation": "AgentBro taramaları ve proje işlemlerini yeni dizinde gerçekleştirir.",
+      "current": "Kayıtlı dizin",
+      "destination": "Yeni proje dizini"
+    },
     "projectActivity": {
       "recent": "Son konuşmalar",
       "viewHistory": "Geçmişi görüntüle",

@@ -182,6 +182,98 @@ describe('ProjectManagementPage', () => {
     expect(path).toHaveValue('/moved/project')
   })
 
+  it('keeps the registered directory on a failed edit and saves a folder picked on retry', async () => {
+    await i18n.changeLanguage('en')
+    vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
+    const project = makeProject()
+    const relocated = { ...project, name: 'Renamed project', rootPath: 'C:\\Users\\me\\Renamed 项目' }
+    const update = vi.spyOn(skillApiV2, 'updateProjectPath')
+      .mockRejectedValueOnce(new Error('Directory already registered'))
+      .mockResolvedValueOnce(relocated)
+    vi.mocked(openDialog).mockClear().mockResolvedValue(relocated.rootPath)
+    render(<ProjectManagementPage />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Change directory' }))
+    const dialog = screen.getByRole('dialog', { name: 'Change directory' })
+    const field = within(dialog).getByRole('textbox', { name: 'New project directory' })
+    const save = within(dialog).getByRole('button', { name: 'Save directory' })
+    expect(within(dialog).getByText(project.rootPath)).toBeInTheDocument()
+    expect(save).toBeDisabled()
+    fireEvent.change(field, { target: { value: '/elsewhere/registered' } })
+    fireEvent.click(save)
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Directory already registered')
+    expect(field).toHaveValue('/elsewhere/registered')
+    expect(useSkillStoreV2.getState().selectedProjectDetail?.rootPath).toBe(project.rootPath)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Choose project folder' }))
+    await waitFor(() => expect(field).toHaveValue(relocated.rootPath))
+    expect(openDialog).toHaveBeenCalledExactlyOnceWith({ directory: true, multiple: false })
+    expect(update).toHaveBeenCalledExactlyOnceWith(project.id, project.rootPath, '/elsewhere/registered')
+    fireEvent.click(save)
+    expect(await screen.findByRole('heading', { name: relocated.name })).toBeInTheDocument()
+    expect(update).toHaveBeenLastCalledWith(project.id, project.rootPath, relocated.rootPath)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(useSkillStoreV2.getState().selectedProjectId).toBe(project.id)
+  })
+
+  it('ignores the former directory from a pending scan and project list after relocation', async () => {
+    await i18n.changeLanguage('en')
+    const project = makeProject()
+    const relocated = { ...project, name: 'New workspace', rootPath: '/relocated/workspace' }
+    const pendingList = deferred<ProjectDetail[]>()
+    const pendingScan = deferred<ProjectDetail>()
+    vi.mocked(skillApiV2.listProjects).mockResolvedValueOnce([project]).mockReturnValueOnce(pendingList.promise)
+    const scan = vi.spyOn(skillApiV2, 'scanProject').mockReturnValue(pendingScan.promise)
+    vi.spyOn(skillApiV2, 'updateProjectPath').mockResolvedValue(relocated)
+    render(<ProjectManagementPage />)
+
+    await screen.findByRole('heading', { name: project.name })
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    expect(scan).toHaveBeenCalledExactlyOnceWith(project.id)
+    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    expect(skillApiV2.listProjects).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Change directory' }))
+    const dialog = screen.getByRole('dialog', { name: 'Change directory' })
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'New project directory' }), { target: { value: relocated.rootPath } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save directory' }))
+    await screen.findByRole('heading', { name: relocated.name })
+
+    await act(async () => {
+      pendingList.resolve([project])
+      pendingScan.resolve({
+        ...project,
+        health: [{ agentId: null, kind: 'project_missing', severity: 'error', message: 'Old folder is missing' }],
+      })
+    })
+    expect(screen.queryByText(project.rootPath)).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: relocated.name })).toBeInTheDocument()
+    expect(screen.queryByText(/Old folder is missing/)).not.toBeInTheDocument()
+    expect(skillApiV2.getProjectDetail).toHaveBeenCalledOnce()
+    expect(useSkillStoreV2.getState().projects[0].rootPath).toBe(relocated.rootPath)
+  })
+
+  it('closes a pending path edit and discards its result after switching hosts', async () => {
+    await i18n.changeLanguage('en')
+    const project = makeProject()
+    const pending = deferred<ProjectDetail>()
+    const update = vi.spyOn(skillApiV2, 'updateProjectPath').mockReturnValue(pending.promise)
+    render(<ProjectManagementPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Change directory' }))
+    const dialog = screen.getByRole('dialog', { name: 'Change directory' })
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'New project directory' }), { target: { value: '/moved/workspace' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save directory' }))
+    expect(update).toHaveBeenCalledExactlyOnceWith(project.id, project.rootPath, '/moved/workspace')
+
+    await act(async () => {
+      const runtime = useRuntimeEnvironmentStore.getState()
+      runtime.selectEnvironment('other-machine')
+      runtime.selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
+      pending.resolve({ ...project, rootPath: '/moved/workspace' })
+    })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(useSkillStoreV2.getState().projects[0].rootPath).toBe(project.rootPath)
+  })
+
   it('accepts a native drop within the project import controls only', async () => {
     await i18n.changeLanguage('en')
     vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
@@ -350,7 +442,7 @@ describe('ProjectManagementPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '安装 Skill' }))
 
     await waitFor(() => {
-      expect(install).toHaveBeenCalledWith('project-1', 'codex', ['release-checklist'], 'link')
+      expect(install).toHaveBeenCalledWith('project-1', '/Users/me/agentbro', 'codex', ['release-checklist'], 'link')
     })
   })
 
@@ -715,7 +807,7 @@ describe('ProjectManagementPage', () => {
     const install = screen.getByRole('button', { name: button })
     await act(async () => { fireEvent.click(install) })
 
-    expect(operation).toHaveBeenCalledExactlyOnceWith(project.id, 'codex', isSkill ? [replacementId] : replacementId, 'link')
+    expect(operation).toHaveBeenCalledExactlyOnceWith(project.id, project.rootPath, 'codex', isSkill ? [replacementId] : replacementId, 'link')
     act(() => useSkillStoreV2.setState(isSkill ? { skills: [] } : { packs: [] }))
     expect(install).toBeDisabled()
   })
