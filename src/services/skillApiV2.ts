@@ -585,6 +585,8 @@ export interface ProjectSummary {
   createdAt: string
   updatedAt: string
   lastScannedAt: string | null
+  pinned: boolean
+  detectedAgents: Record<string, string>
   detectedAgentCount: number
   skillCount: number
   mcpCount: number
@@ -1713,6 +1715,8 @@ export const skillApiV2 = {
       : Promise.resolve({ ...demoProjectDetail(rootPath), id: projectId }),
   removeProject: (projectId: string) =>
     isTauriRuntime() ? invoke<void>('remove_skill_project_v2', { projectId }) : Promise.resolve(),
+  setProjectPinned: (projectId: string, pinned: boolean) =>
+    isTauriRuntime() ? invoke<void>('set_skill_project_pinned_v2', { projectId, pinned }) : Promise.resolve(),
   getProjectDetail: (projectId: string) =>
     isTauriRuntime() ? invoke<ProjectDetail>('get_skill_project_detail_v2', { projectId }) : Promise.resolve(demoProjectDetail(projectId)),
   listProjectConversations: (projectId: string, direction: ConversationMigrationDirection) =>
@@ -1955,6 +1959,8 @@ function demoProjectSummaries(): ProjectSummary[] {
     createdAt: detail.createdAt,
     updatedAt: detail.updatedAt,
     lastScannedAt: detail.lastScannedAt,
+    pinned: detail.pinned,
+    detectedAgents: detail.detectedAgents,
     detectedAgentCount: detail.detectedAgentCount,
     skillCount: detail.skillCount,
     mcpCount: detail.mcpCount,
@@ -1973,6 +1979,8 @@ function demoProjectDetail(rootPath: string): ProjectDetail {
     createdAt: now,
     updatedAt: now,
     lastScannedAt: now,
+    pinned: false,
+    detectedAgents: { codex: 'Codex', 'claude-code': 'Claude Code' },
     detectedAgentCount: 2,
     skillCount: 3,
     mcpCount: 2,

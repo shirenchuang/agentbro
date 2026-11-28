@@ -740,6 +740,14 @@
     "dismiss": "关闭"
   },
   "skills": {
+    "projectLibrary": {
+      "favorite": "收藏",
+      "favorited": "已收藏",
+      "filterAgent": "按 Agent 筛选项目",
+      "allAgents": "所有 Agent",
+      "search": "搜索项目名或路径",
+      "noResults": "没有匹配的项目"
+    },
     "projectPath": {
       "change": "更新项目目录",
       "save": "保存新目录",

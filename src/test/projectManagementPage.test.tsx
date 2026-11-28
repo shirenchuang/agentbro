@@ -11,6 +11,7 @@ import * as tauriPath from '@tauri-apps/api/path'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
 import { getCurrentWebview, type Webview } from '@tauri-apps/api/webview'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../stores/runtimeEnvironmentStore'
+import { useRemoteServerStore } from '../stores/remoteServerStore'
 import { useSkillStoreV2 } from '../stores/skillStoreV2'
 import i18n from '../i18n'
 import type { AddCenterSkillPreview, ProjectActivity, ProjectCandidate, ProjectDetail, ProjectDiscovery, SkillManagerOverview, SkillSummary } from '../services/skillApiV2'
@@ -64,6 +65,8 @@ function makeProject(): ProjectDetail {
     createdAt: '2026-06-19T00:00:00Z',
     updatedAt: '2026-06-19T00:00:00Z',
     lastScannedAt: '2026-06-19T00:00:00Z',
+    pinned: false,
+    detectedAgents: { codex: 'Codex' },
     detectedAgentCount: 1,
     skillCount: 1,
     mcpCount: 1,
@@ -130,6 +133,8 @@ describe('ProjectManagementPage', () => {
     cleanup()
     vi.restoreAllMocks()
     useRuntimeEnvironmentStore.getState().selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
+    useRuntimeEnvironmentStore.setState({ recentProjects: {} })
+    useRemoteServerStore.setState({ remoteHosts: [] })
     const skill = makeSkill()
     const project = makeProject()
     useSkillStoreV2.setState({
@@ -138,6 +143,7 @@ describe('ProjectManagementPage', () => {
       skills: [skill],
       packs: makeOverview(skill).packs,
       projects: [project],
+      projectPinUpdates: {},
       selectedProjectId: null,
       selectedProjectDetail: null,
       projectDetailLoading: false,
@@ -180,6 +186,110 @@ describe('ProjectManagementPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Project directory was moved')
     expect(path).toHaveValue('/moved/project')
+  })
+
+  it('keeps a favorite ahead of more recent projects and ignores stale scan and list data', async () => {
+    await i18n.changeLanguage('en')
+    const first = makeProject()
+    const second = alternateProject()
+    const oldRows = deferred<ProjectDetail[]>()
+    const oldScan = deferred<ProjectDetail>()
+    vi.mocked(skillApiV2.listProjects).mockResolvedValueOnce([first, second]).mockReturnValueOnce(oldRows.promise)
+    vi.mocked(skillApiV2.getProjectDetail).mockImplementation(async (id) => id === first.id ? first : second)
+    vi.spyOn(skillApiV2, 'scanProject').mockReturnValueOnce(oldScan.promise)
+    const setPinned = vi.spyOn(skillApiV2, 'setProjectPinned').mockResolvedValue()
+    render(<ProjectManagementPage />)
+
+    await screen.findByRole('heading', { name: first.name })
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    const favorite = screen.getByRole('button', { name: 'Favorite' })
+    fireEvent.click(favorite)
+    await waitFor(() => expect(favorite).toHaveAttribute('aria-pressed', 'true'))
+    expect(setPinned).toHaveBeenCalledExactlyOnceWith(first.id, true)
+    await act(async () => {
+      oldRows.resolve([first, second])
+      oldScan.resolve(first)
+    })
+    expect(favorite).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(second.name) }))
+    await screen.findByRole('heading', { name: second.name })
+    const sidebar = screen.getByRole('complementary')
+    const projectButtons = within(sidebar).getAllByRole('button').filter((button) => button.classList.contains('sm2__project-item'))
+    expect(projectButtons[0]).toHaveTextContent(first.rootPath)
+    expect(useRuntimeEnvironmentStore.getState().recentProjects.local).toEqual([second.id, first.id])
+  })
+
+  it('filters registered projects by Agent and path while keeping the current selection', async () => {
+    await i18n.changeLanguage('en')
+    const first = makeProject()
+    const second = { ...alternateProject(), name: first.name, detectedAgents: { 'claude-code': 'Claude Code' } }
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([first, second])
+    vi.mocked(skillApiV2.getProjectDetail).mockImplementation(async (id) => id === first.id ? first : second)
+    render(<ProjectManagementPage />)
+
+    await screen.findByRole('heading', { name: first.name })
+    const sidebar = screen.getByRole('complementary')
+    const filter = within(sidebar).getByRole('combobox', { name: 'Filter projects by Agent' })
+    fireEvent.change(filter, { target: { value: 'claude-code' } })
+    expect(within(sidebar).queryByText(first.rootPath)).not.toBeInTheDocument()
+    expect(within(sidebar).getByText(second.rootPath)).toBeInTheDocument()
+    const search = within(sidebar).getByRole('textbox', { name: 'Search by project name or path' })
+    fireEvent.change(search, { target: { value: first.rootPath } })
+    expect(within(sidebar).getByText('No matching projects')).toBeInTheDocument()
+    expect(useSkillStoreV2.getState().selectedProjectDetail?.id).toBe(first.id)
+    fireEvent.change(search, { target: { value: second.rootPath } })
+    fireEvent.click(within(sidebar).getByRole('button', { name: new RegExp(second.rootPath) }))
+    await waitFor(() => expect(useSkillStoreV2.getState().selectedProjectDetail?.id).toBe(second.id))
+  })
+
+  it('restores the last project for each host and discards a favorite reply from another host', async () => {
+    await i18n.changeLanguage('en')
+    const local = makeProject()
+    const favorite = { ...alternateProject(), pinned: true }
+    const remote = { ...local, name: 'Remote agentbro', rootPath: '/srv/agentbro' }
+    useRemoteServerStore.setState({ remoteHosts: [{
+      id: 'studio', name: 'Studio server', sshTarget: 'studio', port: null,
+      identityFile: null, authSocket: null, remoteSocketPath: '/tmp/agentbro.sock', autoConnect: false,
+    }] })
+    useRuntimeEnvironmentStore.getState().rememberProject('local', local.id)
+    vi.mocked(skillApiV2.listProjects).mockImplementation(async () => useRuntimeEnvironmentStore.getState().selectedEnvironmentId === 'studio' ? [remote] : [favorite, local])
+    vi.mocked(skillApiV2.getProjectDetail).mockImplementation(async () => useRuntimeEnvironmentStore.getState().selectedEnvironmentId === 'studio' ? remote : local)
+    useSkillStoreV2.setState({ projects: [favorite, local] })
+    const pending = deferred<void>()
+    const setPinned = vi.spyOn(skillApiV2, 'setProjectPinned').mockReturnValueOnce(pending.promise)
+    render(<SkillManagerShell />)
+
+    await screen.findByRole('heading', { name: local.name })
+    fireEvent.click(screen.getByRole('button', { name: 'Favorite' }))
+    expect(setPinned).toHaveBeenCalledExactlyOnceWith(local.id, true)
+    await act(async () => useRuntimeEnvironmentStore.getState().selectEnvironment('studio'))
+    await screen.findByRole('heading', { name: remote.name })
+    expect(screen.getByText('Studio server')).toBeInTheDocument()
+    await act(async () => pending.resolve())
+    expect(screen.getByRole('button', { name: 'Favorite' })).toHaveAttribute('aria-pressed', 'false')
+    expect(useSkillStoreV2.getState().selectedProjectDetail?.rootPath).toBe(remote.rootPath)
+    await act(async () => useRuntimeEnvironmentStore.getState().selectEnvironment('local'))
+    await screen.findByRole('heading', { name: local.name })
+    const { state } = JSON.parse(window.localStorage.getItem('agentbro-runtime-environment') ?? '{}')
+    expect(state.recentProjects).toEqual({ local: [local.id], studio: [remote.id] })
+  })
+
+  it('reopens the next registered project when saved history starts with a removed project', async () => {
+    const first = { ...makeProject(), pinned: true }
+    const second = alternateProject()
+    window.localStorage.setItem('agentbro-runtime-environment', JSON.stringify({
+      state: { selectedEnvironmentId: 'local', recentProjects: { local: ['removed', second.id] } },
+      version: 0,
+    }))
+    await useRuntimeEnvironmentStore.persist.rehydrate()
+    useSkillStoreV2.setState({ projects: [first, second] })
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([first, second])
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(second)
+    render(<ProjectManagementPage />)
+
+    expect(await screen.findByRole('heading', { name: second.name })).toBeInTheDocument()
+    expect(skillApiV2.getProjectDetail).toHaveBeenCalledExactlyOnceWith(second.id)
   })
 
   it('keeps the registered directory on a failed edit and saves a folder picked on retry', async () => {

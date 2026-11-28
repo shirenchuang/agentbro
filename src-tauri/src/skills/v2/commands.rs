@@ -743,6 +743,11 @@ pub fn remove_skill_project_v2(project_id: String) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
+pub fn set_skill_project_pinned_v2(project_id: String, pinned: bool) -> Result<(), String> {
+    svc()?.set_project_pinned(&project_id, pinned)
+}
+
+#[tauri::command(async)]
 pub fn get_skill_project_detail_v2(project_id: String) -> Result<ProjectDetail, String> {
     svc()?.get_project_detail(&project_id)
 }

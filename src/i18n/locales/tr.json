@@ -594,6 +594,14 @@
     "dismiss": "Kapat"
   },
   "skills": {
+    "projectLibrary": {
+      "favorite": "Favoriye ekle",
+      "favorited": "Favorilere eklendi",
+      "filterAgent": "Projeleri aracıya göre filtrele",
+      "allAgents": "Tüm aracılar",
+      "search": "Proje adı veya yolu ile ara",
+      "noResults": "Eşleşen proje yok"
+    },
     "projectPath": {
       "change": "Proje dizinini değiştir",
       "save": "Yeni dizini kaydet",

@@ -699,6 +699,14 @@
     "dismiss": "Dismiss"
   },
   "skills": {
+    "projectLibrary": {
+      "favorite": "Favorite",
+      "favorited": "Favorited",
+      "filterAgent": "Filter projects by Agent",
+      "allAgents": "All Agents",
+      "search": "Search by project name or path",
+      "noResults": "No matching projects"
+    },
     "projectPath": {
       "change": "Change directory",
       "save": "Save directory",

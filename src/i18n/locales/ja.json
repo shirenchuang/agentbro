@@ -700,6 +700,14 @@
     "dismiss": "閉じる"
   },
   "skills": {
+    "projectLibrary": {
+      "favorite": "お気に入り",
+      "favorited": "お気に入り登録済み",
+      "filterAgent": "エージェントでプロジェクトを絞り込む",
+      "allAgents": "すべてのエージェント",
+      "search": "プロジェクト名またはパスで検索",
+      "noResults": "一致するプロジェクトがありません"
+    },
     "projectPath": {
       "change": "プロジェクトの場所を変更",
       "save": "新しい場所を保存",

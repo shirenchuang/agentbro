@@ -76,6 +76,7 @@ STATE_MUTATING_COMMANDS = {
     "add_skill_project_v2",
     "update_skill_project_path_v2",
     "remove_skill_project_v2",
+    "set_skill_project_pinned_v2",
     "get_skill_project_detail_v2",
     "scan_skill_project_v2",
     "install_center_skills_to_project_v2",
@@ -2631,7 +2632,7 @@ def project_summary(project):
         key: detail[key]
         for key in (
             "id", "name", "rootPath", "createdAt", "updatedAt", "lastScannedAt",
-            "detectedAgentCount", "skillCount", "mcpCount", "pluginCount",
+            "pinned", "detectedAgents", "detectedAgentCount", "skillCount", "mcpCount", "pluginCount",
             "instructionCount", "issueCount",
         )
     }
@@ -2722,6 +2723,8 @@ def scan_project_data(project):
         "createdAt": project.get("createdAt", stamp),
         "updatedAt": project.get("updatedAt", stamp),
         "lastScannedAt": project.get("lastScannedAt"),
+        "pinned": project.get("pinned", False),
+        "detectedAgents": {agent["agentId"]: agent["displayName"] for agent in agents},
         "detectedAgentCount": len(agents),
         "skillCount": skill_count,
         "mcpCount": 0,
@@ -5078,6 +5081,15 @@ def dispatch():
         return update_project_path(args["projectId"], args["expectedRootPath"], args["rootPath"])
     if command == "remove_skill_project_v2":
         STATE["projects"].pop(args["projectId"], None)
+        save_state()
+        return None
+    if command == "set_skill_project_pinned_v2":
+        project = STATE["projects"].get(args["projectId"])
+        if not project:
+            raise ValueError("Project not found")
+        if not isinstance(args["pinned"], bool):
+            raise ValueError("Expected a boolean favorite state")
+        project["pinned"] = args["pinned"]
         save_state()
         return None
     if command in ("get_skill_project_detail_v2", "scan_skill_project_v2"):

@@ -91,6 +91,50 @@ mod tests {
     use crate::skills::installer::TempInstallDir;
 
     #[test]
+    fn project_favorites_preserve_scan_metadata_and_list_detected_agents() {
+        let fixture = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path().join("project");
+        let other = fixture.path().join("other");
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::write(root.join(".codex/config.toml"), "").unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let db = fixture.path().join("projects.sqlite");
+        let service = Service::new(&db, fixture.path().to_owned()).unwrap();
+        let before = service
+            .add_project(root.display().to_string())
+            .unwrap()
+            .summary;
+        service.add_project(other.display().to_string()).unwrap();
+        assert!(!before.pinned);
+        assert_eq!(
+            before.detected_agents.get("codex").map(String::as_str),
+            Some("Codex")
+        );
+
+        service.set_project_pinned(&before.id, true).unwrap();
+        drop(service);
+        let service = Service::new(&db, fixture.path().to_owned()).unwrap();
+        let rows = service.list_projects().unwrap();
+        let pinned = &rows[0];
+        assert!(pinned.pinned);
+        assert_eq!(pinned.id, before.id);
+        assert_eq!(pinned.last_scanned_at, before.last_scanned_at);
+        assert_eq!(pinned.updated_at, before.updated_at);
+        assert_eq!(pinned.detected_agents, before.detected_agents);
+
+        service.set_project_pinned(&before.id, false).unwrap();
+        assert!(
+            !service
+                .get_project_detail(&before.id)
+                .unwrap()
+                .summary
+                .pinned
+        );
+        service.remove_project(&before.id).unwrap();
+        assert!(service.set_project_pinned(&before.id, true).is_err());
+    }
+
+    #[test]
     fn relocating_a_project_preserves_legacy_registration_and_reuses_the_new_path() {
         const LEGACY_ID: &str = "project-0123456789abcdef";
         const CREATED: &str = "2000-01-01T00:00:00Z";
