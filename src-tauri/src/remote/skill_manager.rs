@@ -755,6 +755,51 @@ json.dump = fail_snapshot_write
     }
 
     #[test]
+    fn remote_project_scans_preserve_the_last_completion_for_a_missing_directory() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("project");
+        let other = home.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let registered = run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({ "rootPath": &root }),
+        );
+        run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({ "rootPath": &other }),
+        );
+        let id = registered["id"].as_str().unwrap();
+        let state_path = home.path().join(".agentbro/skill-manager-remote.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let previous = "2000-01-01T00:00:00Z";
+        state["projects"][id]["lastScannedAt"] = serde_json::json!(previous);
+        let before = serde_json::to_vec(&state).unwrap();
+        std::fs::write(&state_path, &before).unwrap();
+
+        let args = serde_json::json!({ "projectId": id });
+        let detail = run_script(home.path(), "get_skill_project_detail_v2", args.clone());
+        assert_eq!(detail["lastScannedAt"], previous);
+        let moved = root.with_file_name("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        let missing = run_script(home.path(), "scan_skill_project_v2", args.clone());
+        assert_eq!(missing["lastScannedAt"], previous);
+        assert_eq!(missing["health"][0]["kind"], "project_missing");
+        let projects = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        assert_eq!(projects.as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+        std::fs::rename(moved, root).unwrap();
+        let recovered = run_script(home.path(), "scan_skill_project_v2", args);
+        assert_ne!(recovered["lastScannedAt"], previous);
+        assert_eq!(recovered["issueCount"], 0);
+    }
+
+    #[test]
     fn remote_project_skill_install_keeps_writes_inside_the_registered_project() {
         let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
             .expect("temporary remote home");

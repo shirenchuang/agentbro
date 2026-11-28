@@ -7,13 +7,18 @@ import { isTauri } from '../../services/tauriApi'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
 import { AgentIconBadge } from './AgentIconBadge'
 import { ProjectConversationMigration } from './ProjectConversationMigration'
+import { ProjectActivityPanel } from './ProjectActivityPanel'
 import { ProjectImportPanel } from './ProjectImportPanel'
 import { ProjectSkillLockPanel } from './ProjectSkillLockPanel'
 
 type ProjectTab = 'overview' | 'skills' | 'mcp' | 'plugins' | 'instructions' | 'config' | 'conversations'
 
-function showProjectPathError(error: unknown) {
-  useSkillStoreV2.getState().setError(String(error))
+function runProjectPathAction(action: () => Promise<void>) {
+  const view = captureProjectView(useSkillStoreV2.getState().selectedProjectId)
+  if (!view.isSelected()) return
+  void action().catch((error: unknown) => {
+    if (view.isSelected()) useSkillStoreV2.getState().setError(String(error))
+  })
 }
 
 export function ProjectManagementPage() {
@@ -51,7 +56,7 @@ export function ProjectManagementPage() {
     )
   }, [query, state.projects])
 
-  const detail = state.selectedProjectDetail?.id === state.selectedProjectId ? state.selectedProjectDetail : null
+  const detail = environmentId === state.runtimeEnvironmentId && state.selectedProjectDetail?.id === state.selectedProjectId ? state.selectedProjectDetail : null
 
   const refreshProjects = async () => {
     setBusy(true)
@@ -90,7 +95,7 @@ export function ProjectManagementPage() {
             placeholder="搜索项目名或路径"
           />
 
-          {state.projects.length > 0 && (filteredProjects.length === 0 ? (
+          {environmentId === state.runtimeEnvironmentId && state.projects.length > 0 && (filteredProjects.length === 0 ? (
             <div className="sm2__empty sm2__empty--compact">没有匹配的项目</div>
           ) : (
             <div className="sm2__project-list">
@@ -118,7 +123,7 @@ export function ProjectManagementPage() {
             </div>
           ) : (
             <ProjectDetailView
-              key={detail.id}
+              key={`${environmentId}:${environmentRevision}:${detail.id}`}
               detail={detail}
               tab={tab}
               onTab={setTab}
@@ -156,17 +161,12 @@ function ProjectDetailView({
 }) {
   const { t } = useTranslation()
   const local = useRuntimeEnvironmentStore((state) => state.selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID)
+  const environmentRevision = useRuntimeEnvironmentStore((state) => state.selectionRevision)
+  const scanRecord = useSkillStoreV2((state) => state.projectScans[detail.id])
   const conversationMigration = local && isTauri()
-  const [scanning, setScanning] = useState(false)
-  const busy = projectDetailLoading || scanning
-  const onScan = async () => {
-    setScanning(true)
-    try {
-      await scanProject()
-    } finally {
-      setScanning(false)
-    }
-  }
+  const scan = scanRecord?.revision === environmentRevision ? scanRecord : null
+  const scanning = scan?.status === 'running'
+  const scanError = scan?.status === 'failed' ? scan.error : null
   const tabs: Array<{ id: ProjectTab; label: string }> = [
     { id: 'overview', label: '概览' },
     { id: 'skills', label: `Skills (${detail.skillCount})` },
@@ -179,6 +179,7 @@ function ProjectDetailView({
   const visibleAgents = agentFilter === 'all'
     ? detail.agents
     : detail.agents.filter((agent) => agent.agentId === agentFilter)
+  const health = [...detail.health, ...visibleAgents.flatMap((agent) => agent.health)].filter((issue) => issue.message !== scanError)
 
   return (
     <div className="sm2__project-workspace">
@@ -186,7 +187,7 @@ function ProjectDetailView({
         <div className="sm2__project-hero-main">
           <h3>{detail.name}</h3>
           <code>{detail.rootPath}</code>
-          <span>{detail.lastScannedAt ? `上次扫描 ${formatDate(detail.lastScannedAt)}` : '尚未扫描'}</span>
+          <span>{detail.lastScannedAt ? t('skills.projectActivity.lastScan', { date: formatDate(detail.lastScannedAt) }) : t('skills.projectActivity.notScanned')}</span>
         </div>
         <div className="sm2__project-agent-chips">
           <button className={agentFilter === 'all' ? 'active' : ''} onClick={() => onAgentFilter('all')}>
@@ -204,11 +205,11 @@ function ProjectDetailView({
           ))}
         </div>
         <div className="sm2__btn-row sm2__project-actions">
-          <button className="sm2__btn" disabled={busy} onClick={() => void skillApiV2.openPath(detail.rootPath).catch(showProjectPathError)}>打开</button>
-          <button className="sm2__btn" disabled={busy} onClick={onScan}>{busy ? '扫描中…' : '重新扫描'}</button>
+          <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => runProjectPathAction(() => skillApiV2.openPath(detail.rootPath))}>打开</button>
+          <button className="sm2__btn" disabled={projectDetailLoading || scanning} onClick={() => void scanProject()}>{scanning ? t('skills.projectActivity.scanning') : t('skills.projectActivity.scan')}</button>
           <button
             className="sm2__btn sm2__btn--danger-ghost"
-            disabled={busy}
+            disabled={projectDetailLoading}
             onClick={() => {
               if (window.confirm(`从列表移除项目 ${detail.name}？不会删除项目文件。`)) onRemove()
             }}
@@ -218,9 +219,10 @@ function ProjectDetailView({
         </div>
       </div>
 
-      {(detail.health.length > 0 || visibleAgents.some((agent) => agent.health.length > 0)) && (
+      {scanError && <div className="sm2__error" role="alert">{t('skills.projectActivity.scanFailed', { error: scanError })}</div>}
+      {health.length > 0 && (
         <div className="sm2__notice sm2__notice--warn">
-          {[...detail.health, ...visibleAgents.flatMap((agent) => agent.health)].map((issue) => issue.message).join('；')}
+          {health.map((issue) => issue.message).join('；')}
         </div>
       )}
 
@@ -254,7 +256,11 @@ function ProjectDetailView({
       </div>
 
       <div className="sm2__subtab-body">
-        {tab === 'overview' && <ProjectOverview agents={visibleAgents} />}
+        {tab === 'overview' && <>
+          {conversationMigration && <ProjectActivityPanel project={detail} />}
+          {!local && <p className="sm2__notice">{t('skills.projectActivity.localHistory')}</p>}
+          <ProjectOverview agents={visibleAgents} />
+        </>}
         {tab === 'skills' && <ProjectSkills projectId={detail.id} agents={visibleAgents} />}
         {tab === 'mcp' && <ProjectMcp agents={visibleAgents} />}
         {tab === 'plugins' && <ProjectPlugins agents={visibleAgents} />}
@@ -439,7 +445,7 @@ function ProjectSkills({ projectId, agents }: { projectId: string; agents: Proje
             {skill.description && <p>{skill.description}</p>}
             <code>{skill.path}</code>
             <div className="sm2__btn-row">
-              <button className="sm2__btn" onClick={() => void skillApiV2.revealPath(skill.path).catch(showProjectPathError)}>定位</button>
+              <button className="sm2__btn" onClick={() => runProjectPathAction(() => skillApiV2.revealPath(skill.path))}>定位</button>
               <button className="sm2__btn sm2__btn--primary" disabled={importing === importKey} onClick={() => importSkill(agent, skill)}>
                 {importing === importKey ? '导入中…' : skill.status === 'centerDiff' ? '更新中心库' : '导入中心库'}
               </button>
@@ -505,7 +511,7 @@ function ProjectInstructions({ detail, agentFilter }: { detail: ProjectDetail; a
             <span>{file.bytes ? `${Math.round(file.bytes / 1024)} KB` : '已检测'}</span>
             <code>{file.path}</code>
           </div>
-          <button className="sm2__btn" onClick={() => void skillApiV2.openPath(file.path).catch(showProjectPathError)}>打开</button>
+          <button className="sm2__btn" onClick={() => runProjectPathAction(() => skillApiV2.openPath(file.path))}>打开</button>
         </div>
       ))}
     </div>
@@ -530,7 +536,7 @@ function ProjectConfig({ agents }: { agents: ProjectAgentDetail[] }) {
             <span>{agent.displayName}</span>
             <code>{path}</code>
           </div>
-            <button className="sm2__btn" onClick={() => void skillApiV2.revealPath(path).catch(showProjectPathError)}>定位</button>
+            <button className="sm2__btn" onClick={() => runProjectPathAction(() => skillApiV2.revealPath(path))}>定位</button>
         </div>
       ))}
     </div>

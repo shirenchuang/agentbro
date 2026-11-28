@@ -1549,15 +1549,15 @@ impl Service {
         let now = db::now_iso();
         self.db.with_conn(|c| {
             c.execute(
-                "INSERT INTO projects(id, name, root_path, created_at, updated_at, last_scanned_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?4)
-                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at, last_scanned_at = excluded.last_scanned_at",
+                "INSERT INTO projects(id, name, root_path, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name",
                 params![id, name, root_path, now],
             )
             .map_err(|e| e.to_string())?;
             Ok(())
         })?;
-        self.get_project_detail(&id)
+        self.scan_project(&id)
     }
 
     pub fn remove_project(&self, project_id: &str) -> Result<(), String> {
@@ -1582,16 +1582,30 @@ impl Service {
     }
 
     pub fn scan_project(&self, project_id: &str) -> Result<ProjectDetail, String> {
+        let mut detail = self.get_project_detail(project_id)?;
+        if detail
+            .health
+            .iter()
+            .any(|issue| issue.kind == "project_missing")
+        {
+            return Ok(detail);
+        }
         let now = db::now_iso();
         self.db.with_conn(|c| {
-            c.execute(
-                "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1",
-                params![project_id, now],
-            )
-            .map_err(|e| e.to_string())?;
+            let changed = c
+                .execute(
+                    "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    params![project_id, now],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err(format!("Project not found: {project_id}"));
+            }
             Ok(())
         })?;
-        self.get_project_detail(project_id)
+        detail.summary.last_scanned_at = Some(now.clone());
+        detail.summary.updated_at = now;
+        Ok(detail)
     }
 
     pub fn install_center_skills_to_project(

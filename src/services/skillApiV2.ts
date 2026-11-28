@@ -58,6 +58,16 @@ export interface ProjectDiscovery {
   unavailableSources: ProjectDiscoverySource[]
 }
 
+export interface ProjectRecentConversation extends ProjectConversationSummary {
+  source: ProjectDiscoverySource
+}
+
+export interface ProjectActivity {
+  git: ProjectCandidate['git']
+  conversations: ProjectRecentConversation[]
+  unavailableSources: ProjectDiscoverySource[]
+}
+
 export interface ConversationMigrationSelection {
   projectId: string
   sessionIds: string[]
@@ -89,6 +99,10 @@ export interface ConversationMigrationPreview {
       }
     }>
   }
+}
+
+export type ProjectConversationHistory = ConversationMigrationPreview['bundle']['conversations'][number] & {
+  earlierMessages: number
 }
 
 export interface MigratedConversation {
@@ -1687,6 +1701,10 @@ export const skillApiV2 = {
   listProjects: () =>
     isTauriRuntime() ? invoke<ProjectSummary[]>('list_skill_projects_v2') : Promise.resolve(demoProjectSummaries()),
   discoverProjects: () => invoke<ProjectDiscovery>('discover_skill_projects_v2', undefined, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  getProjectActivity: (projectId: string) =>
+    invoke<ProjectActivity>('get_project_activity_v2', { projectId }, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  readProjectConversation: (projectId: string, source: ProjectDiscoverySource, sessionId: string) =>
+    invoke<ProjectConversationHistory>('read_project_conversation_v2', { projectId, source, sessionId }, LOCAL_RUNTIME_ENVIRONMENT_ID),
   addProject: (rootPath: string) =>
     isTauriRuntime() ? invoke<ProjectDetail>('add_skill_project_v2', { rootPath }) : Promise.resolve(demoProjectDetail(rootPath)),
   removeProject: (projectId: string) =>

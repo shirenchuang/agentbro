@@ -700,6 +700,18 @@
     "dismiss": "閉じる"
   },
   "skills": {
+    "projectActivity": {
+      "recent": "最近の会話",
+      "viewHistory": "履歴を表示",
+      "earlierMessages": "元の会話にはこれより前のメッセージが {{count}} 件あります。",
+      "close": "閉じる",
+      "lastScan": "最後に完了したスキャン {{date}}",
+      "notScanned": "完了したスキャンはありません",
+      "scan": "再スキャン",
+      "scanning": "スキャン中…",
+      "scanFailed": "スキャンに失敗しました。{{error}}",
+      "localHistory": "最近の会話履歴はこのデバイスのプロジェクトで確認できます。"
+    },
     "projectImport": {
       "chooseFolder": "プロジェクトフォルダーを選択",
       "discover": "最近のプロジェクト",

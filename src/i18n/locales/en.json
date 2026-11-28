@@ -699,6 +699,18 @@
     "dismiss": "Dismiss"
   },
   "skills": {
+    "projectActivity": {
+      "recent": "Recent conversations",
+      "viewHistory": "View history",
+      "earlierMessages": "{{count}} earlier messages are available in the source history.",
+      "close": "Close",
+      "lastScan": "Last completed scan {{date}}",
+      "notScanned": "No completed scan yet",
+      "scan": "Rescan",
+      "scanning": "Scanning…",
+      "scanFailed": "Scan failed. {{error}}",
+      "localHistory": "Recent conversation history is available for projects on this device."
+    },
     "projectImport": {
       "chooseFolder": "Choose project folder",
       "discover": "Recent projects",

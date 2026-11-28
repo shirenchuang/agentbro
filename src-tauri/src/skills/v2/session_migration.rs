@@ -2,6 +2,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod codex_source;
+pub(super) mod project_activity;
 pub(super) mod project_discovery;
 mod zcode;
 
@@ -26,6 +27,13 @@ pub enum ConversationAgent {
 }
 
 impl ConversationAgent {
+    const SOURCES: [Self; 4] = [
+        Self::Codex,
+        Self::ClaudeCode,
+        Self::Zcode,
+        Self::Antigravity,
+    ];
+
     fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -291,20 +299,45 @@ pub fn preview(service: &Service, selection: HandoffSelection) -> Result<Handoff
     let project_root = service.project_root(&selection.project_id)?;
     let target = existing_directory(Path::new(&selection.target_directory))?;
     let scope = project_directories(Path::new(&project_root));
-    let mut selected: HashSet<_> = selection.session_ids.iter().cloned().collect();
+    let (source, target_agent) = selection.direction.agents();
+    let conversations = read_conversations(service, source, &scope, selection.session_ids)?;
+    let bundle = HandoffBundle {
+        version: 1,
+        source,
+        target: target_agent,
+        project_root,
+        target_directory: target
+            .to_str()
+            .ok_or("The folder path is not valid UTF-8.")?
+            .to_owned(),
+        conversations,
+    };
+    let hash = Sha256::digest(serde_json::to_vec(&bundle).map_err(|err| err.to_string())?);
+    Ok(HandoffPreview {
+        bundle,
+        revision: format!("{hash:x}"),
+    })
+}
+
+fn read_conversations(
+    service: &Service,
+    source: ConversationAgent,
+    scope: &[PathBuf],
+    ids: Vec<String>,
+) -> Result<Vec<PortableSession>, String> {
+    let mut selected: HashSet<_> = ids.into_iter().collect();
     if selected.is_empty() {
         return Err("Select at least one conversation.".to_string());
     }
     let mut conversations = Vec::new();
     let mut git_by_directory = HashMap::new();
-    let (source, target_agent) = selection.direction.agents();
     match source {
         ConversationAgent::Zcode => {
             let database = zcode_history::database_path(service.home());
             let mut connection =
                 zcode_history::open_database(&database).map_err(|err| err.to_string())?;
             let snapshot = connection.transaction().map_err(|err| err.to_string())?;
-            for summary in catalog(&snapshot, Some(&scope))? {
+            for summary in catalog(&snapshot, Some(scope))? {
                 if selected.remove(&summary.id) {
                     let (messages, issue) =
                         match zcode_history::query_messages(&snapshot, &summary.id) {
@@ -322,7 +355,7 @@ pub fn preview(service: &Service, selection: HandoffSelection) -> Result<Handoff
             }
         }
         ConversationAgent::Codex => {
-            for row in codex_source::catalog(service.home(), Some(&scope))? {
+            for row in codex_source::catalog(service.home(), Some(scope))? {
                 if selected.remove(&row.summary.id) {
                     let (messages, issue) = match codex_source::messages(&row) {
                         Ok((messages, partial)) => (messages, partial.then_some("partial")),
@@ -350,7 +383,7 @@ pub fn preview(service: &Service, selection: HandoffSelection) -> Result<Handoff
             }
         }
         ConversationAgent::ClaudeCode => {
-            for row in claude::catalog(service.home(), Some(&scope))? {
+            for row in claude::catalog(service.home(), Some(scope))? {
                 if selected.remove(&row.summary.id) {
                     let (messages, issue, context) = match claude::messages(&row) {
                         Ok(history) => (
@@ -371,7 +404,7 @@ pub fn preview(service: &Service, selection: HandoffSelection) -> Result<Handoff
             }
         }
         ConversationAgent::Antigravity => {
-            for row in antigravity::catalog(service.home(), Some(&scope))? {
+            for row in antigravity::catalog(service.home(), Some(scope))? {
                 if selected.remove(&row.summary.id) {
                     let (messages, issue) = match antigravity::messages(&row) {
                         Ok((messages, partial)) => (messages, partial.then_some("partial")),
@@ -394,22 +427,7 @@ pub fn preview(service: &Service, selection: HandoffSelection) -> Result<Handoff
                 .to_string(),
         );
     }
-    let bundle = HandoffBundle {
-        version: 1,
-        source,
-        target: target_agent,
-        project_root,
-        target_directory: target
-            .to_str()
-            .ok_or("The folder path is not valid UTF-8.")?
-            .to_owned(),
-        conversations,
-    };
-    let hash = Sha256::digest(serde_json::to_vec(&bundle).map_err(|err| err.to_string())?);
-    Ok(HandoffPreview {
-        bundle,
-        revision: format!("{hash:x}"),
-    })
+    Ok(conversations)
 }
 
 fn portable_messages(
@@ -735,6 +753,26 @@ mod tests {
             ["archived", "saved"]
         );
         assert!(catalog[0].archived && !catalog[0].directory_exists);
+
+        let activity = project_activity::recent(&service, &project_id).unwrap();
+        assert_eq!(activity.conversations.len(), 2);
+        let saved = project_activity::history(
+            &service,
+            &project_id,
+            ConversationAgent::Zcode,
+            "saved".into(),
+        )
+        .unwrap();
+        assert_eq!(saved.earlier_messages, 0);
+        assert_eq!(saved.conversation.messages.len(), 4);
+        assert_eq!(saved.conversation.messages[0].text, "message-1");
+        assert!(project_activity::history(
+            &service,
+            &project_id,
+            ConversationAgent::Zcode,
+            "unrelated".into()
+        )
+        .is_err());
 
         let input = HandoffSelection {
             project_id,

@@ -11,6 +11,7 @@ use crate::skills::v2::service::{
     DeleteUnmanagedAgentSkillsResult, Service, UpsertPackInput,
 };
 use crate::skills::v2::{diagnosis, fsutil, session_migration, snapshot};
+use session_migration::project_activity::{ProjectActivity, ProjectConversationHistory};
 use session_migration::project_discovery::ProjectDiscovery;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -696,6 +697,30 @@ pub async fn discover_skill_projects_v2() -> Result<ProjectDiscovery, String> {
     tokio::task::spawn_blocking(move || service.discover_projects())
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_project_activity_v2(project_id: String) -> Result<ProjectActivity, String> {
+    let service = svc()?;
+    tokio::task::spawn_blocking(move || {
+        session_migration::project_activity::recent(&service, &project_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_project_conversation_v2(
+    project_id: String,
+    source: session_migration::ConversationAgent,
+    session_id: String,
+) -> Result<ProjectConversationHistory, String> {
+    let service = svc()?;
+    tokio::task::spawn_blocking(move || {
+        session_migration::project_activity::history(&service, &project_id, source, session_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command(async)]

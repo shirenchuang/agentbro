@@ -5668,6 +5668,58 @@
   font-size: 12px;
 }
 
+.sm2__project-activity {
+  margin-bottom: 14px;
+}
+
+.sm2__project-activity-git {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0 0 12px;
+}
+
+.sm2__project-activity-git dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-recent-conversations {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sm2__project-recent-conversations li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-recent-conversations li code,
+.sm2__project-recent-conversations li strong {
+  display: block;
+}
+
+.sm2__project-conversation-history article {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-conversation-history article p {
+  white-space: pre-wrap;
+}
+
+.sm2__project-conversation-history time {
+  margin-inline-start: 8px;
+}
+
 .sm2__project-workspace {
   display: flex;
   flex-direction: column;

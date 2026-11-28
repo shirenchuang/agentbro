@@ -13,7 +13,7 @@ import { getCurrentWebview, type Webview } from '@tauri-apps/api/webview'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../stores/runtimeEnvironmentStore'
 import { useSkillStoreV2 } from '../stores/skillStoreV2'
 import i18n from '../i18n'
-import type { AddCenterSkillPreview, ProjectCandidate, ProjectDetail, ProjectDiscovery, SkillManagerOverview, SkillSummary } from '../services/skillApiV2'
+import type { AddCenterSkillPreview, ProjectActivity, ProjectCandidate, ProjectDetail, ProjectDiscovery, SkillManagerOverview, SkillSummary } from '../services/skillApiV2'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn().mockResolvedValue(undefined) }))
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn().mockResolvedValue(undefined) }))
@@ -141,6 +141,7 @@ describe('ProjectManagementPage', () => {
       selectedProjectId: null,
       selectedProjectDetail: null,
       projectDetailLoading: false,
+      projectScans: {},
       loading: false,
       error: null,
       settings: makeOverview(skill).settings,
@@ -150,6 +151,7 @@ describe('ProjectManagementPage', () => {
     vi.spyOn(skillApiV2, 'overview').mockResolvedValue(makeOverview(skill))
     vi.spyOn(skillApiV2, 'listProjects').mockResolvedValue([project])
     vi.spyOn(skillApiV2, 'getProjectDetail').mockResolvedValue(project)
+    vi.spyOn(skillApiV2, 'getProjectActivity').mockResolvedValue({ git: null, conversations: [], unavailableSources: [] })
   })
 
   it('imports a folder chosen from the native picker and opens its overview', async () => {
@@ -261,6 +263,73 @@ describe('ProjectManagementPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: '打开' }))
     expect(openPath).toHaveBeenCalledWith('/Users/me/agentbro')
     expect(await screen.findByText(/Project path no longer exists/)).toBeInTheDocument()
+  })
+
+  it('shows recent scoped conversations and opens the selected original Codex thread', async () => {
+    await i18n.changeLanguage('en')
+    vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
+    const id = 'e96e61cb-62b3-46e3-adc5-4a30b120be75'
+    const row = { id, title: 'Investigate the build', cwd: '/Users/me/agentbro', source: 'codex' as const, updatedAt: null, archived: true, directoryExists: true }
+    vi.mocked(skillApiV2.getProjectActivity).mockResolvedValue({
+      git: { worktree: row.cwd, commonDirectory: '/repo/.git', commit: 'abc', branch: 'topic' },
+      conversations: [row], unavailableSources: ['antigravity'],
+    })
+    const read = vi.spyOn(skillApiV2, 'readProjectConversation').mockResolvedValue({
+      ...row, earlierMessages: 2, readIssue: null, git: null,
+      messages: [{ id: 'answer', role: 'assistant', timestamp: null, text: 'Build passed after the change.' }],
+    })
+    const open = vi.spyOn(skillApiV2, 'openMigratedCodexThread').mockResolvedValue()
+    render(<ProjectManagementPage />)
+    expect(await screen.findByText('/repo/.git')).toBeInTheDocument()
+    expect(await screen.findByText(/History could not be read from Antigravity/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'View history' }))
+    const dialog = await screen.findByRole('dialog', { name: row.title })
+    expect(await within(dialog).findByText('Build passed after the change.')).toBeInTheDocument()
+    expect(within(dialog).getByText(/2 earlier messages/)).toBeInTheDocument()
+    expect(read).toHaveBeenCalledExactlyOnceWith('project-1', 'codex', id)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open in Codex' }))
+    expect(open).toHaveBeenCalledExactlyOnceWith(id)
+  })
+
+  it('retains the completed scan and applies the returned inventory directly after retry', async () => {
+    await i18n.changeLanguage('en')
+    const initial = makeProject()
+    const newScan = { ...initial, skillCount: 2, lastScannedAt: '2026-11-26T12:00:00Z' }
+    const scan = vi.spyOn(skillApiV2, 'scanProject').mockRejectedValueOnce(new Error('Permission denied')).mockResolvedValueOnce(newScan)
+    render(<ProjectManagementPage />)
+    const before = await screen.findByText(/Last completed scan/)
+    const lastCompleted = before.textContent
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Permission denied')
+    expect(before).toHaveTextContent(lastCompleted || '')
+    expect(screen.getByRole('button', { name: 'Skills (1)' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    expect(await screen.findByRole('button', { name: 'Skills (2)' })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(scan).toHaveBeenCalledTimes(2)
+    expect(skillApiV2.listProjects).toHaveBeenCalledTimes(1)
+    expect(skillApiV2.getProjectDetail).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the current project activity when the preceding project returns late', async () => {
+    await i18n.changeLanguage('en')
+    vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
+    const first = makeProject()
+    const second = alternateProject()
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([first, second])
+    vi.mocked(skillApiV2.getProjectDetail).mockImplementation(async (id) => id === first.id ? first : second)
+    const pending = deferred<ProjectActivity>()
+    const row = { id: 'kept', source: 'zcode' as const, title: 'Current project session', cwd: second.rootPath, archived: false, directoryExists: true, updatedAt: null }
+    vi.mocked(skillApiV2.getProjectActivity).mockImplementation((id) => id === first.id
+      ? pending.promise
+      : Promise.resolve({ git: null, conversations: [row], unavailableSources: [] }))
+    render(<ProjectManagementPage />)
+    await waitFor(() => expect(skillApiV2.getProjectActivity).toHaveBeenCalledWith(first.id))
+    fireEvent.click(screen.getByRole('button', { name: /Second project/ }))
+    expect(await screen.findByText(row.title)).toBeInTheDocument()
+    await act(async () => { pending.resolve({ git: null, conversations: [{ ...row, title: 'Late previous project' }], unavailableSources: [] }) })
+    expect(screen.queryByText('Late previous project')).not.toBeInTheDocument()
+    expect(screen.getByText(row.title)).toBeInTheDocument()
   })
 
   it('renders project resources and installs a center skill into the project', async () => {
@@ -599,6 +668,7 @@ describe('ProjectManagementPage', () => {
     ['安装 Skill', 'installCenterSkillsToProject'],
     ['应用技能包', 'installSkillPackToProject'],
   ] as const)('keeps the selected project when %s finishes in another project', async (button, method) => {
+    await i18n.changeLanguage('zh')
     const first = makeProject()
     const second = alternateProject()
     const pending = deferred<ProjectDetail>()

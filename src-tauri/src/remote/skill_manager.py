@@ -2635,12 +2635,21 @@ def project_summary(project):
 
 
 def scan_project_data(project):
-    root = project_root_path(project["rootPath"])
     agents = []
     instructions = []
     health = []
+    try:
+        root = project_root_path(project["rootPath"])
+    except (OSError, ValueError) as error:
+        root = pathlib.Path(project["rootPath"])
+        health.append({
+            "agentId": None,
+            "kind": "project_missing",
+            "severity": "error",
+            "message": f"Project directory is unavailable: {error}",
+        })
     skill_count = 0
-    for spec in AGENTS:
+    for spec in AGENTS if not health else []:
         skill_roots = [
             root / ".agents" / "skills",
             root / spec["skills"],
@@ -2706,8 +2715,8 @@ def scan_project_data(project):
         "name": project["name"],
         "rootPath": str(root),
         "createdAt": project.get("createdAt", stamp),
-        "updatedAt": stamp,
-        "lastScannedAt": stamp,
+        "updatedAt": project.get("updatedAt", stamp),
+        "lastScannedAt": project.get("lastScannedAt"),
         "detectedAgentCount": len(agents),
         "skillCount": skill_count,
         "mcpCount": 0,
@@ -2718,6 +2727,16 @@ def scan_project_data(project):
         "instructions": instructions,
         "health": health,
     }
+
+
+def record_project_scan(project):
+    detail = scan_project_data(project)
+    if not any(issue["kind"] == "project_missing" for issue in detail["health"]):
+        stamp = now()
+        for field in ("updatedAt", "lastScannedAt"):
+            detail[field] = project[field] = stamp
+        save_state()
+    return detail
 
 
 def install_to_project(project_id, agent_id, skill_ids, mode):
@@ -2743,7 +2762,7 @@ def install_to_project(project_id, agent_id, skill_ids, mode):
         if target.exists() or target.is_symlink():
             remove_path(target)
         copy_or_link(source, target, mode)
-    return scan_project_data(project)
+    return record_project_scan(project)
 
 
 def run_repository_git(root, *args, deadline=None):
@@ -5015,16 +5034,14 @@ def dispatch():
     if command == "add_skill_project_v2":
         root = project_root_path(args["rootPath"])
         project_id = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-        project = {
+        project = STATE["projects"].setdefault(project_id, {
             "id": project_id,
             "name": root.name,
             "rootPath": str(root),
             "createdAt": now(),
             "updatedAt": now(),
-        }
-        STATE["projects"][project_id] = project
-        save_state()
-        return scan_project_data(project)
+        })
+        return record_project_scan(project)
     if command == "remove_skill_project_v2":
         STATE["projects"].pop(args["projectId"], None)
         save_state()
@@ -5033,11 +5050,9 @@ def dispatch():
         project = STATE["projects"].get(args["projectId"])
         if not project:
             raise ValueError("Project not found")
-        detail = scan_project_data(project)
-        project["updatedAt"] = detail["updatedAt"]
-        project["lastScannedAt"] = detail["lastScannedAt"]
-        save_state()
-        return detail
+        if command == "scan_skill_project_v2":
+            return record_project_scan(project)
+        return scan_project_data(project)
     if command == "install_center_skills_to_project_v2":
         return install_to_project(
             args["projectId"],

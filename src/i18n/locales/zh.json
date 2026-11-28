@@ -740,6 +740,18 @@
     "dismiss": "关闭"
   },
   "skills": {
+    "projectActivity": {
+      "recent": "近期会话",
+      "viewHistory": "查看会话",
+      "earlierMessages": "原会话中还有 {{count}} 条更早的消息。",
+      "close": "关闭",
+      "lastScan": "上次完成扫描 {{date}}",
+      "notScanned": "尚未完成扫描",
+      "scan": "重新扫描",
+      "scanning": "扫描中…",
+      "scanFailed": "扫描失败。{{error}}",
+      "localHistory": "近期会话来自此设备上的本机项目。"
+    },
     "projectImport": {
       "chooseFolder": "选择项目文件夹",
       "discover": "最近项目",

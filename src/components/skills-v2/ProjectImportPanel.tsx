@@ -2,16 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useTranslation } from 'react-i18next'
-import { skillApiV2, type ProjectDiscovery, type ProjectDiscoverySource } from '../../services/skillApiV2'
+import { skillApiV2, type ProjectDiscovery } from '../../services/skillApiV2'
 import { isTauri } from '../../services/tauriApi'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID } from '../../stores/runtimeEnvironmentStore'
 import { captureProjectView, useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { isWindowsPlatform } from '../../utils/platform'
 import { PreviewDialog } from './PreviewDialog'
-
-const sourceNames: Record<ProjectDiscoverySource, string> = {
-  codex: 'Codex', 'claude-code': 'Claude Code', zcode: 'ZCode', antigravity: 'Antigravity',
-}
+import { projectSourceNames as sourceNames } from './projectSources'
 
 export function ProjectImportPanel({ environmentId }: { environmentId: string }) {
   const { t } = useTranslation()
