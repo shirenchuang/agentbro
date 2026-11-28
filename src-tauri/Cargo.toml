@@ -27,6 +27,7 @@ tauri-plugin-global-shortcut = "2"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
 semver = "1"
 sha2 = "0.10"
 dashmap = "6"

@@ -1994,33 +1994,24 @@ impl Service {
         let local_settings = root.join(".claude").join("settings.local.json");
         let mcp_json = root.join(".mcp.json");
         let skills = scan_project_skills(agent_id, &skills_dir, center_hashes)?;
-        let mut config_paths = existing_paths(&[settings.clone(), local_settings.clone()]);
-        let mcp_config_paths = existing_paths(&[mcp_json.clone(), settings.clone()]);
-        let plugin_config_paths = existing_paths(&[settings.clone(), local_settings.clone()]);
-        let mut mcp_servers = read_json_mcp_servers_path(&mcp_json);
-        mcp_servers.extend(read_json_mcp_servers_path(&settings));
-        let mut plugins = read_claude_project_plugins_path(&settings);
-        plugins.extend(read_claude_project_plugins_path(&local_settings));
-        let mut health = Vec::new();
+        let config_paths = existing_config_paths(&[settings.clone(), local_settings.clone()]);
+        let mcp_config_paths = existing_config_paths(&[mcp_json.clone(), settings.clone()]);
+        let plugin_config_paths = config_paths.clone();
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&mcp_json, ProjectConfigSections::Mcp);
+        inventory.scan(&settings, ProjectConfigSections::McpAndPlugins);
+        inventory.scan(&local_settings, ProjectConfigSections::Plugins);
         if skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &skills_dir,
             ));
         }
-        if settings.exists() && !settings.is_file() {
-            health.push(project_agent_issue(
-                agent_id,
-                "invalid_settings_path",
-                &settings,
-            ));
-            config_paths.retain(|path| path != &settings.display().to_string());
-        }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
-            || !plugins.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
+            || !mcp_config_paths.is_empty()
             || root.join(".claude").join("CLAUDE.md").is_file()
             || root.join("CLAUDE.md").is_file();
         if !detected {
@@ -2035,9 +2026,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths,
             skills,
-            mcp_servers,
-            plugins,
-            health,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
+            plugins: inventory.plugins.into_values().collect(),
+            health: inventory.health,
         }))
     }
 
@@ -2051,22 +2042,20 @@ impl Service {
         let config = root.join(".codex").join("config.toml");
         let hooks = root.join(".codex").join("hooks.json");
         let skills = scan_project_skills(agent_id, &skills_dir, center_hashes)?;
-        let config_paths = existing_paths(&[config.clone(), hooks]);
-        let mcp_config_paths = existing_paths(std::slice::from_ref(&config));
-        let plugin_config_paths = existing_paths(std::slice::from_ref(&config));
-        let mcp_servers = read_toml_mcp_servers_path(&config);
-        let plugins = read_codex_project_plugins_path(&config);
-        let mut health = Vec::new();
+        let config_paths = existing_config_paths(&[config.clone(), hooks]);
+        let mcp_config_paths = existing_config_paths(std::slice::from_ref(&config));
+        let plugin_config_paths = mcp_config_paths.clone();
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&config, ProjectConfigSections::McpAndPlugins);
         if skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &skills_dir,
             ));
         }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
-            || !plugins.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
             || root.join("AGENTS.md").is_file()
             || root.join("AGENTS.override.md").is_file();
@@ -2082,9 +2071,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths,
             skills,
-            mcp_servers,
-            plugins,
-            health,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
+            plugins: inventory.plugins.into_values().collect(),
+            health: inventory.health,
         }))
     }
 
@@ -2101,27 +2090,20 @@ impl Service {
 
         let skills = scan_project_skills(agent_id, &kimi_skills_dir, center_hashes)?;
         let config_paths = existing_paths(&[kimi_agents_dir.clone(), shared_agents_dir.clone()]);
-        let mcp_config_paths = existing_paths(std::slice::from_ref(&mcp_json));
-        let mcp_servers = read_json_mcp_servers_path(&mcp_json);
-        let mut health = Vec::new();
+        let mcp_config_paths = existing_config_paths(std::slice::from_ref(&mcp_json));
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&mcp_json, ProjectConfigSections::Mcp);
         if kimi_skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &kimi_skills_dir,
             ));
         }
-        if mcp_json.exists() && !mcp_json.is_file() {
-            health.push(project_agent_issue(
-                agent_id,
-                "invalid_mcp_config_path",
-                &mcp_json,
-            ));
-        }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
-            || mcp_json.exists()
+            || !mcp_config_paths.is_empty()
             || kimi_skills_dir.exists();
         if !detected {
             return Ok(None);
@@ -2135,9 +2117,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths: Vec::new(),
             skills,
-            mcp_servers,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
             plugins: Vec::new(),
-            health,
+            health: inventory.health,
         }))
     }
 
@@ -7429,113 +7411,272 @@ fn project_agent_skills_dir(root: &Path, agent_id: &str) -> Result<PathBuf, Stri
     }
 }
 
-fn read_json_mcp_servers_path(path: &Path) -> Vec<McpServerStatus> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(servers) = json
-        .get("mcpServers")
-        .or_else(|| json.get("mcp_servers"))
-        .and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    servers
+fn existing_config_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths
         .iter()
-        .map(|(name, cfg)| {
-            let command = cfg
-                .get("command")
-                .and_then(|value| value.as_str())
-                .or_else(|| cfg.get("url").and_then(|value| value.as_str()))
-                .unwrap_or("")
-                .to_string();
-            let args = cfg
-                .get("args")
-                .and_then(|value| value.as_array())
-                .map(|items| {
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ProjectConfigSections {
+    Mcp,
+    Plugins,
+    McpAndPlugins,
+}
+
+struct ProjectConfigInventory<'a> {
+    agent_id: &'a str,
+    mcp_servers: BTreeMap<String, McpServerStatus>,
+    plugins: BTreeMap<String, PluginStatus>,
+    health: Vec<ProjectHealthIssue>,
+}
+
+impl<'a> ProjectConfigInventory<'a> {
+    fn new(agent_id: &'a str) -> Self {
+        Self {
+            agent_id,
+            mcp_servers: BTreeMap::new(),
+            plugins: BTreeMap::new(),
+            health: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, kind: &str, path: &Path, reason: &str) {
+        self.health.push(ProjectHealthIssue {
+            agent_id: Some(self.agent_id.to_string()),
+            kind: kind.to_string(),
+            severity: "warning".to_string(),
+            message: format!(
+                "{} · {} ({})",
+                agent_meta::display_name(self.agent_id),
+                reason,
+                path.display()
+            ),
+        });
+    }
+
+    fn read_document(&mut self, path: &Path, is_toml: bool) -> Option<serde_json::Value> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                self.warn(
+                    "invalid_project_resource",
+                    path,
+                    "Expected a regular configuration file",
+                );
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                self.warn(
+                    "unreadable_project_resource",
+                    path,
+                    "Cannot access project configuration",
+                );
+                return None;
+            }
+        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(_) => {
+                self.warn(
+                    "unreadable_project_resource",
+                    path,
+                    "Cannot read project configuration",
+                );
+                return None;
+            }
+        };
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let document: Option<serde_json::Value> = if content.trim().is_empty() {
+            Some(serde_json::json!({}))
+        } else if is_toml {
+            toml::from_str(content).ok()
+        } else {
+            serde_json::from_str(content).ok()
+        };
+        if document.as_ref().is_some_and(serde_json::Value::is_object) {
+            return document;
+        }
+        let format = if is_toml { "TOML" } else { "JSON" };
+        self.warn(
+            "invalid_project_config",
+            path,
+            &format!("Invalid project {format} configuration"),
+        );
+        None
+    }
+
+    fn scan(&mut self, path: &Path, sections: ProjectConfigSections) {
+        let is_toml = path
+            .extension()
+            .is_some_and(|extension| extension == "toml");
+        let Some(document) = self.read_document(path, is_toml) else {
+            return;
+        };
+        if matches!(
+            sections,
+            ProjectConfigSections::Mcp | ProjectConfigSections::McpAndPlugins
+        ) {
+            let servers = if is_toml {
+                document.get("mcp_servers")
+            } else {
+                document
+                    .get("mcpServers")
+                    .or_else(|| document.get("mcp_servers"))
+            };
+            if let Some(servers) = servers {
+                self.scan_mcp(path, servers);
+            }
+        }
+        if matches!(
+            sections,
+            ProjectConfigSections::Plugins | ProjectConfigSections::McpAndPlugins
+        ) {
+            let key = if is_toml { "plugins" } else { "enabledPlugins" };
+            if let Some(plugins) = document.get(key) {
+                self.scan_plugins(path, plugins, is_toml);
+            }
+        }
+    }
+
+    fn scan_mcp(&mut self, path: &Path, servers: &serde_json::Value) {
+        let Some(entries) = servers.as_object() else {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project MCP configuration",
+            );
+            return;
+        };
+        let mut malformed = false;
+        for (name, config) in entries {
+            if !config.is_object() {
+                malformed = true;
+                continue;
+            }
+            let setting = |key| config.get(key).map_or(Some(""), serde_json::Value::as_str);
+            let connection = match (setting("command"), setting("url")) {
+                (Some(command), Some(url))
+                    if !command.trim().is_empty() && url.trim().is_empty() =>
+                {
+                    Some(command.to_string())
+                }
+                (Some(command), Some(url))
+                    if command.trim().is_empty() && !url.trim().is_empty() =>
+                {
+                    project_mcp_url(url)
+                }
+                _ => None,
+            };
+            let args = match config.get("args") {
+                Some(args) => args.as_array().and_then(|items| {
                     items
                         .iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                }),
+                None => Some(Vec::new()),
+            };
+            let valid = args.is_some() && connection.is_some();
+            malformed |= !valid;
+            self.mcp_servers.insert(
+                name.clone(),
+                McpServerStatus {
+                    name: name.clone(),
+                    command: if valid {
+                        connection.unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    args: if valid {
+                        args.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    valid,
+                    message: if valid {
+                        "configured"
+                    } else {
+                        "Expected a command with string arguments or an HTTP URL"
+                    }
+                    .to_string(),
+                },
+            );
+        }
+        if malformed {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project MCP configuration",
+            );
+        }
+    }
+
+    fn scan_plugins(&mut self, path: &Path, plugins: &serde_json::Value, is_toml: bool) {
+        let Some(entries) = plugins.as_object() else {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project plugin configuration",
+            );
+            return;
+        };
+        let mut malformed = false;
+        for (id, config) in entries {
+            let enabled = if is_toml {
+                config.as_object().and_then(|settings| {
+                    settings
+                        .get("enabled")
+                        .map_or(Some(true), serde_json::Value::as_bool)
                 })
-                .unwrap_or_default();
-            let valid = !command.is_empty();
-            McpServerStatus {
-                name: name.clone(),
-                command,
-                args,
-                valid,
-                message: if valid {
-                    "configured".to_string()
-                } else {
-                    "missing command".to_string()
+            } else {
+                config.as_bool()
+            };
+            let Some(enabled) = enabled else {
+                malformed = true;
+                continue;
+            };
+            self.plugins.insert(
+                id.clone(),
+                PluginStatus {
+                    id: id.clone(),
+                    name: id.clone(),
+                    version: None,
+                    enabled,
+                    source: Some(
+                        if is_toml {
+                            "project-config"
+                        } else {
+                            "project-settings"
+                        }
+                        .to_string(),
+                    ),
                 },
-            }
-        })
-        .collect()
+            );
+        }
+        if malformed {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project plugin configuration",
+            );
+        }
+    }
 }
 
-fn read_toml_mcp_servers_path(path: &Path) -> Vec<McpServerStatus> {
-    crate::skills::codex_config::read_mcp_servers_path(path)
-        .into_iter()
-        .map(|server| {
-            let valid = !server.command.is_empty();
-            McpServerStatus {
-                name: server.name,
-                command: server.command,
-                args: server.args,
-                valid,
-                message: if valid {
-                    "configured".to_string()
-                } else {
-                    "missing command".to_string()
-                },
-            }
-        })
-        .collect()
-}
-
-fn read_claude_project_plugins_path(path: &Path) -> Vec<PluginStatus> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(plugins) = json
-        .get("enabledPlugins")
-        .and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    plugins
-        .iter()
-        .filter_map(|(id, enabled)| {
-            enabled.as_bool().map(|enabled| PluginStatus {
-                id: id.clone(),
-                name: id.clone(),
-                version: None,
-                enabled,
-                source: Some("project-settings".to_string()),
-            })
-        })
-        .collect()
-}
-
-fn read_codex_project_plugins_path(path: &Path) -> Vec<PluginStatus> {
-    crate::skills::codex_config::read_project_plugins_path(path)
-        .into_iter()
-        .map(|plugin| PluginStatus {
-            id: plugin.id.clone(),
-            name: plugin.id,
-            version: None,
-            enabled: plugin.enabled,
-            source: Some("project-config".to_string()),
-        })
-        .collect()
+fn project_mcp_url(value: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 fn sources_match_for_candidate(

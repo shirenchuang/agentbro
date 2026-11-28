@@ -7595,6 +7595,111 @@ enabled = true
 }
 
 #[test]
+fn diagnosis_local_projects_report_configuration_errors_and_recover_resources() {
+    let (_home, svc, _lock) = fresh_service("partial-project-inventory");
+    let broken = svc.home.join("workspace/项目 with spaces");
+    fs::create_dir_all(broken.join(".codex")).unwrap();
+    fs::write(broken.join(".mcp.json"), r#"{"mcpServers":"#).unwrap();
+    fs::write(
+        broken.join(".codex/config.toml"),
+        "[mcp_servers.stdio]\ncommand = \"fixture-command\"\n",
+    )
+    .unwrap();
+    let incomplete = svc.add_project(broken.display().to_string()).unwrap();
+    assert_eq!(incomplete.summary.detected_agent_count, 2);
+    assert_eq!(incomplete.summary.mcp_count, 1);
+    assert_eq!(incomplete.summary.issue_count, 1);
+    let claude = incomplete
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "claude-code")
+        .unwrap();
+    assert_eq!(claude.health[0].agent_id.as_deref(), Some("claude-code"));
+    assert!(claude.health[0].message.contains(".mcp.json"));
+
+    let complete = svc.home.join("workspace/complete");
+    fs::create_dir_all(complete.join(".codex")).unwrap();
+    fs::create_dir_all(complete.join(".claude")).unwrap();
+    fs::write(
+        complete.join(".codex/config.toml"),
+        r#"[mcp_servers.http]
+url = "https://example.invalid/mcp?token=local-fixture-secret"
+http_headers = { Authorization = "Bearer local-fixture-header" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        complete.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"review@fixture":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        complete.join(".claude/settings.local.json"),
+        r#"{"enabledPlugins":{"review@fixture":false}}"#,
+    )
+    .unwrap();
+    let detail = svc.add_project(complete.display().to_string()).unwrap();
+    assert_eq!(detail.summary.issue_count, 0);
+    assert_eq!(detail.summary.mcp_count, 1);
+    assert_eq!(detail.summary.plugin_count, 1);
+    let server = detail
+        .agents
+        .iter()
+        .flat_map(|agent| &agent.mcp_servers)
+        .next()
+        .unwrap();
+    assert_eq!(server.name, "http");
+    assert!(server.valid);
+    assert_eq!(server.command, "https://example.invalid/mcp");
+    let plugin = detail
+        .agents
+        .iter()
+        .flat_map(|agent| &agent.plugins)
+        .next()
+        .unwrap();
+    assert_eq!(plugin.id, "review@fixture");
+    assert!(!plugin.enabled);
+    let response = serde_json::to_string(&detail).unwrap();
+    assert!(!response.contains("local-fixture-secret"));
+    assert!(!response.contains("local-fixture-header"));
+
+    fs::write(complete.join(".codex/config.toml"), "[broken").unwrap();
+    let partial = svc.scan_project(&detail.summary.id).unwrap();
+    assert_eq!(partial.summary.issue_count, 1);
+    assert_eq!(partial.summary.mcp_count, 0);
+    assert_eq!(partial.summary.plugin_count, 1);
+    let codex = partial
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "codex")
+        .unwrap();
+    assert!(codex.health[0]
+        .message
+        .contains("Invalid project TOML configuration"));
+
+    fs::write(
+        broken.join(".mcp.json"),
+        "\u{feff}{\"mcpServers\":{\"recovered\":{\"command\":\"fixture-command\",\"args\":[\"--stdio\"]}}}",
+    )
+    .unwrap();
+    let recovered = svc.scan_project(&incomplete.summary.id).unwrap();
+    assert_eq!(recovered.summary.id, incomplete.summary.id);
+    assert_eq!(recovered.summary.issue_count, 0);
+    assert_eq!(recovered.summary.mcp_count, 2);
+    assert_eq!(recovered.summary.plugin_count, 0);
+    let listing = svc.list_projects().unwrap();
+    assert_eq!(listing.len(), 2);
+    assert_eq!(
+        listing
+            .iter()
+            .find(|item| item.id == recovered.summary.id)
+            .unwrap()
+            .mcp_count,
+        2
+    );
+}
+
+#[test]
 fn project_inventory_keeps_missing_project_diagnostics() {
     let (_home, svc, _lock) = fresh_service("missing-project-inventory");
     let root = svc.home.join("workspace/repo");
