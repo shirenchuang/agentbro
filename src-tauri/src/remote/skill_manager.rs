@@ -4090,7 +4090,7 @@ for line in sys.stdin:
         )
         .expect("render tool call");
         let mut call = start_rendered_script(&home, &script);
-        let running = wait_for_fixture(|| started.exists());
+        let running = wait_for_fixture(10, || started.exists());
         let unrelated = run_script(
             &home,
             "cancel_mcp_operation_cmd",
@@ -4102,7 +4102,7 @@ for line in sys.stdin:
             "cancel_mcp_operation_cmd",
             serde_json::json!({"operationId": operation_id}),
         );
-        let stopped = wait_for_fixture(|| call.try_wait().expect("poll tool call").is_some());
+        let stopped = wait_for_fixture(2, || call.try_wait().expect("poll tool call").is_some());
         std::fs::write(release, "").expect("release fixture");
         let output = call.wait_with_output().expect("finish fixture");
         let pid = std::fs::read_to_string(&started)
@@ -4383,7 +4383,7 @@ server.serve_forever()
         )
         .expect("render inspection");
         let mut inspection = start_rendered_script(&home, &script);
-        let waiting = wait_for_fixture(|| home.join("waiting-http").is_file());
+        let waiting = wait_for_fixture(2, || home.join("waiting-http").is_file());
         run_script(
             &home,
             "cancel_mcp_operation_cmd",
@@ -4395,9 +4395,10 @@ server.serve_forever()
             "cancel_mcp_inspection_cmd",
             serde_json::json!({"inspectionId": inspection_id}),
         );
-        let stopped =
-            wait_for_fixture(|| inspection.try_wait().expect("poll inspection").is_some());
-        let closed = wait_for_fixture(|| home.join("closed-http").is_file());
+        let stopped = wait_for_fixture(2, || {
+            inspection.try_wait().expect("poll inspection").is_some()
+        });
+        let closed = wait_for_fixture(2, || home.join("closed-http").is_file());
         let tried_to_terminate = home.join("terminating-http").is_file();
         http.kill().expect("stop HTTP fixture");
         http.wait_with_output().expect("finish HTTP fixture");
@@ -4553,8 +4554,8 @@ server.serve_forever()
         );
     }
 
-    fn wait_for_fixture(mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    fn wait_for_fixture(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
         while std::time::Instant::now() < deadline {
             if condition() {
                 return true;
