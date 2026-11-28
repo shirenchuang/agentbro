@@ -2638,6 +2638,228 @@ def project_summary(project):
     }
 
 
+PROJECT_INSTRUCTIONS = {
+    "claude-code": (".claude/CLAUDE.md", "CLAUDE.md"),
+    "codex": ("AGENTS.override.md", "AGENTS.md"),
+    "copilot": (".github/copilot-instructions.md",),
+}
+
+
+def project_resource_paths(spec):
+    agent_id = spec["id"]
+    if agent_id == "claude-code":
+        settings = (spec["config"], ".claude/settings.local.json")
+        return {
+            "skillsDirs": (spec["skills"],),
+            "configPaths": settings,
+            "mcpConfigPaths": (".mcp.json", spec["config"]),
+            "pluginConfigPaths": settings,
+        }
+    if agent_id == "codex":
+        return {
+            "skillsDirs": (".agents/skills", spec["skills"]),
+            "configPaths": (spec["config"], ".codex/hooks.json"),
+            "mcpConfigPaths": (spec["config"],),
+            "pluginConfigPaths": (spec["config"],),
+        }
+    if agent_id == "kimi":
+        return {
+            "skillsDirs": (".kimi-code/skills", spec["skills"]),
+            "configPaths": (spec["config"], ".kimi-code/agents", ".agents/agents"),
+            "mcpConfigPaths": (spec["mcp"], ".kimi-code/mcp.json"),
+            "pluginConfigPaths": (spec["plugins"],),
+        }
+    return {
+        "skillsDirs": (spec["skills"],),
+        "configPaths": (spec["config"],),
+        "mcpConfigPaths": (spec["mcp"],),
+        "pluginConfigPaths": (spec["plugins"],),
+    }
+
+
+def project_resource(root, path, directory, warn):
+    try:
+        target = path.resolve(strict=True)
+        if root not in target.parents:
+            warn("invalid_project_resource", path, "Resource points outside the project")
+            return None
+        metadata = target.stat()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError):
+        warn("unreadable_project_resource", path, "Cannot access project resource")
+        return None
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(metadata.st_mode):
+        warn("invalid_project_resource", path, "Expected a directory" if directory else "Expected a regular file")
+        return None
+    return target, metadata
+
+
+def read_project_configuration(path, toml):
+    content = path.read_bytes()
+    if toml:
+        return parse_codex_config_document(content)
+    try:
+        document = json.loads(content) if content.strip() else {}
+        if isinstance(document, dict):
+            return document
+    except ValueError:
+        pass
+    raise ValueError("Invalid project JSON configuration")
+
+
+def project_mcp_server(name, config):
+    command = config.get("command", "")
+    url = config.get("url", "")
+    args = config.get("args", [])
+    valid = (
+        isinstance(command, str) and isinstance(url, str)
+        and bool(command.strip()) != bool(url.strip())
+        and isinstance(args, list) and all(isinstance(arg, str) for arg in args)
+    )
+    if valid and url.strip():
+        try:
+            parts = urllib.parse.urlsplit(url)
+            valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+            authority = parts.netloc.rsplit("@", 1)[-1]
+            command = urllib.parse.urlunsplit((parts.scheme, authority, parts.path, "", ""))
+        except ValueError:
+            valid = False
+    return {
+        "name": name,
+        "command": command if valid else "",
+        "args": args if valid else [],
+        "valid": valid,
+        "message": "configured" if valid else "Expected a command with string arguments or an HTTP URL",
+    }
+
+
+def project_mcp_servers(document, codex, path, warn):
+    entries = document.get("mcp_servers", {})
+    if not codex:
+        entries = document.get("mcpServers", entries)
+    if not isinstance(entries, dict):
+        warn("invalid_project_config", path, "Invalid project MCP configuration")
+        return {}
+    servers = {
+        name: project_mcp_server(name, config)
+        for name, config in entries.items() if isinstance(config, dict)
+    }
+    if len(servers) != len(entries) or any(not server["valid"] for server in servers.values()):
+        warn("invalid_project_config", path, "Invalid project MCP configuration")
+    return servers
+
+
+def project_plugins(document, codex, path, warn):
+    entries = document.get("plugins" if codex else "enabledPlugins", {})
+    if not isinstance(entries, dict):
+        warn("invalid_project_config", path, "Invalid project plugin configuration")
+        return {}
+    plugins = {}
+    for plugin_id, setting in entries.items():
+        enabled = setting.get("enabled", True) if codex and isinstance(setting, dict) else setting
+        if isinstance(enabled, bool) and (not codex or isinstance(setting, dict)):
+            plugins[plugin_id] = {
+                "id": plugin_id,
+                "name": plugin_id,
+                "enabled": enabled,
+                "version": None,
+                "source": "project-config" if codex else "project-settings",
+            }
+    if len(plugins) != len(entries):
+        warn("invalid_project_config", path, "Invalid project plugin configuration")
+    return plugins
+
+
+def scan_project_skills(agent_id, root, directories):
+    skills = {}
+    center = center_path()
+    for directory in directories:
+        for path in skill_directories(root / directory):
+            if path.name in skills:
+                continue
+            meta = frontmatter(path / "SKILL.md", path.name)
+            skill_hash = hash_dir(path)
+            center_skill = center / path.name
+            status = "projectOnly"
+            if center_skill.is_dir():
+                status = "centerSynced" if skill_hash and hash_dir(center_skill) == skill_hash else "centerDiff"
+            skills[path.name] = {
+                "id": agent_id + "::" + path.name,
+                "name": meta["name"],
+                "description": meta["description"],
+                "agentId": agent_id,
+                "path": str(path),
+                "hash": skill_hash,
+                "status": status,
+                "importable": True,
+            }
+    return list(skills.values())
+
+
+def scan_project_agent(root, spec):
+    agent_id = spec["id"]
+    health = []
+
+    def warn(kind, path, message):
+        health.append({
+            "agentId": agent_id,
+            "kind": kind,
+            "message": f"{spec['displayName']} · {message} ({path})",
+            "severity": "warning",
+        })
+
+    paths = project_resource_paths(spec)
+    directories = set(paths["skillsDirs"]) | {spec["plugins"], ".kimi-code/agents", ".agents/agents"}
+    instruction_paths = PROJECT_INSTRUCTIONS.get(agent_id, ())
+    candidates = [relative for entries in paths.values() for relative in entries]
+    candidates.extend(instruction_paths)
+    resources = {}
+    for relative in dict.fromkeys(candidates):
+        existing = project_resource(root, root / relative, relative in directories, warn)
+        if existing is not None:
+            resources[relative] = existing
+    paths = {role: [relative for relative in entries if relative in resources] for role, entries in paths.items()}
+    instructions = [{
+        "agentId": agent_id,
+        "path": str(root / relative),
+        "exists": True,
+        "bytes": resources[relative][1].st_size,
+    } for relative in instruction_paths if relative in resources]
+    if not resources and not health:
+        return None, instructions
+
+    mcp_paths = paths["mcpConfigPaths"]
+    plugin_paths = paths["pluginConfigPaths"] if agent_id in ("codex", "claude-code") else ()
+    servers, plugins = {}, {}
+    for relative in dict.fromkeys([*mcp_paths, *plugin_paths]):
+        path = root / relative
+        try:
+            document = read_project_configuration(resources[relative][0], path.suffix == ".toml")
+        except OSError:
+            warn("unreadable_project_resource", path, "Cannot read project configuration")
+            continue
+        except ValueError as error:
+            warn("invalid_project_config", path, str(error))
+            continue
+        if relative in mcp_paths:
+            servers.update(project_mcp_servers(document, agent_id == "codex", path, warn))
+        if relative in plugin_paths:
+            plugins.update(project_plugins(document, agent_id == "codex", path, warn))
+
+    return {
+        "agentId": agent_id,
+        "displayName": spec["displayName"],
+        "iconKey": spec["iconKey"],
+        **{role: [str(root / relative) for relative in entries] for role, entries in paths.items()},
+        "skills": scan_project_skills(agent_id, root, paths["skillsDirs"]),
+        "mcpServers": [servers[name] for name in sorted(servers, key=str.lower)],
+        "plugins": [plugins[plugin_id] for plugin_id in sorted(plugins, key=str.lower)],
+        "health": health,
+    }, instructions
+
+
 def scan_project_data(project):
     agents = []
     instructions = []
@@ -2646,75 +2868,18 @@ def scan_project_data(project):
         root = project_root_path(project["rootPath"])
         if str(root) != project["rootPath"]:
             raise ValueError("The registered project path now points to a different location")
-    except (OSError, ValueError) as error:
-        root = pathlib.Path(project["rootPath"])
+    except (OSError, ValueError, RuntimeError) as error:
         health.append({
             "agentId": None,
             "kind": "project_missing",
             "severity": "error",
             "message": f"Project directory is unavailable: {error}",
         })
-    skill_count = 0
     for spec in AGENTS if not health else []:
-        skill_roots = [
-            root / ".agents" / "skills",
-            root / spec["skills"],
-        ]
-        skill_items = []
-        seen = set()
-        for skills_root in skill_roots:
-            for path in skill_directories(skills_root):
-                if path.name in seen:
-                    continue
-                seen.add(path.name)
-                meta = frontmatter(path / "SKILL.md", path.name)
-                center_skill = center_path() / path.name
-                status = "projectOnly"
-                if center_skill.is_dir():
-                    status = "centerSynced" if hash_dir(center_skill) == hash_dir(path) else "centerDiff"
-                skill_items.append({
-                    "id": spec["id"] + "::" + path.name,
-                    "name": meta["name"],
-                    "description": meta["description"],
-                    "agentId": spec["id"],
-                    "path": str(path),
-                    "hash": hash_dir(path),
-                    "status": status,
-                    "importable": True,
-                })
-        config_path = root / spec["config"]
-        mcp_path = root / spec["mcp"]
-        plugin_path = root / spec["plugins"]
-        instruction_candidates = [
-            root / "AGENTS.md",
-            root / "CLAUDE.md",
-            root / ".github" / "copilot-instructions.md",
-        ]
-        existing_instructions = []
-        for item in instruction_candidates:
-            if item.is_file():
-                existing_instructions.append(item)
-                instructions.append({
-                    "agentId": spec["id"],
-                    "path": str(item),
-                    "exists": True,
-                    "bytes": item.stat().st_size,
-                })
-        if skill_items or config_path.exists() or mcp_path.exists() or plugin_path.exists():
-            agents.append({
-                "agentId": spec["id"],
-                "displayName": spec["displayName"],
-                "iconKey": spec["iconKey"],
-                "skillsDirs": [str(item) for item in skill_roots],
-                "configPaths": [str(config_path)],
-                "mcpConfigPaths": [str(mcp_path)],
-                "pluginConfigPaths": [str(plugin_path)],
-                "skills": skill_items,
-                "mcpServers": [],
-                "plugins": [],
-                "health": [],
-            })
-            skill_count += len(skill_items)
+        agent, agent_instructions = scan_project_agent(root, spec)
+        instructions.extend(agent_instructions)
+        if agent is not None:
+            agents.append(agent)
     stamp = now()
     return {
         "id": project["id"],
@@ -2726,11 +2891,11 @@ def scan_project_data(project):
         "pinned": project.get("pinned", False),
         "detectedAgents": {agent["agentId"]: agent["displayName"] for agent in agents},
         "detectedAgentCount": len(agents),
-        "skillCount": skill_count,
-        "mcpCount": 0,
-        "pluginCount": 0,
+        "skillCount": sum(len(agent["skills"]) for agent in agents),
+        "mcpCount": sum(len(agent["mcpServers"]) for agent in agents),
+        "pluginCount": sum(len(agent["plugins"]) for agent in agents),
         "instructionCount": len(instructions),
-        "issueCount": len(health),
+        "issueCount": len(health) + sum(len(agent["health"]) for agent in agents),
         "agents": agents,
         "instructions": instructions,
         "health": health,
@@ -3041,20 +3206,23 @@ def toml_config_parser():
     return parser
 
 
-def parse_codex_mcp_config(content):
+def parse_codex_config_document(content):
     if not content.strip():
         return {}
     parser = toml_config_parser()
     if parser is None:
         raise ValueError("Reading remote Codex MCP TOML requires Python 3.11+ or an installed tomli parser.")
 
-    message = "Fix the remote Codex MCP TOML configuration before inspecting its servers."
     try:
-        servers = parser.loads(content.decode("utf-8")).get("mcp_servers", {})
+        return parser.loads(content.decode("utf-8"))
     except ValueError:
-        raise ValueError(message) from None
+        raise ValueError("Fix the remote Codex MCP TOML configuration before inspecting its servers.") from None
+
+
+def parse_codex_mcp_config(content):
+    servers = parse_codex_config_document(content).get("mcp_servers", {})
     if not isinstance(servers, dict) or any(not isinstance(server, dict) for server in servers.values()):
-        raise ValueError(message)
+        raise ValueError("Fix the remote Codex MCP TOML configuration before inspecting its servers.")
     return servers
 
 
