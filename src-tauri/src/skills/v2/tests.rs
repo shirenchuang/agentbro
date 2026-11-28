@@ -7700,6 +7700,7 @@ fn installs_center_skill_to_project_and_rescans() {
     let detail = svc
         .install_center_skills_to_project(
             &project.summary.id,
+            &project.summary.root_path,
             "codex",
             vec!["center-alpha".to_string()],
             "copy".to_string(),
@@ -7723,6 +7724,7 @@ fn installs_center_skill_to_project_and_rescans() {
     let kimi_detail = svc
         .install_center_skills_to_project(
             &project.summary.id,
+            &project.summary.root_path,
             "kimi",
             vec!["center-alpha".to_string()],
             "copy".to_string(),

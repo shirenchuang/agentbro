@@ -74,9 +74,12 @@ STATE_MUTATING_COMMANDS = {
     "execute_remove_skill_pack_from_agent",
     "execute_remove_skill_from_pack",
     "add_skill_project_v2",
+    "update_skill_project_path_v2",
     "remove_skill_project_v2",
     "get_skill_project_detail_v2",
     "scan_skill_project_v2",
+    "install_center_skills_to_project_v2",
+    "install_skill_pack_to_project_v2",
     "execute_move_direct_skill_to_pack",
     "write_agent_config_file_v2",
     "set_plugin_enabled_v2",
@@ -418,7 +421,7 @@ def project_root_path(value):
     if resolved == pathlib.Path("/"):
         raise ValueError("The remote filesystem root cannot be added as a project")
     if not resolved.is_dir():
-        raise FileNotFoundError(str(resolved))
+        raise FileNotFoundError(f"Project directory does not exist or is not a directory: {resolved}")
     return resolved
 
 
@@ -2640,6 +2643,8 @@ def scan_project_data(project):
     health = []
     try:
         root = project_root_path(project["rootPath"])
+        if str(root) != project["rootPath"]:
+            raise ValueError("The registered project path now points to a different location")
     except (OSError, ValueError) as error:
         root = pathlib.Path(project["rootPath"])
         health.append({
@@ -2713,7 +2718,7 @@ def scan_project_data(project):
     return {
         "id": project["id"],
         "name": project["name"],
-        "rootPath": str(root),
+        "rootPath": project["rootPath"],
         "createdAt": project.get("createdAt", stamp),
         "updatedAt": project.get("updatedAt", stamp),
         "lastScannedAt": project.get("lastScannedAt"),
@@ -2732,17 +2737,45 @@ def scan_project_data(project):
 def record_project_scan(project):
     detail = scan_project_data(project)
     if not any(issue["kind"] == "project_missing" for issue in detail["health"]):
-        stamp = now()
-        for field in ("updatedAt", "lastScannedAt"):
-            detail[field] = project[field] = stamp
-        save_state()
+        save_project_scan(project, detail)
     return detail
 
 
-def install_to_project(project_id, agent_id, skill_ids, mode):
+def save_project_scan(project, detail):
+    stamp = now()
+    for field in ("updatedAt", "lastScannedAt"):
+        detail[field] = project[field] = stamp
+    STATE["projects"][project["id"]] = project
+    save_state()
+
+
+def project_at_path(root):
+    return next((project for project in STATE["projects"].values() if project["rootPath"] == str(root)), None)
+
+
+def update_project_path(project_id, expected_root_path, root_path):
+    project = STATE["projects"].get(project_id)
+    if not project or project["rootPath"] != expected_root_path:
+        raise ValueError("The project path changed. Reload the project before editing its path.")
+    root = project_root_path(root_path)
+    if str(root) == expected_root_path:
+        return scan_project_data(project)
+    if project_at_path(root):
+        raise ValueError(f"The directory is already registered as another project: {root}")
+    updated = {**project, "name": root.name, "rootPath": str(root)}
+    detail = scan_project_data(updated)
+    if any(issue["kind"] == "project_missing" for issue in detail["health"]):
+        raise ValueError(detail["health"][0]["message"])
+    save_project_scan(updated, detail)
+    return detail
+
+
+def install_to_project(project_id, expected_root_path, agent_id, skill_ids, mode):
     project = STATE["projects"].get(project_id)
     if not project:
         raise ValueError("Project not found: " + project_id)
+    if project["rootPath"] != expected_root_path:
+        raise ValueError("The project path changed. Reload the project before installing skills.")
     registered_root = pathlib.Path(project["rootPath"])
     root = project_root_path(registered_root)
     if root != registered_root:
@@ -5033,15 +5066,16 @@ def dispatch():
         ]
     if command == "add_skill_project_v2":
         root = project_root_path(args["rootPath"])
-        project_id = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-        project = STATE["projects"].setdefault(project_id, {
-            "id": project_id,
+        project = project_at_path(root) or {
+            "id": uuid.uuid4().hex,
             "name": root.name,
             "rootPath": str(root),
             "createdAt": now(),
             "updatedAt": now(),
-        })
+        }
         return record_project_scan(project)
+    if command == "update_skill_project_path_v2":
+        return update_project_path(args["projectId"], args["expectedRootPath"], args["rootPath"])
     if command == "remove_skill_project_v2":
         STATE["projects"].pop(args["projectId"], None)
         save_state()
@@ -5056,6 +5090,7 @@ def dispatch():
     if command == "install_center_skills_to_project_v2":
         return install_to_project(
             args["projectId"],
+            args["expectedRootPath"],
             args["agentId"],
             args.get("skillIds", []),
             args.get("requestedMode", "copy"),
@@ -5064,6 +5099,7 @@ def dispatch():
         detail = pack_detail(args["packId"])
         return install_to_project(
             args["projectId"],
+            args["expectedRootPath"],
             args["agentId"],
             [item["skillId"] for item in detail["members"] if not item["missing"]],
             args.get("requestedMode", "copy"),

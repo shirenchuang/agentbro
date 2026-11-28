@@ -136,6 +136,7 @@ interface SkillV2Actions {
   loadProjects: (force?: boolean) => Promise<void>
   refreshProject: (projectId: string | null) => Promise<void>
   addProjects: (rootPaths: string[]) => Promise<ProjectAddResult[]>
+  updateProjectPath: (projectId: string, expectedRootPath: string, rootPath: string) => Promise<boolean>
   removeProject: (projectId: string) => Promise<void>
   selectProject: (id: string | null, force?: boolean) => Promise<void>
   scanProject: (projectId: string) => Promise<void>
@@ -597,11 +598,17 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   loadProjects: async () => {
     const runtimeEnvironmentId = get().runtimeEnvironmentId
     if (!isProjectRuntime(runtimeEnvironmentId)) return
+    const view = captureProjectView(null)
+    const pathsAtRequest = new Map(get().projects.map(({ id, rootPath }) => [id, rootPath]))
     const requestId = ++latestProjectListRequest
-    const isCurrent = () => requestId === latestProjectListRequest && isProjectRuntime(runtimeEnvironmentId)
+    const isCurrent = () => requestId === latestProjectListRequest && view.isRuntimeCurrent()
     try {
-      const projects = await skillApiV2.listProjects()
+      const loaded = await skillApiV2.listProjects()
       if (!isCurrent()) return
+      const moved = new Map(get().projects
+        .filter(({ id, rootPath }) => pathsAtRequest.has(id) && pathsAtRequest.get(id) !== rootPath)
+        .map((project) => [project.id, project]))
+      const projects = loaded.map((project) => moved.get(project.id) ?? project)
       const selectedProjectId = get().selectedProjectId
       if (selectedProjectId && !projects.some((project) => project.id === selectedProjectId)) {
         latestProjectDetailRequest += 1
@@ -617,7 +624,7 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   refreshProject: async (projectId) => {
     const view = captureProjectView(projectId)
     await get().loadProjects()
-    if (projectId && view.isRuntimeCurrent() && get().selectedProjectId === projectId) {
+    if (projectId && view.isSelected()) {
       await get().selectProject(projectId, true)
     }
   },
@@ -644,6 +651,30 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
       }
     }
     return view.isRuntimeCurrent() ? results : []
+  },
+  updateProjectPath: async (projectId, expectedRootPath, rootPath): Promise<boolean> => {
+    const view = captureProjectView(projectId)
+    if (!view.isSelected()) return false
+    const detail = await skillApiV2.updateProjectPath(projectId, expectedRootPath, rootPath)
+    if (!view.isRuntimeCurrent()) return false
+    const current = get()
+    const matchesPath = (project: ProjectSummary) => project.id === projectId
+      && (project.rootPath === expectedRootPath || project.rootPath === detail.rootPath)
+    if (!current.projects.some(matchesPath)) return true
+    const selected = current.selectedProjectId === projectId
+      && (!current.selectedProjectDetail || matchesPath(current.selectedProjectDetail))
+    if (selected) {
+      latestProjectDetailRequest += 1
+      projectSelectionRevision += 1
+    }
+    const projectScans = { ...current.projectScans }
+    delete projectScans[projectId]
+    set({
+      projects: current.projects.map((project) => matchesPath(project) ? detail : project),
+      projectScans,
+      ...(selected ? { selectedProjectDetail: detail, projectDetailLoading: false, error: null } : {}),
+    })
+    return true
   },
   removeProject: async (projectId) => {
     const view = captureProjectView(projectId)

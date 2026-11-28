@@ -699,6 +699,14 @@
     "dismiss": "Dismiss"
   },
   "skills": {
+    "projectPath": {
+      "change": "Change directory",
+      "save": "Save directory",
+      "saving": "Saving directory…",
+      "explanation": "AgentBro will use the new directory for scans and project actions.",
+      "current": "Registered directory",
+      "destination": "New project directory"
+    },
     "projectActivity": {
       "recent": "Recent conversations",
       "viewHistory": "View history",

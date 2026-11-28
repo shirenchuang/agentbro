@@ -97,7 +97,11 @@ fn read_lock(root: &Path) -> Result<Option<(LockFile, String)>, String> {
     if bytes.len() as u64 > LOCK_LIMIT {
         return Err(format!("{LOCK_FILE} exceeds 2 MiB"));
     }
-    let revision = format!("{:x}", Sha256::digest(&bytes));
+    let mut digest = Sha256::new();
+    digest.update(root.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(&bytes);
+    let revision = format!("{:x}", digest.finalize());
     let lock =
         serde_json::from_slice(&bytes).map_err(|error| format!("Invalid {LOCK_FILE}: {error}"))?;
     Ok(Some((lock, revision)))
@@ -637,7 +641,10 @@ fn restore_with(
 fn lock_at_revision(root: &Path, revision: &str) -> Result<LockFile, String> {
     let (lock, actual) = read_lock(root)?.ok_or("The project lock file is missing")?;
     if revision != actual {
-        return Err("The project lock file changed. Rescan the project and try again.".to_string());
+        return Err(
+            "The project directory or lock file changed. Rescan the project and try again."
+                .to_string(),
+        );
     }
     Ok(lock)
 }

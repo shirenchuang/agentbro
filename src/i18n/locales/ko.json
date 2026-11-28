@@ -700,6 +700,14 @@
     "dismiss": "닫기"
   },
   "skills": {
+    "projectPath": {
+      "change": "프로젝트 폴더 변경",
+      "save": "새 폴더 저장",
+      "saving": "폴더를 저장하는 중…",
+      "explanation": "AgentBro는 새 폴더에서 프로젝트를 스캔하고 작업을 실행합니다.",
+      "current": "등록된 폴더",
+      "destination": "새 프로젝트 폴더"
+    },
     "projectActivity": {
       "recent": "최근 대화",
       "viewHistory": "대화 기록 보기",

@@ -729,6 +729,15 @@ pub fn add_skill_project_v2(root_path: String) -> Result<ProjectDetail, String> 
 }
 
 #[tauri::command(async)]
+pub fn update_skill_project_path_v2(
+    project_id: String,
+    expected_root_path: String,
+    root_path: String,
+) -> Result<ProjectDetail, String> {
+    svc()?.update_project_path(&project_id, &expected_root_path, &root_path)
+}
+
+#[tauri::command(async)]
 pub fn remove_skill_project_v2(project_id: String) -> Result<(), String> {
     svc()?.remove_project(&project_id)
 }
@@ -814,21 +823,35 @@ pub async fn verify_project_skill_lock_v2(
 #[tauri::command(async)]
 pub fn install_center_skills_to_project_v2(
     project_id: String,
+    expected_root_path: String,
     agent_id: String,
     skill_ids: Vec<String>,
     requested_mode: String,
 ) -> Result<ProjectDetail, String> {
-    svc()?.install_center_skills_to_project(&project_id, &agent_id, skill_ids, requested_mode)
+    svc()?.install_center_skills_to_project(
+        &project_id,
+        &expected_root_path,
+        &agent_id,
+        skill_ids,
+        requested_mode,
+    )
 }
 
 #[tauri::command(async)]
 pub fn install_skill_pack_to_project_v2(
     project_id: String,
+    expected_root_path: String,
     agent_id: String,
     pack_id: String,
     requested_mode: String,
 ) -> Result<ProjectDetail, String> {
-    svc()?.install_skill_pack_to_project(&project_id, &agent_id, &pack_id, requested_mode)
+    svc()?.install_skill_pack_to_project(
+        &project_id,
+        &expected_root_path,
+        &agent_id,
+        &pack_id,
+        requested_mode,
+    )
 }
 
 #[tauri::command(async)]

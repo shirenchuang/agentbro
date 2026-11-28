@@ -9,6 +9,7 @@ import { AgentIconBadge } from './AgentIconBadge'
 import { ProjectConversationMigration } from './ProjectConversationMigration'
 import { ProjectActivityPanel } from './ProjectActivityPanel'
 import { ProjectImportPanel } from './ProjectImportPanel'
+import { ProjectPathDialog } from './ProjectPathDialog'
 import { ProjectSkillLockPanel } from './ProjectSkillLockPanel'
 
 type ProjectTab = 'overview' | 'skills' | 'mcp' | 'plugins' | 'instructions' | 'config' | 'conversations'
@@ -123,7 +124,7 @@ export function ProjectManagementPage() {
             </div>
           ) : (
             <ProjectDetailView
-              key={`${environmentId}:${environmentRevision}:${detail.id}`}
+              key={`${environmentId}:${environmentRevision}:${detail.id}:${detail.rootPath}`}
               detail={detail}
               tab={tab}
               onTab={setTab}
@@ -160,6 +161,7 @@ function ProjectDetailView({
   onRemove: () => void
 }) {
   const { t } = useTranslation()
+  const [editingPath, setEditingPath] = useState(false)
   const local = useRuntimeEnvironmentStore((state) => state.selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID)
   const environmentRevision = useRuntimeEnvironmentStore((state) => state.selectionRevision)
   const scanRecord = useSkillStoreV2((state) => state.projectScans[detail.id])
@@ -207,6 +209,7 @@ function ProjectDetailView({
         <div className="sm2__btn-row sm2__project-actions">
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => runProjectPathAction(() => skillApiV2.openPath(detail.rootPath))}>打开</button>
           <button className="sm2__btn" disabled={projectDetailLoading || scanning} onClick={() => void scanProject()}>{scanning ? t('skills.projectActivity.scanning') : t('skills.projectActivity.scan')}</button>
+          <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => setEditingPath(true)}>{t('skills.projectPath.change')}</button>
           <button
             className="sm2__btn sm2__btn--danger-ghost"
             disabled={projectDetailLoading}
@@ -218,6 +221,8 @@ function ProjectDetailView({
           </button>
         </div>
       </div>
+
+      {editingPath && <ProjectPathDialog project={detail} onClose={() => setEditingPath(false)} />}
 
       {scanError && <div className="sm2__error" role="alert">{t('skills.projectActivity.scanFailed', { error: scanError })}</div>}
       {health.length > 0 && (
@@ -307,8 +312,8 @@ function ProjectInstallPanel({ detail }: { detail: ProjectDetail }) {
     }
   }
 
-  const installSkill = () => install(() => skillApiV2.installCenterSkillsToProject(detail.id, agentId, [skillId], mode))
-  const applyPack = () => install(() => skillApiV2.installSkillPackToProject(detail.id, agentId, packId, mode))
+  const installSkill = () => install(() => skillApiV2.installCenterSkillsToProject(detail.id, detail.rootPath, agentId, [skillId], mode))
+  const applyPack = () => install(() => skillApiV2.installSkillPackToProject(detail.id, detail.rootPath, agentId, packId, mode))
 
   return (
     <section className="sm2__project-install-panel">

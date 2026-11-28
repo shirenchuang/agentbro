@@ -1543,21 +1543,73 @@ impl Service {
 
     pub fn add_project(&self, root_path: String) -> Result<ProjectDetail, String> {
         let root = normalize_project_root(&root_path)?;
-        let id = project_id_for_path(&root);
+        let new_id = format!("project-{}", uuid::Uuid::new_v4().simple());
         let name = project_name_for_path(&root);
         let root_path = root.display().to_string();
         let now = db::now_iso();
-        self.db.with_conn(|c| {
-            c.execute(
+        let id = self.db.with_conn(|c| {
+            c.query_row(
                 "INSERT INTO projects(id, name, root_path, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?4)
-                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name",
-                params![id, name, root_path, now],
+                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name
+                 RETURNING id",
+                params![new_id, name, root_path, now],
+                |row| row.get::<_, String>(0),
             )
-            .map_err(|e| e.to_string())?;
-            Ok(())
+            .map_err(|e| e.to_string())
         })?;
         self.scan_project(&id)
+    }
+
+    pub fn update_project_path(
+        &self,
+        project_id: &str,
+        expected_root_path: &str,
+        root_path: &str,
+    ) -> Result<ProjectDetail, String> {
+        let stale = "The project path changed. Reload the project before editing its path.";
+        let mut row = self.project_row(project_id)?.ok_or(stale)?;
+        if row.root_path != expected_root_path {
+            return Err(stale.to_string());
+        }
+        let root = normalize_project_root(root_path)?;
+        let new_path = root.display().to_string();
+        if new_path == expected_root_path {
+            return self.project_detail_for_row(&row);
+        }
+        row.name = project_name_for_path(&root);
+        row.root_path = new_path;
+        let mut detail = self.project_detail_for_row(&row)?;
+        if let Some(issue) = detail
+            .health
+            .iter()
+            .find(|issue| issue.kind == "project_missing")
+        {
+            return Err(issue.message.clone());
+        }
+        let now = db::now_iso();
+        self.db.transaction(|tx| {
+            let registered: Option<String> = tx.query_row(
+                "SELECT id FROM projects WHERE root_path = ?1",
+                [&row.root_path],
+                |result| result.get(0),
+            ).optional().map_err(|error| error.to_string())?;
+            if registered.as_deref().is_some_and(|id| id != project_id) {
+                return Err(format!("The directory is already registered as another project: {}", row.root_path));
+            }
+            let changed = tx.execute(
+                "UPDATE projects SET root_path = ?2, name = ?3, updated_at = ?4, last_scanned_at = ?4
+                 WHERE id = ?1 AND root_path = ?5",
+                params![project_id, row.root_path, row.name, now, expected_root_path],
+            ).map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(stale.to_string());
+            }
+            Ok(())
+        })?;
+        detail.summary.updated_at = now.clone();
+        detail.summary.last_scanned_at = Some(now);
+        Ok(detail)
     }
 
     pub fn remove_project(&self, project_id: &str) -> Result<(), String> {
@@ -1582,7 +1634,14 @@ impl Service {
     }
 
     pub fn scan_project(&self, project_id: &str) -> Result<ProjectDetail, String> {
-        let mut detail = self.get_project_detail(project_id)?;
+        let row = self
+            .project_row(project_id)?
+            .ok_or_else(|| format!("Project not found: {project_id}"))?;
+        self.scan_registered_project(&row)
+    }
+
+    fn scan_registered_project(&self, row: &ProjectRow) -> Result<ProjectDetail, String> {
+        let mut detail = self.project_detail_for_row(row)?;
         if detail
             .health
             .iter()
@@ -1594,12 +1653,12 @@ impl Service {
         self.db.with_conn(|c| {
             let changed = c
                 .execute(
-                    "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1",
-                    params![project_id, now],
+                    "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1 AND root_path = ?3",
+                    params![row.id, now, row.root_path],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
-                return Err(format!("Project not found: {project_id}"));
+                return Err("The project changed while scanning. Reload it and scan again.".to_string());
             }
             Ok(())
         })?;
@@ -1611,6 +1670,7 @@ impl Service {
     pub fn install_center_skills_to_project(
         &self,
         project_id: &str,
+        expected_root_path: &str,
         agent_id: &str,
         skill_ids: Vec<String>,
         requested_mode: String,
@@ -1618,19 +1678,29 @@ impl Service {
         let row = self
             .project_row(project_id)?
             .ok_or_else(|| format!("Project not found: {project_id}"))?;
+        if row.root_path != expected_root_path {
+            return Err(
+                "The project path changed. Reload the project before installing skills."
+                    .to_string(),
+            );
+        }
         let root = PathBuf::from(&row.root_path);
+        if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
+            return Err("The registered project directory is unavailable or points to a different location.".to_string());
+        }
         let skills_dir = project_agent_skills_dir(&root, agent_id)?;
         std::fs::create_dir_all(&skills_dir)
             .map_err(|e| format!("mkdir {}: {}", skills_dir.display(), e))?;
         for skill_id in skill_ids {
             self.install_one_center_skill_to_project(&skill_id, &skills_dir, &requested_mode)?;
         }
-        self.scan_project(project_id)
+        self.scan_registered_project(&row)
     }
 
     pub fn install_skill_pack_to_project(
         &self,
         project_id: &str,
+        expected_root_path: &str,
         agent_id: &str,
         pack_id: &str,
         requested_mode: String,
@@ -1642,7 +1712,13 @@ impl Service {
             .filter(|member| !member.missing)
             .map(|member| member.skill_id)
             .collect();
-        self.install_center_skills_to_project(project_id, agent_id, skill_ids, requested_mode)
+        self.install_center_skills_to_project(
+            project_id,
+            expected_root_path,
+            agent_id,
+            skill_ids,
+            requested_mode,
+        )
     }
 
     fn project_rows(&self) -> Result<Vec<ProjectRow>, String> {
@@ -7198,14 +7274,6 @@ fn unique_skill_ids(skill_ids: Vec<String>) -> Vec<String> {
         }
     }
     unique
-}
-
-fn project_id_for_path(path: &Path) -> String {
-    let normalized = fsutil::normalized_path(path);
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.to_string_lossy().as_bytes());
-    let digest = fsutil::hex_encode(&hasher.finalize());
-    format!("project-{}", &digest[..16])
 }
 
 fn project_name_for_path(path: &Path) -> String {

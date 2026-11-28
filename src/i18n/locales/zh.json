@@ -740,6 +740,14 @@
     "dismiss": "关闭"
   },
   "skills": {
+    "projectPath": {
+      "change": "更新项目目录",
+      "save": "保存新目录",
+      "saving": "正在保存目录…",
+      "explanation": "AgentBro 将在新目录中扫描项目并执行项目操作。",
+      "current": "当前登记目录",
+      "destination": "新项目目录"
+    },
     "projectActivity": {
       "recent": "近期会话",
       "viewHistory": "查看会话",

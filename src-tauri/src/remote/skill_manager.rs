@@ -800,6 +800,102 @@ json.dump = fail_snapshot_write
     }
 
     #[test]
+    fn remote_project_relocation_keeps_legacy_registration_and_persists_the_new_path() {
+        const LEGACY_ID: &str = "0123456789abcdef";
+        const CREATED: &str = "2000-01-01T00:00:00Z";
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let old = home.path().join("old");
+        let new = home.path().join("项目 with spaces");
+        let other = home.path().join("other");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(old.join("AGENTS.md"), "# Project instructions\n").unwrap();
+
+        let add = |root: &Path| {
+            run_script(
+                home.path(),
+                "add_skill_project_v2",
+                serde_json::json!({ "rootPath": root }),
+            )
+        };
+        let original = add(&old);
+        add(&other);
+        let state_path = home.path().join(".agentbro/skill-manager-remote.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut registration = state["projects"]
+            .as_object_mut()
+            .unwrap()
+            .remove(original["id"].as_str().unwrap())
+            .unwrap();
+        registration["id"] = serde_json::json!(LEGACY_ID);
+        registration["createdAt"] = serde_json::json!(CREATED);
+        registration["pinned"] = serde_json::json!(true);
+        state["projects"][LEGACY_ID] = registration;
+        let before = serde_json::to_vec(&state).unwrap();
+        std::fs::write(&state_path, &before).unwrap();
+        assert_eq!(add(&old)["id"], LEGACY_ID);
+        let before = std::fs::read(&state_path).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+
+        let command = "update_skill_project_path_v2";
+        let relocate = |root: &Path| {
+            serde_json::json!({
+                "projectId": LEGACY_ID,
+                "expectedRootPath": original["rootPath"],
+                "rootPath": root,
+            })
+        };
+        let error = run_script_error(home.path(), command, relocate(&other));
+        assert!(
+            error.contains("already registered as another project"),
+            "{error}"
+        );
+        let error = run_script_error(home.path(), command, relocate(&old));
+        assert!(
+            error.contains("Project directory does not exist"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+        let updated = run_script(home.path(), command, relocate(&new));
+        let canonical = new.canonicalize().unwrap();
+        assert_eq!(updated["id"], LEGACY_ID);
+        assert_eq!(updated["createdAt"], CREATED);
+        assert_eq!(updated["rootPath"], canonical.to_str().unwrap());
+        assert_eq!(
+            updated["instructions"][0]["path"],
+            canonical.join("AGENTS.md").to_str().unwrap()
+        );
+        assert_eq!(updated["health"], serde_json::json!([]));
+        assert!(updated["lastScannedAt"].is_string());
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(state["projects"][LEGACY_ID]["pinned"], true);
+        assert_eq!(
+            state["projects"][LEGACY_ID]["rootPath"],
+            updated["rootPath"]
+        );
+        let error = run_script_error(home.path(), command, relocate(&new));
+        assert!(error.contains("The project path changed"), "{error}");
+        let error = run_script_error(
+            home.path(),
+            "install_center_skills_to_project_v2",
+            serde_json::json!({
+                "projectId": LEGACY_ID,
+                "expectedRootPath": original["rootPath"],
+                "agentId": "codex",
+                "skillIds": ["unavailable"],
+                "requestedMode": "copy"
+            }),
+        );
+        assert!(error.contains("The project path changed"), "{error}");
+        assert_eq!(add(&new)["id"], LEGACY_ID);
+        std::fs::create_dir(&old).unwrap();
+        assert_ne!(add(&old)["id"], LEGACY_ID);
+    }
+
+    #[test]
     fn remote_project_skill_install_keeps_writes_inside_the_registered_project() {
         let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
             .expect("temporary remote home");
@@ -814,6 +910,7 @@ json.dump = fail_snapshot_write
         let install_args = |agent: &Value| {
             serde_json::json!({
                 "projectId": registered["id"],
+                "expectedRootPath": registered["rootPath"],
                 "agentId": agent,
                 "skillIds": ["demo"],
                 "requestedMode": "copy"
