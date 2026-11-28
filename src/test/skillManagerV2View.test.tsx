@@ -7581,6 +7581,62 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(screen.queryByRole('button', { name: '清理残留' })).not.toBeInTheDocument()
   })
 
+  it.each(['Hook', 'inventory'] as const)('keeps the detected Agent version and Hook state when %s detection finishes first', async (first) => {
+    const program = makeProgram({ status: 'updateAvailable', installedVersion: '1.0.0', latestVersion: '2.0.0' })
+    const updated = { ...program, status: 'installed' as const, installedVersion: '2.0.0' }
+    let emit!: (event: AgentOutputEvent) => void
+    let finishInstall!: () => void
+    let finishInventory!: (programs: AgentProgramInfo[]) => void
+    let finishHooks!: (programs: AgentProgramInfo[]) => void
+    let installed = false
+    vi.spyOn(agentApi, 'onOutput').mockImplementation(async (callback) => {
+      emit = callback
+      return () => {}
+    })
+    const refresh = vi.spyOn(agentApi, 'refresh')
+      .mockResolvedValueOnce([program])
+      .mockReturnValueOnce(new Promise((resolve) => { finishInventory = resolve }))
+    const list = vi.spyOn(agentApi, 'list').mockReturnValue(new Promise((resolve) => { finishHooks = resolve }))
+    const install = vi.spyOn(tauriApi, 'installAgentHook').mockReturnValue(new Promise((resolve) => {
+      finishInstall = () => { installed = true; resolve() }
+    }))
+    vi.spyOn(tauriApi, 'getAllHookStatus').mockImplementation(async () => [{
+      toolId: program.id, name: program.id, displayName: program.displayName, installed, status: 'Installed',
+      installStatus: installed ? 'installed' : 'not_installed',
+    }])
+    vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue()
+    vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue()
+
+    const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
+    render(<AgentManagementPage />)
+    expect(await screen.findByText('当前版本 1.0.0')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Hooks' }))
+    fireEvent.click(await screen.findByRole('button', { name: '安装 Hook' }))
+    expect(install).toHaveBeenCalledExactlyOnceWith(program.id)
+
+    act(() => emit({
+      agentId: 'codex', operation: 'update', stream: 'info', line: 'Operation completed', done: true, success: true,
+    }))
+    expect(refresh).toHaveBeenCalledTimes(2)
+    await act(async () => finishInstall())
+    expect(list).toHaveBeenCalledExactlyOnceWith(LOCAL_RUNTIME_ENVIRONMENT_ID)
+    const finishHookLookup = () => finishHooks([{ ...updated, latestVersion: null, hooksInstalled: true }])
+    if (first === 'Hook') {
+      await act(async () => finishHookLookup())
+      expect(useSkillStoreV2.getState().agentProgramSnapshot?.programs[program.id].hooksInstalled).toBe(true)
+    }
+    await act(async () => finishInventory([updated]))
+    if (first === 'inventory') await act(async () => finishHookLookup())
+
+    expect(await screen.findByRole('button', { name: '卸载 Hook' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: '概览' }))
+    expect(screen.getByText('当前版本 2.0.0')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '更新此 Agent' })).not.toBeInTheDocument()
+    expect(useSkillStoreV2.getState().agentProgramSnapshot?.programs[program.id]).toMatchObject({
+      hooksInstalled: true, latestVersion: '2.0.0', status: 'installed',
+    })
+  })
+
   it.each([
     ['gemini-desktop', 'Gemini Desktop'],
     ['antigravity', 'Antigravity'],
