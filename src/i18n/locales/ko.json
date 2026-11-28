@@ -701,6 +701,10 @@
   },
   "skills": {
     "projectLibrary": {
+      "remove": "프로젝트 제거",
+      "removeTitle": "{{name}} 프로젝트를 제거할까요?",
+      "removeExplanation": "AgentBro에서 이 프로젝트 등록을 제거합니다. 프로젝트 파일은 이 폴더에 그대로 남습니다.",
+      "removing": "프로젝트 제거 중…",
       "favorite": "즐겨찾기",
       "favorited": "즐겨찾기에 추가됨",
       "filterAgent": "에이전트로 프로젝트 필터링",
@@ -709,6 +713,9 @@
       "noResults": "일치하는 프로젝트가 없습니다"
     },
     "projectPath": {
+      "copy": "경로 복사",
+      "copied": "폴더 경로를 복사했습니다.",
+      "copyFailed": "폴더 경로를 복사할 수 없습니다. {{error}}",
       "change": "프로젝트 폴더 변경",
       "save": "새 폴더 저장",
       "saving": "폴더를 저장하는 중…",

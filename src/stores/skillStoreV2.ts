@@ -144,7 +144,7 @@ interface SkillV2Actions {
   refreshProject: (projectId: string | null) => Promise<void>
   addProjects: (rootPaths: string[]) => Promise<ProjectAddResult[]>
   updateProjectPath: (projectId: string, expectedRootPath: string, rootPath: string) => Promise<boolean>
-  removeProject: (projectId: string) => Promise<void>
+  removeProject: (projectId: string, expectedRootPath: string) => Promise<boolean>
   setProjectPinned: (projectId: string, pinned: boolean) => Promise<void>
   selectProject: (id: string | null, force?: boolean) => Promise<void>
   scanProject: (projectId: string) => Promise<void>
@@ -695,24 +695,32 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
     })
     return true
   },
-  removeProject: async (projectId) => {
+  removeProject: async (projectId, expectedRootPath): Promise<boolean> => {
     const { runtimeEnvironmentId } = get()
     const view = captureProjectView(projectId)
-    if (!view.isSelected()) return
-    try {
-      await skillApiV2.removeProject(projectId)
-      useRuntimeEnvironmentStore.getState().forgetProject(runtimeEnvironmentId, projectId)
-      if (view.isRuntimeCurrent()) {
-        const projectScans = { ...get().projectScans }
-        const projectPinUpdates = { ...get().projectPinUpdates }
-        delete projectScans[projectId]
-        delete projectPinUpdates[projectId]
-        set({ projectScans, projectPinUpdates })
-        await get().loadProjects()
-      }
-    } catch (e) {
-      if (view.isSelected()) set({ error: String(e) })
+    if (!view.isSelected()) return false
+    await skillApiV2.removeProject(projectId, expectedRootPath, runtimeEnvironmentId)
+    useRuntimeEnvironmentStore.getState().forgetProject(runtimeEnvironmentId, projectId)
+    if (!view.isRuntimeCurrent()) return false
+
+    const current = get()
+    const selected = current.selectedProjectId === projectId
+    const projectScans = { ...current.projectScans }
+    const projectPinUpdates = { ...current.projectPinUpdates }
+    delete projectScans[projectId]
+    delete projectPinUpdates[projectId]
+    if (selected) {
+      latestProjectDetailRequest += 1
+      projectSelectionRevision += 1
     }
+    set({
+      projects: current.projects.filter((project) => project.id !== projectId),
+      projectScans,
+      projectPinUpdates,
+      ...(selected ? { selectedProjectId: null, selectedProjectDetail: null, projectDetailLoading: false, error: null } : {}),
+    })
+    void get().loadProjects()
+    return selected
   },
   setProjectPinned: async (projectId, pinned) => {
     const view = captureProjectView(projectId)

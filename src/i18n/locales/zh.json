@@ -741,6 +741,10 @@
   },
   "skills": {
     "projectLibrary": {
+      "remove": "移除项目",
+      "removeTitle": "移除「{{name}}」？",
+      "removeExplanation": "AgentBro 将移除此项目的登记。项目文件会保留在原目录。",
+      "removing": "正在移除项目…",
       "favorite": "收藏",
       "favorited": "已收藏",
       "filterAgent": "按 Agent 筛选项目",
@@ -749,6 +753,9 @@
       "noResults": "没有匹配的项目"
     },
     "projectPath": {
+      "copy": "复制路径",
+      "copied": "已复制目录路径。",
+      "copyFailed": "无法复制目录路径。{{error}}",
       "change": "更新项目目录",
       "save": "保存新目录",
       "saving": "正在保存目录…",

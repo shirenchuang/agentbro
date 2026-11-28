@@ -1612,10 +1612,33 @@ impl Service {
         Ok(detail)
     }
 
-    pub fn remove_project(&self, project_id: &str) -> Result<(), String> {
-        self.db.with_conn(|c| {
-            c.execute("DELETE FROM projects WHERE id = ?1", params![project_id])
-                .map_err(|e| e.to_string())?;
+    pub fn remove_project(
+        &self,
+        project_id: &str,
+        expected_root_path: Option<&str>,
+    ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            let removed = tx
+                .execute(
+                    "DELETE FROM projects WHERE id = ?1 AND (?2 IS NULL OR root_path = ?2)",
+                    params![project_id, expected_root_path],
+                )
+                .map_err(|error| error.to_string())?;
+            if removed == 0 && expected_root_path.is_some() {
+                let registered: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                        [project_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if registered {
+                    return Err(
+                        "The project path changed. Refresh the project before removing it."
+                            .to_string(),
+                    );
+                }
+            }
             Ok(())
         })
     }

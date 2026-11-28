@@ -5561,14 +5561,6 @@
   flex: none;
 }
 
-.sm2__project-host {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-secondary, #64748b);
-  font-size: 12px;
-}
-
 .sm2__project-star {
   color: var(--accent, #007aff);
   font-style: normal;
@@ -5630,8 +5622,12 @@
   background: var(--accent-bg, rgba(0, 122, 255, 0.08));
 }
 
+.sm2__project-item:focus-visible {
+  outline: 2px solid var(--accent, #007aff);
+  outline-offset: -2px;
+}
+
 .sm2__project-item strong,
-.sm2__project-item code,
 .sm2__project-item span {
   min-width: 0;
   overflow: hidden;
@@ -5641,6 +5637,11 @@
 
 .sm2__project-item strong {
   font-size: 13px;
+}
+
+.sm2__project-item code,
+.sm2__project-remove-dialog h3 {
+  overflow-wrap: anywhere;
 }
 
 .sm2__project-item code,
@@ -5773,10 +5774,8 @@
 .sm2__project-hero-main span {
   display: block;
   min-width: 0;
-  overflow: hidden;
   color: var(--text-secondary, #64748b);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .sm2__project-hero-main code {
@@ -5787,6 +5786,10 @@
 .sm2__project-hero-main span {
   margin-top: 3px;
   font-size: 11px;
+}
+
+.sm2__project-hero-main .sm2__project-copy-error {
+  color: var(--error, #dc2626);
 }
 
 .sm2__project-agent-chips {
@@ -5818,6 +5821,11 @@
 
 .sm2__project-actions {
   margin: 0;
+}
+
+.sm2__project-actions .sm2__btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .sm2__project-stat-grid {

@@ -738,8 +738,11 @@ pub fn update_skill_project_path_v2(
 }
 
 #[tauri::command(async)]
-pub fn remove_skill_project_v2(project_id: String) -> Result<(), String> {
-    svc()?.remove_project(&project_id)
+pub fn remove_skill_project_v2(
+    project_id: String,
+    expected_root_path: Option<String>,
+) -> Result<(), String> {
+    svc()?.remove_project(&project_id, expected_root_path.as_deref())
 }
 
 #[tauri::command(async)]

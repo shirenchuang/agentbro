@@ -595,6 +595,10 @@
   },
   "skills": {
     "projectLibrary": {
+      "remove": "Projeyi kaldır",
+      "removeTitle": "{{name}} kaldırılsın mı?",
+      "removeExplanation": "AgentBro bu proje kaydını kaldıracak. Proje dosyaları bu klasörde kalır.",
+      "removing": "Proje kaldırılıyor…",
       "favorite": "Favoriye ekle",
       "favorited": "Favorilere eklendi",
       "filterAgent": "Projeleri aracıya göre filtrele",
@@ -603,6 +607,9 @@
       "noResults": "Eşleşen proje yok"
     },
     "projectPath": {
+      "copy": "Yolu kopyala",
+      "copied": "Klasör yolu kopyalandı.",
+      "copyFailed": "Klasör yolu kopyalanamadı. {{error}}",
       "change": "Proje dizinini değiştir",
       "save": "Yeni dizini kaydet",
       "saving": "Dizin kaydediliyor…",

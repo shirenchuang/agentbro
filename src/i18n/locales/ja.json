@@ -701,6 +701,10 @@
   },
   "skills": {
     "projectLibrary": {
+      "remove": "プロジェクトを削除",
+      "removeTitle": "「{{name}}」を削除しますか？",
+      "removeExplanation": "AgentBro での登録を削除します。プロジェクトのファイルはこのフォルダに残ります。",
+      "removing": "登録を削除中…",
       "favorite": "お気に入り",
       "favorited": "お気に入り登録済み",
       "filterAgent": "エージェントでプロジェクトを絞り込む",
@@ -709,6 +713,9 @@
       "noResults": "一致するプロジェクトがありません"
     },
     "projectPath": {
+      "copy": "パスをコピー",
+      "copied": "フォルダのパスをコピーしました。",
+      "copyFailed": "フォルダのパスをコピーできませんでした。{{error}}",
       "change": "プロジェクトの場所を変更",
       "save": "新しい場所を保存",
       "saving": "場所を保存中…",
