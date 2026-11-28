@@ -1,18 +1,19 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { captureProjectView, useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { skillApiV2 } from '../../services/skillApiV2'
 import type { ProjectAgentDetail, ProjectDetail, ProjectSkillItem } from '../../services/skillApiV2'
 import { isTauri } from '../../services/tauriApi'
-import { useRemoteServerStore } from '../../stores/remoteServerStore'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
-import { isWindowsPlatform } from '../../utils/platform'
 import { AgentIconBadge } from './AgentIconBadge'
 import { ProjectConversationMigration } from './ProjectConversationMigration'
 import { ProjectActivityPanel } from './ProjectActivityPanel'
 import { ProjectImportPanel } from './ProjectImportPanel'
 import { ProjectPathDialog } from './ProjectPathDialog'
+import { ProjectRemoveDialog } from './ProjectRemoveDialog'
 import { ProjectSkillLockPanel } from './ProjectSkillLockPanel'
+import { writeClipboardText } from './clipboard'
 
 type ProjectTab = 'overview' | 'skills' | 'mcp' | 'plugins' | 'instructions' | 'config' | 'conversations'
 
@@ -24,6 +25,47 @@ function runProjectPathAction(action: () => Promise<void>) {
   })
 }
 
+function projectButtons(container: HTMLElement | null): HTMLButtonElement[] {
+  return [...(container?.querySelectorAll<HTMLButtonElement>('button[data-project-id]') ?? [])]
+}
+
+function focusProjectList(sidebar: HTMLElement | null, index: number, projectId?: string) {
+  if (!sidebar) return
+  const rows = projectButtons(sidebar)
+  const target = rows.find((row) => row.dataset.projectId === projectId)
+    ?? rows[Math.min(Math.max(0, index), rows.length - 1)]
+    ?? sidebar.querySelector<HTMLElement>('input[data-project-search]')
+    ?? sidebar.querySelector<HTMLElement>('input:not(:disabled)')
+    ?? sidebar.querySelector<HTMLElement>('button:not(:disabled)')
+    ?? sidebar
+  target.focus()
+}
+
+function navigateProjectButtons(event: KeyboardEvent<HTMLButtonElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  const rows = projectButtons(event.currentTarget.parentElement)
+  const index = rows.indexOf(event.currentTarget)
+  let next: number
+  switch (event.key) {
+    case 'ArrowUp':
+      next = Math.max(index - 1, 0)
+      break
+    case 'ArrowDown':
+      next = Math.min(index + 1, rows.length - 1)
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = rows.length - 1
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  rows[next]?.focus()
+}
+
 export function ProjectManagementPage() {
   const { t } = useTranslation()
   const state = useSkillStoreV2()
@@ -31,16 +73,16 @@ export function ProjectManagementPage() {
   const environmentId = useRuntimeEnvironmentStore((value) => value.selectedEnvironmentId)
   const environmentRevision = useRuntimeEnvironmentStore((value) => value.selectionRevision)
   const recent = useRuntimeEnvironmentStore((value) => value.recentProjects[environmentId])
-  const remoteHostName = useRemoteServerStore((value) => value.remoteHosts.find((host) => host.id === environmentId)?.name)
-  const hostName = environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID
-    ? t(isWindowsPlatform() ? 'skills.runtimeEnvironment.localWindowsName' : 'skills.runtimeEnvironment.localName')
-    : remoteHostName ?? t('skills.runtimeEnvironment.remoteMeta')
   const sameHost = environmentId === state.runtimeEnvironmentId
   const [query, setQuery] = useState('')
   const [listAgent, setListAgent] = useState('')
   const [tab, setTab] = useState<ProjectTab>('overview')
   const [agentFilter, setAgentFilter] = useState('all')
   const [refreshingRevision, setRefreshingRevision] = useState<number | null>(null)
+  const [removalFocus, setRemovalFocus] = useState<{ index: number; revision: number } | null>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
+  const focusedProject = useRef<{ id: string; revision: number } | null>(null)
+  const previousVisibleIds = useRef<string[]>([])
   const busy = refreshingRevision === environmentRevision
 
   const orderedProjects = useMemo(() => {
@@ -78,10 +120,27 @@ export function ProjectManagementPage() {
   )), [orderedProjects])
   const activeListAgent = detectedAgents.has(listAgent) ? listAgent : ''
   const search = query.trim().toLowerCase()
-  const filteredProjects = orderedProjects.filter((project) =>
+  const filteredProjects = useMemo(() => orderedProjects.filter((project) =>
     (!activeListAgent || Object.hasOwn(project.detectedAgents, activeListAgent))
     && (!search || project.name.toLowerCase().includes(search) || project.rootPath.toLowerCase().includes(search)),
-  )
+  ), [orderedProjects, activeListAgent, search])
+
+  useLayoutEffect(() => {
+    const previous = previousVisibleIds.current
+    const visible = filteredProjects.map((project) => project.id)
+    previousVisibleIds.current = visible
+    if (removalFocus) {
+      setRemovalFocus(null)
+      if (removalFocus.revision === environmentRevision) focusProjectList(sidebarRef.current, removalFocus.index)
+      return
+    }
+    const remembered = focusedProject.current
+    if (remembered?.revision !== environmentRevision || document.activeElement !== document.body) return
+    const index = previous.indexOf(remembered.id)
+    if (index >= 0 && (previous.length !== visible.length || previous.some((id, offset) => id !== visible[offset]))) {
+      focusProjectList(sidebarRef.current, index, remembered.id)
+    }
+  }, [environmentRevision, filteredProjects, removalFocus])
 
   const detail = sameHost && state.selectedProjectDetail?.id === state.selectedProjectId ? state.selectedProjectDetail : null
   const pinned = detail ? state.projects.find((project) => project.id === detail.id)?.pinned ?? detail.pinned : false
@@ -94,6 +153,14 @@ export function ProjectManagementPage() {
     } finally {
       setRefreshingRevision((current) => current === environmentRevision ? null : current)
     }
+  }
+
+  const removeSelectedProject = async () => {
+    if (!detail) return
+    const view = captureProjectView(detail.id)
+    const index = filteredProjects.findIndex((project) => project.id === detail.id)
+    const removedSelection = await state.removeProject(detail.id, detail.rootPath)
+    if (removedSelection && view.isRuntimeCurrent()) setRemovalFocus({ index, revision: environmentRevision })
   }
 
   return (
@@ -113,12 +180,12 @@ export function ProjectManagementPage() {
       {sameHost && state.error && <div className="sm2__error" role="alert">{state.error}</div>}
 
       <div className="sm2__project-layout">
-        <aside className="sm2__project-sidebar settings-scroll">
-          <strong className="sm2__project-host" title={hostName}>{hostName}</strong>
+        <aside className="sm2__project-sidebar settings-scroll" ref={sidebarRef} tabIndex={-1} aria-label={t('skills.projectsTab')}>
           {sameHost && <ProjectImportPanel key={`${environmentId}:${environmentRevision}`} environmentId={environmentId} />}
 
           {orderedProjects.length > 0 && <input
             className="sm2__search sm2__search--full"
+            data-project-search
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             aria-label={t('skills.projectLibrary.search')}
@@ -144,8 +211,13 @@ export function ProjectManagementPage() {
               {filteredProjects.map((project) => (
                 <button
                   key={project.id}
+                  type="button"
+                  data-project-id={project.id}
                   className={`sm2__project-item${state.selectedProjectId === project.id ? ' sm2__project-item--active' : ''}`}
                   aria-current={state.selectedProjectId === project.id ? 'true' : undefined}
+                  onFocus={() => { focusedProject.current = { id: project.id, revision: environmentRevision } }}
+                  onBlur={(event) => { if (event.relatedTarget) focusedProject.current = null }}
+                  onKeyDown={navigateProjectButtons}
                   onClick={() => state.selectProject(project.id)}
                 >
                   <strong>{project.pinned && <i className="sm2__project-star" aria-hidden="true">★ </i>}{project.name}</strong>
@@ -177,7 +249,7 @@ export function ProjectManagementPage() {
               pinPending={state.projectPinUpdates[detail.id]?.pending ?? false}
               onPin={() => void state.setProjectPinned(detail.id, !pinned)}
               onScan={() => state.scanProject(detail.id)}
-              onRemove={() => state.removeProject(detail.id)}
+              onRemove={removeSelectedProject}
             />
           )}
         </main>
@@ -209,10 +281,15 @@ function ProjectDetailView({
   pinPending: boolean
   onPin: () => void
   onScan: () => Promise<void>
-  onRemove: () => void
+  onRemove: () => Promise<void>
 }) {
   const { t } = useTranslation()
   const [editingPath, setEditingPath] = useState(false)
+  const [confirmRemoval, setConfirmRemoval] = useState(false)
+  const [copying, setCopying] = useState(false)
+  const [copyFeedback, setCopyFeedback] = useState<{ copied: true } | { error: string } | null>(null)
+  const removeTriggerRef = useRef<HTMLButtonElement>(null)
+  const restoreRemoveFocus = useRef(false)
   const local = useRuntimeEnvironmentStore((state) => state.selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID)
   const environmentRevision = useRuntimeEnvironmentStore((state) => state.selectionRevision)
   const scanRecord = useSkillStoreV2((state) => state.projectScans[detail.id])
@@ -234,6 +311,27 @@ function ProjectDetailView({
     : detail.agents.filter((agent) => agent.agentId === agentFilter)
   const health = [...detail.health, ...visibleAgents.flatMap((agent) => agent.health)].filter((issue) => issue.message !== scanError)
 
+  useLayoutEffect(() => {
+    if (confirmRemoval || !restoreRemoveFocus.current) return
+    restoreRemoveFocus.current = false
+    removeTriggerRef.current?.focus({ preventScroll: true })
+  }, [confirmRemoval])
+
+  const copyDirectory = async () => {
+    const view = captureProjectView(detail.id)
+    if (copying || !view.isSelected()) return
+    setCopying(true)
+    setCopyFeedback(null)
+    try {
+      await writeClipboardText(detail.rootPath)
+      if (view.isSelected()) setCopyFeedback({ copied: true })
+    } catch (error) {
+      if (view.isSelected()) setCopyFeedback({ error: String(error) })
+    } finally {
+      if (view.isSelected()) setCopying(false)
+    }
+  }
+
   return (
     <div className="sm2__project-workspace">
       <div className="sm2__project-hero">
@@ -241,6 +339,9 @@ function ProjectDetailView({
           <h3>{detail.name}</h3>
           <code>{detail.rootPath}</code>
           <span>{detail.lastScannedAt ? t('skills.projectActivity.lastScan', { date: formatDate(detail.lastScannedAt) }) : t('skills.projectActivity.notScanned')}</span>
+          {copyFeedback && ('copied' in copyFeedback
+            ? <span role="status">{t('skills.projectPath.copied')}</span>
+            : <span className="sm2__project-copy-error" role="alert">{t('skills.projectPath.copyFailed', { error: copyFeedback.error })}</span>)}
         </div>
         <div className="sm2__project-agent-chips">
           <button className={agentFilter === 'all' ? 'active' : ''} onClick={() => onAgentFilter('all')}>
@@ -263,27 +364,38 @@ function ProjectDetailView({
             className="sm2__btn"
             aria-label={t('skills.projectLibrary.favorite')}
             aria-pressed={pinned}
-            disabled={pinPending}
+            aria-disabled={pinPending || undefined}
             onClick={onPin}
           >
             <span aria-hidden="true">{pinned ? '★ ' : '☆ '}</span>{t(pinned ? 'skills.projectLibrary.favorited' : 'skills.projectLibrary.favorite')}
           </button>
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => runProjectPathAction(() => skillApiV2.openPath(detail.rootPath))}>打开</button>
+          <button type="button" className="sm2__btn" aria-disabled={copying || undefined} onClick={() => void copyDirectory()}>{t('skills.projectPath.copy')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading || scanning} onClick={() => void scanProject()}>{scanning ? t('skills.projectActivity.scanning') : t('skills.projectActivity.scan')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => setEditingPath(true)}>{t('skills.projectPath.change')}</button>
           <button
+            type="button"
+            ref={removeTriggerRef}
             className="sm2__btn sm2__btn--danger-ghost"
             disabled={projectDetailLoading}
-            onClick={() => {
-              if (window.confirm(`从列表移除项目 ${detail.name}？不会删除项目文件。`)) onRemove()
-            }}
+            onClick={() => setConfirmRemoval(true)}
           >
-            移除
+            {t('skills.projectLibrary.remove')}
           </button>
         </div>
       </div>
 
       {editingPath && <ProjectPathDialog project={detail} onClose={() => setEditingPath(false)} />}
+      {confirmRemoval && (
+        <ProjectRemoveDialog
+          project={detail}
+          onRemove={onRemove}
+          onCancel={() => {
+            restoreRemoveFocus.current = true
+            setConfirmRemoval(false)
+          }}
+        />
+      )}
 
       {scanError && <div className="sm2__error" role="alert">{t('skills.projectActivity.scanFailed', { error: scanError })}</div>}
       {health.length > 0 && (

@@ -1713,8 +1713,8 @@ export const skillApiV2 = {
     isTauriRuntime()
       ? invoke<ProjectDetail>('update_skill_project_path_v2', { projectId, expectedRootPath, rootPath })
       : Promise.resolve({ ...demoProjectDetail(rootPath), id: projectId }),
-  removeProject: (projectId: string) =>
-    isTauriRuntime() ? invoke<void>('remove_skill_project_v2', { projectId }) : Promise.resolve(),
+  removeProject: (projectId: string, expectedRootPath: string, environmentId: string) =>
+    isTauriRuntime() ? invoke<void>('remove_skill_project_v2', { projectId, expectedRootPath }, environmentId) : Promise.resolve(),
   setProjectPinned: (projectId: string, pinned: boolean) =>
     isTauriRuntime() ? invoke<void>('set_skill_project_pinned_v2', { projectId, pinned }) : Promise.resolve(),
   getProjectDetail: (projectId: string) =>

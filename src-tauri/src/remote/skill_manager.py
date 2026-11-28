@@ -5080,8 +5080,13 @@ def dispatch():
     if command == "update_skill_project_path_v2":
         return update_project_path(args["projectId"], args["expectedRootPath"], args["rootPath"])
     if command == "remove_skill_project_v2":
-        STATE["projects"].pop(args["projectId"], None)
-        save_state()
+        project = STATE["projects"].get(args["projectId"])
+        if project:
+            expected = args.get("expectedRootPath")
+            if expected is not None and project["rootPath"] != expected:
+                raise ValueError("The project path changed. Refresh the project before removing it.")
+            del STATE["projects"][args["projectId"]]
+            save_state()
         return None
     if command == "set_skill_project_pinned_v2":
         project = STATE["projects"].get(args["projectId"])

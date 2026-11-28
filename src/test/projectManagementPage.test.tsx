@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { ProjectManagementPage } from '../components/skills-v2/ProjectManagementPage'
+import * as clipboard from '../components/skills-v2/clipboard'
 import { SkillManagerShell } from '../components/skills-v2/SkillManagerShell'
 import { SettingsSidebar } from '../components/settings/SettingsSidebar'
 import { skillApiV2 } from '../services/skillApiV2'
@@ -245,6 +246,7 @@ describe('ProjectManagementPage', () => {
 
   it('restores the last project for each host and discards a favorite reply from another host', async () => {
     await i18n.changeLanguage('en')
+    vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
     const local = makeProject()
     const favorite = { ...alternateProject(), pinned: true }
     const remote = { ...local, name: 'Remote agentbro', rootPath: '/srv/agentbro' }
@@ -265,7 +267,7 @@ describe('ProjectManagementPage', () => {
     expect(setPinned).toHaveBeenCalledExactlyOnceWith(local.id, true)
     await act(async () => useRuntimeEnvironmentStore.getState().selectEnvironment('studio'))
     await screen.findByRole('heading', { name: remote.name })
-    expect(screen.getByText('Studio server')).toBeInTheDocument()
+    expect(screen.getByRole('status', { name: /Studio server/ })).toBeInTheDocument()
     await act(async () => pending.resolve())
     expect(screen.getByRole('button', { name: 'Favorite' })).toHaveAttribute('aria-pressed', 'false')
     expect(useSkillStoreV2.getState().selectedProjectDetail?.rootPath).toBe(remote.rootPath)
@@ -290,6 +292,128 @@ describe('ProjectManagementPage', () => {
 
     expect(await screen.findByRole('heading', { name: second.name })).toBeInTheDocument()
     expect(skillApiV2.getProjectDetail).toHaveBeenCalledExactlyOnceWith(second.id)
+  })
+
+  it.each([
+    ['local', 'C:\\Users\\me\\已登记项目\\A long path\\Workspace'],
+    ['other-machine', '/srv/Team workspaces/已登记项目/Workspace'],
+  ])('copies the complete registered directory for %s', async (environmentId, rootPath) => {
+    await i18n.changeLanguage('en')
+    const project = { ...makeProject(), rootPath }
+    useRuntimeEnvironmentStore.getState().selectEnvironment(environmentId)
+    useSkillStoreV2.setState({ runtimeEnvironmentId: environmentId, projects: [project] })
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([project])
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(project)
+    const copy = vi.spyOn(clipboard, 'writeClipboardText').mockResolvedValue()
+    render(<ProjectManagementPage />)
+
+    const button = await screen.findByRole('button', { name: 'Copy path' })
+    button.focus()
+    fireEvent.click(button)
+    expect(await screen.findByText('Directory path copied.')).toHaveAttribute('role', 'status')
+    expect(copy).toHaveBeenCalledExactlyOnceWith(rootPath)
+    expect(button).toHaveFocus()
+  })
+
+  it('uses keyboard navigation through project rows and keeps focus when the order changes', async () => {
+    await i18n.changeLanguage('en')
+    const first = makeProject()
+    const second = { ...alternateProject(), detectedAgents: { 'claude-code': 'Claude Code' } }
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([first, second])
+    render(<ProjectManagementPage />)
+
+    await screen.findByRole('heading', { name: first.name })
+    const sidebar = screen.getByRole('complementary', { name: 'Projects' })
+    const rowOne = within(sidebar).getByRole('button', { name: /agentbro/ })
+    const rowTwo = within(sidebar).getByRole('button', { name: /Second project/ })
+    rowOne.focus()
+    fireEvent.keyDown(rowOne, { key: 'ArrowDown' })
+    expect(rowTwo).toHaveFocus()
+    fireEvent.keyDown(rowTwo, { key: 'Home' })
+    expect(rowOne).toHaveFocus()
+    fireEvent.keyDown(rowOne, { key: 'End' })
+    expect(rowTwo).toHaveFocus()
+    expect(rowOne).toHaveAttribute('aria-current', 'true')
+
+    act(() => useSkillStoreV2.setState({ projects: [first, { ...second, pinned: true }] }))
+    expect(rowTwo).toHaveFocus()
+    const query = within(sidebar).getByRole('textbox', { name: 'Search by project name or path' })
+    query.focus()
+    fireEvent.change(query, { target: { value: first.rootPath } })
+    expect(query).toHaveFocus()
+    expect(within(sidebar).queryByRole('button', { name: /Second project/ })).not.toBeInTheDocument()
+    expect(rowOne).toHaveAttribute('aria-current', 'true')
+  })
+
+  it('confirms only the shown directory and returns focus appropriately on cancel, failure, and success', async () => {
+    await i18n.changeLanguage('en')
+    const first = makeProject()
+    const second = alternateProject()
+    const staleList = deferred<ProjectDetail[]>()
+    vi.mocked(skillApiV2.listProjects).mockResolvedValueOnce([first, second])
+      .mockReturnValueOnce(staleList.promise).mockResolvedValue([second])
+    vi.mocked(skillApiV2.getProjectDetail).mockImplementation(async (id) => id === first.id ? first : second)
+    const remove = vi.spyOn(skillApiV2, 'removeProject')
+      .mockRejectedValueOnce(new Error('Directory changed')).mockResolvedValueOnce(undefined)
+    render(<ProjectManagementPage />)
+
+    const trigger = await screen.findByRole('button', { name: 'Remove project' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    const dialog = screen.getByRole('dialog', { name: 'Remove agentbro?' })
+    expect(within(dialog).getByText(first.rootPath)).toBeInTheDocument()
+    expect(within(dialog).getByText(/project files stay in this directory/)).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+    fireEvent(dialog, new Event('cancel', { cancelable: true }))
+    expect(trigger).toHaveFocus()
+    expect(remove).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    fireEvent.click(trigger)
+    const reopened = screen.getByRole('dialog', { name: 'Remove agentbro?' })
+    const confirm = within(reopened).getByRole('button', { name: 'Remove project' })
+    fireEvent.click(confirm)
+    const error = await within(reopened).findByRole('alert')
+    expect(error).toHaveTextContent('Directory changed')
+    expect(error).toHaveFocus()
+    expect(useSkillStoreV2.getState().selectedProjectId).toBe(first.id)
+    fireEvent.click(confirm)
+    await screen.findByRole('heading', { name: second.name })
+    await act(async () => staleList.resolve([first, second]))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Second project/ })).toHaveFocus()
+    expect(useSkillStoreV2.getState().projects.map((project) => project.id)).toEqual([second.id])
+    expect(remove.mock.calls).toEqual([[first.id, first.rootPath, 'local'], [first.id, first.rootPath, 'local']])
+  })
+
+  it('does not show previous-runtime clipboard failures or remove a same-ID project on another host', async () => {
+    await i18n.changeLanguage('en')
+    const local = makeProject()
+    const remote = { ...local, name: 'Remote project', rootPath: '/srv/remote' }
+    const copyReply = deferred<void>()
+    const removeReply = deferred<void>()
+    const copy = vi.spyOn(clipboard, 'writeClipboardText').mockReturnValueOnce(copyReply.promise)
+    const remove = vi.spyOn(skillApiV2, 'removeProject').mockReturnValueOnce(removeReply.promise)
+    const current = () => useRuntimeEnvironmentStore.getState().selectedEnvironmentId === 'local' ? local : remote
+    vi.mocked(skillApiV2.listProjects).mockImplementation(async () => [current()])
+    vi.mocked(skillApiV2.getProjectDetail).mockImplementation(async () => current())
+    render(<SkillManagerShell />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy path' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove project' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove project' }))
+    expect(remove).toHaveBeenCalledExactlyOnceWith(local.id, local.rootPath, 'local')
+    expect(copy).toHaveBeenCalledExactlyOnceWith(local.rootPath)
+    await act(async () => useRuntimeEnvironmentStore.getState().selectEnvironment('other-machine'))
+    await screen.findByRole('heading', { name: remote.name })
+    await act(async () => {
+      copyReply.reject(new Error('Clipboard request expired'))
+      removeReply.resolve()
+    })
+    expect(screen.queryByText(/Clipboard request expired/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(useSkillStoreV2.getState().projects[0].rootPath).toBe(remote.rootPath)
+    expect(useSkillStoreV2.getState().selectedProjectDetail?.rootPath).toBe(remote.rootPath)
   })
 
   it('keeps the registered directory on a failed edit and saves a folder picked on retry', async () => {

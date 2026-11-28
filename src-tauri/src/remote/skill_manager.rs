@@ -934,6 +934,20 @@ json.dump = fail_snapshot_write
         assert_eq!(add(&new)["id"], LEGACY_ID);
         std::fs::create_dir(&old).unwrap();
         assert_ne!(add(&old)["id"], LEGACY_ID);
+        let remove = "remove_skill_project_v2";
+        let remove_args =
+            |root: &Value| serde_json::json!({ "projectId": LEGACY_ID, "expectedRootPath": root });
+        let error = run_script_error(home.path(), remove, remove_args(&original["rootPath"]));
+        assert!(error.contains("The project path changed"), "{error}");
+        for _ in 0..2 {
+            run_script(home.path(), remove, remove_args(&updated["rootPath"]));
+        }
+        let rows = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(new.join("AGENTS.md")).unwrap(),
+            "# Project instructions\n"
+        );
     }
 
     #[test]

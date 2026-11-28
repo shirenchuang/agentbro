@@ -700,6 +700,10 @@
   },
   "skills": {
     "projectLibrary": {
+      "remove": "Remove project",
+      "removeTitle": "Remove {{name}}?",
+      "removeExplanation": "AgentBro will remove this registration. The project files stay in this directory.",
+      "removing": "Removing project…",
       "favorite": "Favorite",
       "favorited": "Favorited",
       "filterAgent": "Filter projects by Agent",
@@ -708,6 +712,9 @@
       "noResults": "No matching projects"
     },
     "projectPath": {
+      "copy": "Copy path",
+      "copied": "Directory path copied.",
+      "copyFailed": "Could not copy the directory path. {{error}}",
       "change": "Change directory",
       "save": "Save directory",
       "saving": "Saving directory…",

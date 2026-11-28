@@ -130,7 +130,7 @@ mod tests {
                 .summary
                 .pinned
         );
-        service.remove_project(&before.id).unwrap();
+        service.remove_project(&before.id, None).unwrap();
         assert!(service.set_project_pinned(&before.id, true).is_err());
     }
 
@@ -248,6 +248,17 @@ mod tests {
             LEGACY_ID
         );
         assert_eq!(service.list_projects().unwrap().len(), 3);
+        assert!(service
+            .remove_project(LEGACY_ID, Some(&old_root))
+            .unwrap_err()
+            .contains("The project path changed"));
+        assert!(service.get_project_detail(LEGACY_ID).is_ok());
+        for _ in 0..2 {
+            service
+                .remove_project(LEGACY_ID, Some(&updated.summary.root_path))
+                .unwrap();
+        }
+        assert_eq!(service.list_projects().unwrap().len(), 2);
         assert_eq!(
             std::fs::read_to_string(new.join("AGENTS.md")).unwrap(),
             "# Project fixture"
