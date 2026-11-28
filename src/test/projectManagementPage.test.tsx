@@ -670,6 +670,67 @@ describe('ProjectManagementPage', () => {
     expect(skillApiV2.getProjectDetail).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['before', 'after'] as const)('shows a completed scan after switching back when older detail arrives %s the scan', async (order) => {
+    await i18n.changeLanguage('en')
+    const first = makeProject()
+    const second = alternateProject()
+    const newScan = { ...first, skillCount: 3, lastScannedAt: '2026-11-26T12:00:00Z' }
+    const pendingScan = deferred<ProjectDetail>()
+    const pendingDetail = deferred<ProjectDetail>()
+    vi.mocked(skillApiV2.listProjects).mockResolvedValue([first, second])
+    vi.mocked(skillApiV2.getProjectDetail)
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+      .mockReturnValueOnce(pendingDetail.promise)
+    vi.spyOn(skillApiV2, 'scanProject').mockReturnValue(pendingScan.promise)
+    render(<ProjectManagementPage />)
+
+    await screen.findByRole('heading', { name: first.name })
+    const lastCompleted = screen.getByText(/Last completed scan/).textContent
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    fireEvent.click(screen.getByRole('button', { name: /Second project/ }))
+    await screen.findByRole('heading', { name: second.name })
+    fireEvent.click(screen.getByRole('button', { name: /agentbro.*1 Skills/ }))
+    expect(skillApiV2.getProjectDetail).toHaveBeenLastCalledWith(first.id)
+
+    if (order === 'before') await act(async () => { pendingDetail.resolve(first) })
+    await act(async () => { pendingScan.resolve(newScan) })
+    expect(await screen.findByRole('button', { name: 'Skills (3)' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Rescan' })).toBeEnabled()
+    if (order === 'after') await act(async () => { pendingDetail.resolve(first) })
+    expect(screen.getByRole('button', { name: 'Skills (3)' })).toBeInTheDocument()
+    expect(screen.getByText(/Last completed scan/).textContent).not.toBe(lastCompleted)
+    expect(useRuntimeEnvironmentStore.getState().recentProjects.local?.[0]).toBe(first.id)
+  })
+
+  it('keeps the new scan and favorite while a delayed refresh adds other projects', async () => {
+    await i18n.changeLanguage('en')
+    const first = makeProject()
+    const second = alternateProject()
+    const newScan = { ...first, skillCount: 3, lastScannedAt: '2026-11-26T12:00:00Z' }
+    const pendingList = deferred<ProjectDetail[]>()
+    const pendingScan = deferred<ProjectDetail>()
+    vi.mocked(skillApiV2.listProjects).mockResolvedValueOnce([first]).mockReturnValueOnce(pendingList.promise)
+    vi.spyOn(skillApiV2, 'scanProject').mockReturnValue(pendingScan.promise)
+    vi.spyOn(skillApiV2, 'setProjectPinned').mockResolvedValue()
+    render(<ProjectManagementPage />)
+
+    await screen.findByRole('heading', { name: first.name })
+    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Favorite' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Favorite' })).toHaveAttribute('aria-pressed', 'true'))
+    await act(async () => { pendingScan.resolve(newScan) })
+    expect(screen.getByRole('button', { name: /agentbro.*3 Skills/ })).toBeInTheDocument()
+
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue({ ...newScan, pinned: true })
+    await act(async () => { pendingList.resolve([first, second]) })
+    expect(await screen.findByRole('button', { name: /Second project/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /agentbro.*3 Skills/ })).toHaveAttribute('aria-current', 'true')
+    expect(screen.getByRole('button', { name: 'Skills (3)' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Favorite' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
   it('keeps the current project activity when the preceding project returns late', async () => {
     await i18n.changeLanguage('en')
     vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
