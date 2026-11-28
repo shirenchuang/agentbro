@@ -800,6 +800,225 @@ json.dump = fail_snapshot_write
     }
 
     #[test]
+    fn remote_project_inventory_reports_scoped_resources_and_instruction_owners() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("Project with spaces");
+        let other = home.path().join("Other project");
+        let write = |root: &Path, relative: &str, content: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            &root,
+            ".claude/settings.json",
+            r#"{"enabledPlugins":{"review@team":true,"shared@team":true}}"#,
+        );
+        write(
+            &root,
+            ".claude/settings.local.json",
+            r#"{"enabledPlugins":{"review@team":false}}"#,
+        );
+        write(
+            &root,
+            ".mcp.json",
+            r#"{"mcpServers":{"project-tools":{"command":"unused-mcp-fixture","args":["--stdio"],"env":{"API_TOKEN":"fixture-env-value"}}}}"#,
+        );
+        write(
+            &root,
+            ".codex/project-settings",
+            r#"[mcp_servers.remote]
+url = "https://example.invalid/mcp?token=fixture-query-value"
+http_headers = { Authorization = "Bearer fixture-header-value" }
+[plugins."extra@team"]
+enabled = false
+"#,
+        );
+        std::os::unix::fs::symlink("project-settings", root.join(".codex/config.toml")).unwrap();
+        for relative in [
+            "AGENTS.md",
+            "AGENTS.override.md",
+            ".claude/CLAUDE.md",
+            ".github/copilot-instructions.md",
+        ] {
+            write(&root, relative, "# Work in this project\n");
+        }
+        write_remote_skill(&root.join(".agents/skills/demo"), "Demo", "Project skill");
+        write(
+            &other,
+            ".kimi-code/mcp.json",
+            r#"{"mcp_servers":{"another-project":{"command":"unused-other-fixture"}}}"#,
+        );
+        write(
+            home.path(),
+            ".claude/settings.json",
+            r#"{"enabledPlugins":{"home-only@team":true}}"#,
+        );
+        let add = |root: &Path| {
+            run_script(
+                home.path(),
+                "add_skill_project_v2",
+                serde_json::json!({"rootPath": root}),
+            )
+        };
+
+        let detail = add(&root);
+        assert_eq!(detail["detectedAgentCount"], 3);
+        assert_eq!(detail["skillCount"], 1);
+        assert_eq!(detail["instructionCount"], 4);
+        let canonical = root.canonicalize().unwrap();
+        let owners: std::collections::BTreeMap<_, _> = detail["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| {
+                let relative = Path::new(file["path"].as_str().unwrap())
+                    .strip_prefix(&canonical)
+                    .unwrap();
+                (
+                    relative.to_str().unwrap(),
+                    file["agentId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            owners,
+            std::collections::BTreeMap::from([
+                ("AGENTS.md", "codex"),
+                ("AGENTS.override.md", "codex"),
+                (".claude/CLAUDE.md", "claude-code"),
+                (".github/copilot-instructions.md", "copilot"),
+            ])
+        );
+        let agents = detail["agents"].as_array().unwrap();
+        for agent in agents {
+            for role in [
+                "skillsDirs",
+                "configPaths",
+                "mcpConfigPaths",
+                "pluginConfigPaths",
+            ] {
+                assert!(agent[role]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|path| Path::new(path.as_str().unwrap()).exists()));
+            }
+        }
+        let agent = |id| agents.iter().find(|agent| agent["agentId"] == id).unwrap();
+        let claude = agent("claude-code");
+        assert_eq!(claude["mcpServers"][0]["name"], "project-tools");
+        assert_eq!(
+            claude["mcpServers"][0]["args"],
+            serde_json::json!(["--stdio"])
+        );
+        assert_eq!(claude["mcpServers"][0]["valid"], true);
+        assert_eq!(claude["plugins"].as_array().unwrap().len(), 2);
+        assert_eq!(claude["plugins"][0]["id"], "review@team");
+        assert_eq!(claude["plugins"][0]["enabled"], false);
+        let codex = agent("codex");
+        let parser_available = execute_rendered_script(
+            home.path(),
+            "try:\n    import tomllib\nexcept ImportError:\n    import tomli\n",
+        )
+        .status
+        .success();
+        if parser_available {
+            assert_eq!(detail["issueCount"], 0);
+            assert_eq!(detail["mcpCount"], 2);
+            assert_eq!(detail["pluginCount"], 3);
+            assert_eq!(
+                codex["mcpServers"][0]["command"],
+                "https://example.invalid/mcp"
+            );
+            assert_eq!(codex["plugins"][0]["id"], "extra@team");
+            assert_eq!(codex["plugins"][0]["enabled"], false);
+        } else {
+            assert_eq!(detail["issueCount"], 1);
+            assert_eq!(detail["mcpCount"], 1);
+            assert_eq!(detail["pluginCount"], 2);
+            assert!(codex["health"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Python 3.11"));
+        }
+        assert!(!detail.to_string().contains("fixture-env-value"));
+        assert!(!detail.to_string().contains("fixture-query-value"));
+        assert!(!detail.to_string().contains("fixture-header-value"));
+
+        let other_detail = add(&other);
+        assert_eq!(other_detail["detectedAgentCount"], 1);
+        assert_eq!(other_detail["mcpCount"], 1);
+        assert_eq!(other_detail["pluginCount"], 0);
+        assert_eq!(other_detail["instructionCount"], 0);
+        assert_eq!(other_detail["agents"][0]["agentId"], "kimi");
+        assert_eq!(
+            other_detail["agents"][0]["mcpServers"][0]["name"],
+            "another-project"
+        );
+
+        let list = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        let summary = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == detail["id"])
+            .unwrap();
+        for key in ["mcpCount", "pluginCount", "instructionCount", "issueCount"] {
+            assert_eq!(summary[key], detail[key]);
+        }
+    }
+
+    #[test]
+    fn remote_project_inventory_keeps_partial_results_after_resource_errors() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("workspace");
+        let claude = root.join(".claude");
+        let kimi = root.join(".kimi-code");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&kimi).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"malformed": "#).unwrap();
+        std::fs::write(
+            claude.join("settings.local.json"),
+            r#"{"enabledPlugins":{"working@team":true,"invalid@team":"not a boolean"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"valid":{"command":"unused-mcp-fixture"},"invalid":17}}"#,
+        )
+        .unwrap();
+        let outside = home.path().join("outside.json");
+        std::fs::write(
+            &outside,
+            r#"{"mcpServers":{"outside":{"command":"do-not-read"}}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, kimi.join("mcp.json")).unwrap();
+        let detail = run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({"rootPath": root}),
+        );
+        assert_eq!(detail["detectedAgentCount"], 2);
+        assert_eq!(detail["issueCount"], 4);
+        let agents = detail["agents"].as_array().unwrap();
+        let claude = &agents[0];
+        assert_eq!(claude["agentId"], "claude-code");
+        assert_eq!(claude["health"].as_array().unwrap().len(), 3);
+        assert_eq!(claude["mcpServers"][0]["name"], "valid");
+        assert_eq!(claude["plugins"][0]["id"], "working@team");
+        let kimi = &agents[1];
+        assert_eq!(kimi["agentId"], "kimi");
+        assert_eq!(kimi["health"][0]["agentId"], "kimi");
+        assert_eq!(kimi["mcpConfigPaths"], serde_json::json!([]));
+        assert_eq!(kimi["mcpServers"], serde_json::json!([]));
+        assert!(!detail.to_string().contains("do-not-read"));
+    }
+
+    #[test]
     fn remote_project_favorites_persist_without_scanning_and_return_agent_names() {
         let home =
             crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
@@ -3871,7 +4090,7 @@ for line in sys.stdin:
         )
         .expect("render tool call");
         let mut call = start_rendered_script(&home, &script);
-        let running = wait_for_fixture(|| started.exists());
+        let running = wait_for_fixture(10, || started.exists());
         let unrelated = run_script(
             &home,
             "cancel_mcp_operation_cmd",
@@ -3883,7 +4102,7 @@ for line in sys.stdin:
             "cancel_mcp_operation_cmd",
             serde_json::json!({"operationId": operation_id}),
         );
-        let stopped = wait_for_fixture(|| call.try_wait().expect("poll tool call").is_some());
+        let stopped = wait_for_fixture(2, || call.try_wait().expect("poll tool call").is_some());
         std::fs::write(release, "").expect("release fixture");
         let output = call.wait_with_output().expect("finish fixture");
         let pid = std::fs::read_to_string(&started)
@@ -4164,7 +4383,7 @@ server.serve_forever()
         )
         .expect("render inspection");
         let mut inspection = start_rendered_script(&home, &script);
-        let waiting = wait_for_fixture(|| home.join("waiting-http").is_file());
+        let waiting = wait_for_fixture(2, || home.join("waiting-http").is_file());
         run_script(
             &home,
             "cancel_mcp_operation_cmd",
@@ -4176,9 +4395,10 @@ server.serve_forever()
             "cancel_mcp_inspection_cmd",
             serde_json::json!({"inspectionId": inspection_id}),
         );
-        let stopped =
-            wait_for_fixture(|| inspection.try_wait().expect("poll inspection").is_some());
-        let closed = wait_for_fixture(|| home.join("closed-http").is_file());
+        let stopped = wait_for_fixture(2, || {
+            inspection.try_wait().expect("poll inspection").is_some()
+        });
+        let closed = wait_for_fixture(2, || home.join("closed-http").is_file());
         let tried_to_terminate = home.join("terminating-http").is_file();
         http.kill().expect("stop HTTP fixture");
         http.wait_with_output().expect("finish HTTP fixture");
@@ -4334,8 +4554,8 @@ server.serve_forever()
         );
     }
 
-    fn wait_for_fixture(mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    fn wait_for_fixture(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
         while std::time::Instant::now() < deadline {
             if condition() {
                 return true;
