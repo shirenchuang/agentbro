@@ -25,7 +25,10 @@ export type SkillInstallTab = 'official' | 'agent' | 'local' | 'git'
 export type SkillViewMode = 'cards' | 'list'
 
 type ProjectAddResult = { path: string; error: string | null }
-type ProjectScanRecord = { revision: number } & ({ status: 'running' | 'complete' } | { status: 'failed'; error: string })
+type ProjectScanRecord = {
+  revision: number
+  resultRevision: number
+} & ({ status: 'running' | 'complete' } | { status: 'failed'; error: string })
 export type MarketplaceInstallItemStatus = 'queued' | 'installing' | 'success' | 'failed' | 'cancelled'
 
 export interface MarketplaceInstallItemState {
@@ -174,6 +177,7 @@ let latestProjectListRequest = 0
 let latestProjectDetailRequest = 0
 let projectSelectionRevision = 0
 let projectPinRevision = 0
+let projectScanResultRevision = 0
 let skillRuntimeGeneration = 0
 let pendingInitialization: { generation: number; task: Promise<void> } | null = null
 
@@ -617,16 +621,24 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
     const view = captureProjectView(null)
     const pathsAtRequest = new Map(get().projects.map(({ id, rootPath }) => [id, rootPath]))
     const pinRevision = projectPinRevision
+    const scanRevision = projectScanResultRevision
     const requestId = ++latestProjectListRequest
     const isCurrent = () => requestId === latestProjectListRequest && view.isRuntimeCurrent()
     try {
       const loaded = await skillApiV2.listProjects()
       if (!isCurrent()) return
-      const moved = new Map(get().projects
-        .filter(({ id, rootPath }) => pathsAtRequest.has(id) && pathsAtRequest.get(id) !== rootPath)
-        .map((project) => [project.id, project]))
-      const projects = loaded.map((project) => moved.get(project.id) ?? applyNewerProjectPin(project, pinRevision))
-      const selectedProjectId = get().selectedProjectId
+      const current = get()
+      const currentProjects = new Map(current.projects.map((project) => [project.id, project]))
+      const projects = loaded.map((project) => {
+        const latest = currentProjects.get(project.id)
+        const previousPath = pathsAtRequest.get(project.id)
+        if (latest && previousPath !== undefined && previousPath !== latest.rootPath) return latest
+        if (latest?.rootPath === project.rootPath && (current.projectScans[project.id]?.resultRevision ?? 0) > scanRevision) {
+          return latest
+        }
+        return applyNewerProjectPin(project, pinRevision)
+      })
+      const { selectedProjectId } = current
       if (selectedProjectId && !projects.some((project) => project.id === selectedProjectId)) {
         latestProjectDetailRequest += 1
         projectSelectionRevision += 1
@@ -786,25 +798,39 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
     const { selectionRevision: revision } = useRuntimeEnvironmentStore.getState()
     const active = get().projectScans[projectId]
     if (active?.revision === revision && active.status === 'running') return
-    const detailRequest = latestProjectDetailRequest
     const pinRevision = projectPinRevision
     const record = (scan: ProjectScanRecord) => set((state) => ({ projectScans: { ...state.projectScans, [projectId]: scan } }))
-    const running: ProjectScanRecord = { status: 'running', revision }
+    const running: ProjectScanRecord = { status: 'running', revision, resultRevision: active?.resultRevision ?? 0 }
     record(running)
     const isCurrent = () => view.isRuntimeCurrent() && get().projectScans[projectId] === running
     try {
       const result = await skillApiV2.scanProject(projectId)
       if (!isCurrent()) return
+      const current = get()
+      const projectScans = { ...current.projectScans }
+      if (!current.projects.some(({ id, rootPath }) => id === projectId && rootPath === result.rootPath)) {
+        delete projectScans[projectId]
+        set({ projectScans })
+        return
+      }
       const detail = applyNewerProjectPin(result, pinRevision)
       const failed = detail.health.find((issue) => issue.kind === 'project_missing')
-      const scan: ProjectScanRecord = failed ? { status: 'failed', revision, error: failed.message } : { status: 'complete', revision }
-      set((state) => ({
-        projectScans: { ...state.projectScans, [projectId]: scan },
-        projects: state.projects.map((project) => project.id === projectId ? detail : project),
-        selectedProjectDetail: view.isSelected() && detailRequest === latestProjectDetailRequest ? detail : state.selectedProjectDetail,
-      }))
+      const resultRevision = ++projectScanResultRevision
+      projectScans[projectId] = failed
+        ? { status: 'failed', revision, resultRevision, error: failed.message }
+        : { status: 'complete', revision, resultRevision }
+      const selected = current.selectedProjectId === projectId
+      if (selected) latestProjectDetailRequest += 1
+      set({
+        projectScans,
+        projects: current.projects.map((project) => project.id === projectId ? detail : project),
+        ...(selected ? { selectedProjectDetail: detail, projectDetailLoading: false } : {}),
+      })
+      if (selected && !current.selectedProjectDetail) {
+        useRuntimeEnvironmentStore.getState().rememberProject(current.runtimeEnvironmentId, projectId)
+      }
     } catch (e) {
-      if (isCurrent()) record({ status: 'failed', revision, error: String(e) })
+      if (isCurrent()) record({ ...running, status: 'failed', error: String(e) })
     }
   },
   loadDiagnosisIssues: async () => {
