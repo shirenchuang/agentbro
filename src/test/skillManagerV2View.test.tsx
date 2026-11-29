@@ -2599,7 +2599,9 @@ describe('Agent sync local agent chips', () => {
     const { AgentSyncPanel } = await import('../components/skills-v2/InstallView')
     render(<AgentSyncPanel onDone={() => {}} />)
 
-    fireEvent.click(await screen.findByRole('button', { name: '批量处理冲突' }))
+    const openBatch = await screen.findByRole('button', { name: '批量处理冲突' })
+    await waitFor(() => expect(openBatch).toBeEnabled())
+    fireEvent.click(openBatch)
     expect(await screen.findByRole('heading', { name: '批量处理冲突' })).toBeInTheDocument()
     expect(screen.getByLabelText('中心库为准（推荐）')).toHaveAttribute('aria-checked', 'true')
 
