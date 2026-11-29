@@ -273,7 +273,12 @@
   transition: all 0.15s ease-out;
 }
 
-.approval-bar__send:hover {
+.approval-bar__send:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.approval-bar__send:not(:disabled):hover {
   background: rgba(123, 120, 255, 0.15);
   color: var(--island-accent, #7b78ff);
 }

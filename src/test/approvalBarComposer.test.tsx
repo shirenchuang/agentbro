@@ -80,6 +80,7 @@ function renderBar(s: SessionState, extra: Partial<React.ComponentProps<typeof A
 
 describe('ApprovalBar composer gating', () => {
   beforeEach(() => {
+    useSessionStore.setState({ followUpDrafts: new Map() })
     useSessionStore.getState().setCodexAppServerLive(false)
     vi.mocked(setNotchFocusable).mockClear()
     vi.mocked(restoreNotchWebviewFocus).mockReset().mockResolvedValue(true)
