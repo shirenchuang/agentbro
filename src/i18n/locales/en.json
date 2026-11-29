@@ -1383,6 +1383,7 @@
       "scanCompleteShared": "Scan complete: this Agent has {{managed}} managed and {{unmanaged}} unmanaged; the .agents shared directory has {{sharedManaged}} managed and {{sharedUnmanaged}} unmanaged",
       "scanCompleteSharedReadOnly": "Scan complete: this Agent has {{managed}} managed, {{unmanaged}} unmanaged, and {{readOnly}} built-in read-only; the .agents shared directory has {{sharedManaged}} managed, {{sharedUnmanaged}} unmanaged, and {{sharedReadOnly}} read-only",
       "scanCompleteReadOnly": "Scan complete: {{managed}} managed, {{unmanaged}} unmanaged, {{readOnly}} built-in read-only",
+      "installRefreshFailed": "The Skill operation completed. The list could not be refreshed ({{error}}). Refresh the overview or rescan this Agent.",
       "installAllSkipped": "All selected skills were skipped.",
       "installWithSkipped": "Applied {{applied}} and skipped {{skipped}} of the selected skills.",
       "deleteRefreshFailed": "Deletion completed, but the list could not be refreshed: {{error}}. Refresh the overview or rescan this Agent.",

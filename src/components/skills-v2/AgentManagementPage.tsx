@@ -2145,7 +2145,10 @@ function SkillsTab({
     return isCurrent()
   }
 
-  const reconcileDeletedAgentSkills = (scope: AgentSkillScope) => {
+  const reconcileAgentSkills = (
+    scope: AgentSkillScope,
+    refreshError: 'deleteRefreshFailed' | 'installRefreshFailed',
+  ) => {
     const { agentId, environmentId } = scope
     const generation = reconciliationGenerationRef.current + 1
     reconciliationGenerationRef.current = generation
@@ -2164,7 +2167,7 @@ function SkillsTab({
         }
       }
       if (isCurrent()) {
-        state.setError(t('skills.agentManagement.deleteRefreshFailed', {
+        state.setError(t(`skills.agentManagement.${refreshError}`, {
           error: skillErrorMessage(t, lastError),
         }))
       }
@@ -2231,7 +2234,7 @@ function SkillsTab({
       setLocalNotice(`已删除 ${result.deleted} 个 Skill 分发${failed.length ? `，${failed.length} 个失败` : ''}`)
       if (failed.length === 0) state.setError(null)
       if (failed.length > 0) state.setError(failed.slice(0, 3).join('\n'))
-      if (deletedIds.length > 0) reconcileDeletedAgentSkills(review)
+      if (deletedIds.length > 0) reconcileAgentSkills(review, 'deleteRefreshFailed')
     } catch (e) {
       if (isCurrentAgentSkillScope(review)) {
         state.setError(String(e))
@@ -2407,7 +2410,7 @@ function SkillsTab({
         ? t('skills.agentManagement.unmanagedDelete.deleted', { name: itemNames.get(items[0].id) })
         : `已删除 ${deletedIds.size} 个未管理 Skill${failed.length ? `，${failed.length} 个失败` : ''}`)
       state.setError(failed.length > 0 ? failed.slice(0, 3).join('\n') : null)
-      if (deletedIds.size > 0) reconcileDeletedAgentSkills(review)
+      if (deletedIds.size > 0) reconcileAgentSkills(review, 'deleteRefreshFailed')
     } finally {
       setDeletingUnmanagedIds((current) => {
         const next = new Set(current)
@@ -2464,11 +2467,18 @@ function SkillsTab({
       setConfirmingPackApply(false)
     }
   }
-  const finishInstallFromLibrary = async (result: DistributionPreview) => {
-    if (!(await refreshAgentSkills())) return
+  const finishInstallFromLibrary = (result: DistributionPreview) => {
+    const scope = {
+      agentId: detail.id,
+      environmentId: state.runtimeEnvironmentId,
+      runtimeSelectionRevision,
+      agentSelectionRevision: state.agentSelectionRevision,
+    }
+    if (!isCurrentAgentSkillScope(scope)) return
     setInstallDialogOpen(false)
     setSource('agent')
     setStatus('managed')
+    reconcileAgentSkills(scope, 'installRefreshFailed')
     const skipped = result.changes.filter((change) => change.action === 'skip').length
     if (skipped === 0) {
       setLocalNotice('Skill 已安装到当前 Agent')
@@ -3512,7 +3522,7 @@ function AgentSkillInstallDialog({
   skills: SkillSummary[]
   defaultMode: 'link' | 'copy'
   onClose: () => void
-  onDone: (result: DistributionPreview) => void | Promise<void>
+  onDone: (result: DistributionPreview) => void
 }) {
   const { t } = useTranslation()
   const [scope, setScope] = useState<AgentLibraryScope>('uninstalled')
@@ -3636,7 +3646,7 @@ function AgentSkillInstallDialog({
         })
         .filter((item): item is { skillId: string; agentId: string; action: InstallBlockerDecision } => Boolean(item))
       const result = await skillApiV2.executeDistribute({ ...preview, blockerDecisions: blockerDecisionsPayload })
-      if (isRuntimeEnvironment(runtimeId, runtimeRevision)) await onDone(result)
+      if (isRuntimeEnvironment(runtimeId, runtimeRevision)) onDone(result)
     } catch (e) {
       if (isRuntimeEnvironment(runtimeId, runtimeRevision)) setError(String(e))
     } finally {
