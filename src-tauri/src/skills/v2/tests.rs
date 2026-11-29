@@ -4,7 +4,7 @@
 
 use crate::skills::v2::models::*;
 use crate::skills::v2::service::{AdoptBatchItem, ClaimOrigin, Service, UpsertPackInput};
-use crate::skills::v2::{db, fsutil};
+use crate::skills::v2::{agent_meta, db, fsutil};
 use rusqlite::params;
 use std::fs;
 use std::io::{Read, Write};
@@ -3924,6 +3924,17 @@ fn delete_skill_target_distributions_removes_multiple_targets() {
     let second_path = Path::new(&second.target_path);
     assert!(first_path.exists());
     assert!(second_path.exists());
+
+    let targets = [first.id.clone(), second.id.clone()];
+    let reviewed = |agent_id: &str| agent_meta::AgentSkillCleanupReview {
+        agent_id: agent_id.to_string(),
+        directories: agent_meta::owned_skill_directories(&svc.home, agent_id),
+    };
+    svc.verify_managed_skill_cleanup(&reviewed("codex"), &targets)
+        .unwrap();
+    assert!(svc
+        .verify_managed_skill_cleanup(&reviewed("claude-code"), &targets)
+        .is_err());
 
     let result = svc
         .delete_skill_target_distributions(vec![first.id.clone(), second.id.clone()])

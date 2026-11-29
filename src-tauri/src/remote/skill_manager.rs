@@ -2643,6 +2643,78 @@ os.replace = _agentbro_fail_link_activation
     }
 
     #[test]
+    fn remote_agent_cleanup_preserves_an_aliased_skill_directory() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = fixture.path();
+        let root = home.join(".claude/skills");
+        let managed = root.join("managed");
+        let unmanaged = root.join("unmanaged");
+        write_remote_skill(&home.join(".agentbro/skills/managed"), "Center", "center");
+        write_remote_skill(&managed, "Managed", "managed");
+        write_remote_skill(&unmanaged, "Unmanaged", "unmanaged");
+
+        let programs = || run_script(home, "agent_list", serde_json::json!({}));
+        let directories = |programs: &Value, id: &str| {
+            programs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == id)
+                .unwrap()["skillDirectories"]
+                .clone()
+        };
+        let reviewed = directories(&programs(), "claude-code");
+        let remote_agent = run_script(
+            home,
+            "get_agent_detail_v2",
+            serde_json::json!({ "agentId": "claude-code" }),
+        );
+        let remote_unmanaged = run_script(home, "list_unmanaged_v2", serde_json::json!({}));
+        let unmanaged_id = remote_unmanaged
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["agentId"] == "claude-code" && item["inferredSkillId"] == "unmanaged")
+            .unwrap()["id"]
+            .clone();
+        let target_id = &remote_agent["skills"][0]["id"];
+
+        let alias = home.join(".codex/skills");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let current = programs();
+        assert_eq!(
+            directories(&current, "codex")[0]["resolvedPath"],
+            reviewed[0]["resolvedPath"]
+        );
+        let review = serde_json::json!({ "agentId": "claude-code", "directories": reviewed });
+        let managed_args = serde_json::json!({ "targetIds": [target_id], "cleanupReview": review });
+        let unmanaged_args = serde_json::json!({
+            "agentId": "claude-code", "unmanagedId": unmanaged_id, "cleanupReview": review,
+        });
+        for (command, args) in [
+            ("delete_skill_target_distributions", managed_args.clone()),
+            ("delete_unmanaged_agent_skill", unmanaged_args.clone()),
+        ] {
+            let error = run_script_error(home, command, args);
+            assert!(
+                error.contains("SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED"),
+                "{error}"
+            );
+        }
+        assert!(managed.join("SKILL.md").is_file());
+        assert!(unmanaged.join("SKILL.md").is_file());
+
+        std::fs::remove_file(&alias).unwrap();
+        let result = run_script(home, "delete_skill_target_distributions", managed_args);
+        assert_eq!(result["deleted"], 1);
+        run_script(home, "delete_unmanaged_agent_skill", unmanaged_args);
+        assert!(!managed.exists());
+        assert!(!unmanaged.exists());
+    }
+
+    #[test]
     fn remote_shared_center_over_agent_requires_an_independent_center_skill() {
         let home = std::env::temp_dir().join(format!(
             "agentbro-remote-shared-invalid-center-test-{}",

@@ -5,6 +5,7 @@
 // shape is intentional and uniform across every command here.
 #![allow(clippy::needless_question_mark)]
 
+use crate::skills::v2::agent_meta::{self, AgentSkillCleanupReview};
 use crate::skills::v2::models::*;
 use crate::skills::v2::service::{
     AdoptBatchItem, AdoptBatchResult, ClaimOrigin, DeleteSkillTargetDistributionsResult,
@@ -352,8 +353,19 @@ pub fn takeover_center_agent_skills(
 }
 
 #[tauri::command(async)]
-pub fn delete_unmanaged_agent_skill(agent_id: String, unmanaged_id: String) -> Result<(), String> {
-    svc()?.delete_unmanaged_agent_skill(&agent_id, &unmanaged_id)
+pub fn delete_unmanaged_agent_skill(
+    agent_id: String,
+    unmanaged_id: String,
+    cleanup_review: Option<AgentSkillCleanupReview>,
+) -> Result<(), String> {
+    let service = svc()?;
+    if let Some(review) = cleanup_review {
+        if review.agent_id != agent_id {
+            return Err(agent_meta::SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+        }
+        agent_meta::verify_skill_cleanup_review(&service.home, &review)?;
+    }
+    service.delete_unmanaged_agent_skill(&agent_id, &unmanaged_id)
 }
 
 #[tauri::command(async)]
@@ -394,8 +406,13 @@ pub fn delete_skill_target_distribution(target_id: String) -> Result<(), String>
 #[tauri::command(async)]
 pub fn delete_skill_target_distributions(
     target_ids: Vec<String>,
+    cleanup_review: Option<AgentSkillCleanupReview>,
 ) -> Result<DeleteSkillTargetDistributionsResult, String> {
-    svc()?.delete_skill_target_distributions(target_ids)
+    let service = svc()?;
+    if let Some(review) = cleanup_review {
+        service.verify_managed_skill_cleanup(&review, &target_ids)?;
+    }
+    service.delete_skill_target_distributions(target_ids)
 }
 
 #[tauri::command(async)]

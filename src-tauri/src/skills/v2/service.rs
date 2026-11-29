@@ -2876,6 +2876,38 @@ impl Service {
         Ok(DeleteSkillTargetDistributionsResult { deleted, failures })
     }
 
+    pub(super) fn verify_managed_skill_cleanup(
+        &self,
+        review: &agent_meta::AgentSkillCleanupReview,
+        target_ids: &[String],
+    ) -> Result<(), String> {
+        agent_meta::verify_skill_cleanup_review(&self.home, review)?;
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT agent_id, target_path FROM skill_targets WHERE id = ?1")
+                .map_err(|error| error.to_string())?;
+            for target_id in target_ids {
+                let target = stmt
+                    .query_row([target_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                if let Some((agent_id, path)) = target {
+                    if agent_id != agent_meta::skill_target_owner(&review.agent_id)
+                        || !review
+                            .directories
+                            .iter()
+                            .any(|root| root.contains_entry(Path::new(&path)))
+                    {
+                        return Err(agent_meta::SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Remove a target's file/link AND all its DB rows (claims cascade).
     fn remove_target_completely(&self, target_id: &str) -> Result<(), String> {
         let target = self.db.with_conn(|c| {

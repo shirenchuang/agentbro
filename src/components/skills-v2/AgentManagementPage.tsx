@@ -103,6 +103,7 @@ const PAGE_SIZE = 28
 const SHARED_SKILLS_AGENT_ID = 'agents'
 const NOTICE_DISMISS_MS = 3200
 const PACK_PROGRESS_DONE_DISMISS_MS = 2400
+const SKILL_CLEANUP_DIRECTORY_CHANGED = 'SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED'
 let agentProgramRequestSequence = 0
 let latestAgentHookRequest = 0
 let latestAgentInventoryRequest = 0
@@ -159,17 +160,34 @@ function matchesReviewedUninstallProgram(reviewed: AgentProgramInfo, current: Ag
     && reviewed.hooksInstalled === current.hooksInstalled
     && reviewed.configDir === current.configDir
     && reviewed.skillsDir === current.skillsDir
+    && matchesReviewedSkillDirectories(reviewed, current)
+}
+
+function skillDirectories(program: AgentProgramInfo) {
+  return program.skillDirectories ?? (program.skillsDir ? [{ path: program.skillsDir, resolvedPath: null }] : [])
+}
+
+function matchesReviewedSkillDirectories(reviewed: AgentProgramInfo, current: AgentProgramInfo) {
+  const expected = skillDirectories(reviewed)
+  const actual = skillDirectories(current)
+  return expected.length === actual.length && expected.every(({ path, resolvedPath }, index) => (
+    path === actual[index].path && resolvedPath === actual[index].resolvedPath
+  ))
 }
 
 function hasSharedSkillsDirectory(program: AgentProgramInfo, programs: AgentProgramInfo[], environmentId: string) {
-  if (!program.skillsDir) return false
   const windows = environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID && isWindowsPlatform()
   const normalize = (path: string) => {
     const normalized = windows ? path.replaceAll('\\', '/').toLowerCase() : path
     return normalized.replace(/\/+$/, '') || normalized
   }
-  const root = normalize(program.skillsDir)
-  return programs.some((other) => other.id !== program.id && other.skillsDir && normalize(other.skillsDir) === root)
+  const directories = skillDirectories(program)
+  return programs.some((other) => other.id !== program.id && skillDirectories(other).some((candidate) => (
+    directories.some(({ path, resolvedPath }) => {
+      if (resolvedPath && candidate.resolvedPath) return resolvedPath === candidate.resolvedPath
+      return normalize(path) === normalize(candidate.path)
+    })
+  )))
 }
 
 export function AgentManagementPage() {
@@ -714,7 +732,8 @@ export function AgentManagementPage() {
             cleanupBlocked = t('skills.agentManagement.uninstallUnverified', { agent: agent.displayName })
           } else if (isUninstallProgramPresent(detected, environmentId)) {
             cleanupBlocked = t('skills.agentManagement.programStillInstalled', { agent: agent.displayName })
-          } else if (detected.configDir !== program.configDir || detected.skillsDir !== program.skillsDir) {
+          } else if (detected.configDir !== program.configDir || detected.skillsDir !== program.skillsDir
+            || !matchesReviewedSkillDirectories(program, detected)) {
             cleanupBlocked = t('skills.agentManagement.uninstallProfileChanged', { agent: agent.displayName })
           } else {
             preserveSkills ||= hasSharedSkillsDirectory(detected, detectedPrograms, environmentId)
@@ -723,23 +742,33 @@ export function AgentManagementPage() {
       }
 
       if (cleanupBlocked === null && !preserveSkills) {
+        const cleanupReview = { agentId: agent.id, directories: skillDirectories(program) }
         const targetIds = agent.skills.map((skill) => skill.id)
         if (targetIds.length > 0) {
           try {
-            const result = await skillApiV2.deleteSkillTargetDistributions(targetIds, environmentId)
+            const result = await skillApiV2.deleteSkillTargetDistributions(targetIds, environmentId, cleanupReview)
             removedSkills += result.deleted
             failures.push(...result.failures.map((failure) => `Skill：${failure.error}`))
           } catch (error) {
-            failures.push(`已管理 Skills：${skillErrorMessage(t, error)}`)
+            if (String(error).includes(SKILL_CLEANUP_DIRECTORY_CHANGED)) {
+              cleanupBlocked = t('skills.agentManagement.uninstallProfileChanged', { agent: agent.displayName })
+            } else {
+              failures.push(`已管理 Skills：${skillErrorMessage(t, error)}`)
+            }
           }
         }
 
         for (const item of unmanagedItems) {
+          if (cleanupBlocked !== null) break
           try {
-            await skillApiV2.deleteUnmanagedAgentSkill(agent.id, item.id, environmentId)
+            await skillApiV2.deleteUnmanagedAgentSkill(agent.id, item.id, environmentId, cleanupReview)
             removedSkills += 1
           } catch (error) {
-            failures.push(`${item.inferredSkillId || item.path}：${skillErrorMessage(t, error)}`)
+            if (String(error).includes(SKILL_CLEANUP_DIRECTORY_CHANGED)) {
+              cleanupBlocked = t('skills.agentManagement.uninstallProfileChanged', { agent: agent.displayName })
+            } else {
+              failures.push(`${item.inferredSkillId || item.path}：${skillErrorMessage(t, error)}`)
+            }
           }
         }
       }
@@ -771,10 +800,10 @@ export function AgentManagementPage() {
         await state.loadAgentDetail(agent.id, true)
       }
       if (!isCurrent()) return
-      if (cleanupBlocked !== null) {
+      if (cleanupBlocked !== null && removedSkills === 0) {
         state.setError(t('skills.agentManagement.uninstallCleanupPreserved', { reason: cleanupBlocked }))
-      } else if (failures.length > 0) {
-        const errors = failures.slice(0, 3).join(' ')
+      } else if (failures.length > 0 || cleanupBlocked !== null) {
+        const errors = [cleanupBlocked, ...failures].filter(Boolean).slice(0, 3).join(' ')
         state.setError(uninstallProgram
           ? `部分卸载失败，${errors}`
           : t('skills.agentManagement.cleanupPartial', { errors }))

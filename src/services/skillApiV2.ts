@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { isTauri as isTauriRuntime } from './tauriApi'
+import type { AgentSkillCleanupReview } from './agentApi'
 import {
   LOCAL_RUNTIME_ENVIRONMENT_ID,
   useRuntimeEnvironmentStore,
@@ -1438,8 +1439,10 @@ export const skillApiV2 = {
         items: unmanagedIds.map((unmanagedId) => ({ unmanagedId, skillId: '', error: null })),
         finalizationError: null,
       }),
-  deleteUnmanagedAgentSkill: (agentId: string, unmanagedId: string, environmentId?: string) =>
-    isTauriRuntime() ? invoke<void>('delete_unmanaged_agent_skill', { agentId, unmanagedId }, environmentId) : Promise.resolve(),
+  deleteUnmanagedAgentSkill: (agentId: string, unmanagedId: string, environmentId?: string, cleanupReview?: AgentSkillCleanupReview) =>
+    isTauriRuntime()
+      ? invoke<void>('delete_unmanaged_agent_skill', { agentId, unmanagedId, ...(cleanupReview ? { cleanupReview } : {}) }, environmentId)
+      : Promise.resolve(),
   deleteUnmanagedAgentSkills: (agentId: string, unmanagedIds: string[], environmentId?: string) =>
     isTauriRuntime()
       ? invoke<DeleteUnmanagedAgentSkillsResult>('delete_unmanaged_agent_skills', { agentId, unmanagedIds }, environmentId)
@@ -1453,9 +1456,9 @@ export const skillApiV2 = {
     isTauriRuntime() ? invoke<CopySyncPreview>('execute_sync_copy_target', { targetId, action }) : Promise.resolve(null as unknown as CopySyncPreview),
   deleteSkillTargetDistribution: (targetId: string, environmentId?: string) =>
     isTauriRuntime() ? invoke<void>('delete_skill_target_distribution', { targetId }, environmentId) : Promise.resolve(),
-  deleteSkillTargetDistributions: (targetIds: string[], environmentId?: string) =>
+  deleteSkillTargetDistributions: (targetIds: string[], environmentId?: string, cleanupReview?: AgentSkillCleanupReview) =>
     isTauriRuntime()
-      ? invoke<DeleteSkillTargetDistributionsResult>('delete_skill_target_distributions', { targetIds }, environmentId)
+      ? invoke<DeleteSkillTargetDistributionsResult>('delete_skill_target_distributions', { targetIds, ...(cleanupReview ? { cleanupReview } : {}) }, environmentId)
       : Promise.resolve({ deleted: targetIds.length, failures: [] }),
 
   listPacks: () => (isTauriRuntime() ? invoke<SkillPackSummary[]>('list_skill_packs_v2') : Promise.resolve([])),

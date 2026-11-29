@@ -8123,17 +8123,26 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(uninstall).toHaveBeenCalledTimes(1)
   })
 
-  it.each([false, true])('preserves shared Qoder Skills during Agent cleanup (Windows: %s)', async (windows) => {
+  it.each([
+    { windows: false, alias: false },
+    { windows: true, alias: false },
+    { windows: false, alias: true },
+    { windows: true, alias: true },
+  ])('preserves shared Qoder Skills during Agent cleanup (Windows: $windows, alias: $alias)', async ({ windows, alias }) => {
     vi.spyOn(platform, 'isWindowsPlatform').mockReturnValue(windows)
     const skillsDir = windows ? 'C:\\Users\\me\\.qoder\\skills' : '/Users/me/.qoder/skills'
+    const aliasDir = windows ? 'D:\\Skills junction' : '/Volumes/Workspace/Skills alias'
+    const directories = alias ? [{ path: skillsDir, resolvedPath: skillsDir }] : undefined
     const ide = makeProgram({
       id: 'qoder', displayName: 'Qoder IDE', kind: 'app', binaryPath: null, skillsDir,
       appPath: windows ? 'C:\\Apps\\Qoder IDE.exe' : '/Applications/Qoder IDE.app',
       uninstallCommand: windows ? null : 'Move application to Trash', hooksInstalled: true,
+      skillDirectories: directories,
     })
     const desktop = makeProgram({
       id: 'qoder-desktop', displayName: 'Qoder Desktop', kind: 'app', binaryPath: null,
-      skillsDir: windows ? 'c:/users/me/.qoder/skills/' : skillsDir,
+      skillsDir: alias ? aliasDir : windows ? 'c:/users/me/.qoder/skills/' : skillsDir,
+      skillDirectories: alias ? [{ path: aliasDir, resolvedPath: skillsDir }] : undefined,
     })
     const unmanaged = makeSharedUnmanaged('local-qoder-skill', { agentId: ide.id, path: `${skillsDir}/local-qoder-skill` })
     const qoderDetail: AgentDetail = {
@@ -8171,6 +8180,33 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(confirmation).not.toContain('未管理 Skills')
   })
 
+  it('stops cleanup if the host finds a different Skills directory after confirmation', async () => {
+    const program = makeProgram({
+      status: 'notInstalled', binaryPath: null, hooksInstalled: true,
+      skillDirectories: [{ path: '/c', resolvedPath: '/volumes/approved' }],
+    })
+    vi.spyOn(agentApi, 'refresh').mockResolvedValue([program])
+    const removeManaged = vi.spyOn(skillApiV2, 'deleteSkillTargetDistributions')
+      .mockRejectedValue('SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED')
+    const removeUnmanaged = vi.spyOn(skillApiV2, 'deleteUnmanagedAgentSkill')
+    const uninstallHook = vi.spyOn(agentApi, 'uninstallHook')
+    vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue()
+    vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue()
+
+    const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
+    render(<AgentManagementPage />)
+    fireEvent.click(await screen.findByRole('button', { name: '清理残留' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('未管理 Skills')
+    fireEvent.click(screen.getByRole('button', { name: '确认清理' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('已保留 Skills 和 Hook')
+    expect(removeManaged).toHaveBeenCalledExactlyOnceWith(
+      agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID,
+      { agentId: program.id, directories: program.skillDirectories },
+    )
+    expect(removeUnmanaged).not.toHaveBeenCalled()
+    expect(uninstallHook).not.toHaveBeenCalled()
+  })
+
   it('keeps an uninstall limited to the Skills shown before another Skill was discovered', async () => {
     const reviewed = makeSharedUnmanaged('reviewed', { agentId: 'claude-code' })
     const discovered = makeSharedUnmanaged('discovered', { agentId: 'claude-code' })
@@ -8195,7 +8231,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认卸载' }))
 
     expect(await screen.findByText(/Agent「Claude Code」已卸载/)).toBeInTheDocument()
-    expect(removeUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', reviewed.id, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(removeUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', reviewed.id, LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
     expect(reviewedCount).toBe('1未管理 Skills')
     expect(useSkillStoreV2.getState().unmanaged).toEqual([discovered])
     expect(useSkillStoreV2.getState().agents[0]?.unmanagedSkillCount).toBe(1)
@@ -8282,7 +8318,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(await screen.findByText(/已清理 Claude Code 的 AgentBro 资源/)).toHaveTextContent('已清理 1 个 Skills')
     expect(uninstall).not.toHaveBeenCalled()
     expect(removeUnmanaged).not.toHaveBeenCalled()
-    expect(remove).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(remove).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
     expect(loadDetail).toHaveBeenCalledWith('claude-code', true)
     expect(useSkillStoreV2.getState().agents.find((agent) => agent.id === 'claude-code')?.installed).toBe(true)
     expect(useSkillStoreV2.getState().selectedAgentId).toBe('claude-code')
@@ -8415,8 +8451,8 @@ describe('Skill detail slider + agent page render without crashing', () => {
 
     expect(uninstall).toHaveBeenCalledWith('claude-code', LOCAL_RUNTIME_ENVIRONMENT_ID, '/usr/local/bin/claude')
     expect(verify).toHaveBeenCalledExactlyOnceWith(LOCAL_RUNTIME_ENVIRONMENT_ID)
-    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID)
-    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', localSkill.id, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
+    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', localSkill.id, LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
     expect(uninstallHook).toHaveBeenCalledExactlyOnceWith('claude-code', LOCAL_RUNTIME_ENVIRONMENT_ID)
     expect(listUnmanaged).toHaveBeenCalledExactlyOnceWith(LOCAL_RUNTIME_ENVIRONMENT_ID)
     expect(useSkillStoreV2.getState().agents).toEqual([remoteAgent])
@@ -8471,8 +8507,8 @@ describe('Skill detail slider + agent page render without crashing', () => {
       return
     }
     await waitFor(() => expect(uninstallHook).toHaveBeenCalledExactlyOnceWith('claude-code', environmentId))
-    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), environmentId)
-    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', unmanaged.id, environmentId)
+    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), environmentId, expect.objectContaining({ agentId: 'claude-code' }))
+    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', unmanaged.id, environmentId, expect.objectContaining({ agentId: 'claude-code' }))
     if (installed) {
       expect(uninstall).toHaveBeenCalledExactlyOnceWith('claude-code', environmentId, reviewed.binaryPath)
       expect(verify).toHaveBeenCalledExactlyOnceWith(environmentId)
@@ -8731,8 +8767,8 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(dialog).toHaveTextContent('1未管理 Skills')
     fireEvent.click(screen.getByRole('button', { name: '确认清理' }))
 
-    await waitFor(() => expect(deleteManaged).toHaveBeenCalledWith(['target-aider'], LOCAL_RUNTIME_ENVIRONMENT_ID))
-    expect(deleteUnmanaged).toHaveBeenCalledWith('aider', 'unmanaged-aider', LOCAL_RUNTIME_ENVIRONMENT_ID)
+    await waitFor(() => expect(deleteManaged).toHaveBeenCalledWith(['target-aider'], LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'aider' })))
+    expect(deleteUnmanaged).toHaveBeenCalledWith('aider', 'unmanaged-aider', LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'aider' }))
     expect(uninstallHook).toHaveBeenCalledWith('aider', LOCAL_RUNTIME_ENVIRONMENT_ID)
     expect(uninstall).not.toHaveBeenCalled()
     expect(await screen.findByText(/已清理 Aider 的 AgentBro 资源/)).toHaveTextContent('已清理 2 个 Skills')

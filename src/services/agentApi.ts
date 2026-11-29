@@ -63,6 +63,16 @@ export interface ProgramUninstallTarget {
   identity: string
 }
 
+export interface AgentSkillDirectory {
+  path: string
+  resolvedPath: string | null
+}
+
+export interface AgentSkillCleanupReview {
+  agentId: string
+  directories: AgentSkillDirectory[]
+}
+
 export interface AgentProgramInfo {
   id: string
   displayName: string
@@ -84,6 +94,7 @@ export interface AgentProgramInfo {
   uninstallCommand: string | null
   hooksInstalled: boolean
   skillsDir?: string | null
+  skillDirectories?: AgentSkillDirectory[]
   isCustom?: boolean
 }
 
