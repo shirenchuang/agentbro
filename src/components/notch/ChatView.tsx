@@ -1,5 +1,6 @@
 /* ChatView — Conversation-style message list for active session */
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
+import { useIsPresent } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planReplyError, questionReplyError, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
@@ -113,6 +114,7 @@ interface ChatViewProps {
 }
 
 export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId, onInitialSubagentHandled, onInputDraftStateChange }: ChatViewProps) {
+  const isPresent = useIsPresent()
   const activeSession = useSessionStore(selectActiveSession)
   const contentFontSize = useConfigStore((s) => s.contentFontSize)
   const showAgentActivityDetails = useConfigStore((s) => s.showAgentActivityDetails)
@@ -151,28 +153,28 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
   const activeSessionChatLength = activeSession?.chatHistory.length ?? 0
   const subagentHistoryLength = subagentHistory?.sessionId === activeSessionId ? subagentHistory?.messages.length : undefined
 
-  // Auto-load chat history when ChatView mounts, and refresh it as hook
-  // metadata changes so detail view does not look empty while a run is active.
-  // Only loads the tail (~50 messages) to keep the floating detail view light.
-  useEffect(() => {
-    if (!activeSessionId) return
+  useLayoutEffect(() => {
+    if (!isPresent || !activeSessionId) return
 
     let cancelled = false
     queueMicrotask(() => {
       if (cancelled) return
-      setLoadingHistory(activeSessionChatLength === 0)
+      const historyAtRequest = useSessionStore.getState().sessions[activeSessionId]?.chatHistory
+      if (!historyAtRequest) return
+      setLoadingHistory(historyAtRequest.length === 0)
       getChatHistoryTail(activeSessionId, { limit: 50, minConversationMessages: 10 })
         .then((slice) => {
-          if (cancelled) return
-          if (slice.messages.length > 0) {
-            const messages = mapParsedMessages(slice.messages)
-            useSessionStore.getState().setChatHistory(activeSessionId, messages, {
-              hasMore: slice.hasMore,
-              firstMessageId: slice.firstMessageId ?? undefined,
-              totalCount: slice.totalCount,
-              transcriptPath: slice.transcriptPath ?? undefined,
-            })
-          }
+          if (cancelled || slice.messages.length === 0) return
+          const store = useSessionStore.getState()
+          if (store.activeSessionId !== activeSessionId) return
+          // A transcript update can arrive from the file watcher during this read.
+          if (store.sessions[activeSessionId]?.chatHistory !== historyAtRequest) return
+          store.setChatHistory(activeSessionId, mapParsedMessages(slice.messages), {
+            hasMore: slice.hasMore,
+            firstMessageId: slice.firstMessageId ?? undefined,
+            totalCount: slice.totalCount,
+            transcriptPath: slice.transcriptPath ?? undefined,
+          })
         })
         .catch((e) => console.warn('[ChatView] getChatHistoryTail:', e))
         .finally(() => {
@@ -183,13 +185,14 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
       cancelled = true
     }
   }, [
+    isPresent,
     activeSessionId,
-    activeSessionChatLength,
     activeSession?.lastUserMessage,
     activeSession?.responseText,
     activeSession?.description,
     activeSession?.lastToolName,
     activeSession?.phase,
+    activeSession?.lastActivityAt,
   ])
 
   // Auto-scroll to bottom

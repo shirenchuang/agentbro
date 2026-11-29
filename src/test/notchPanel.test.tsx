@@ -7,6 +7,7 @@ import { OverlayCard } from '../components/overlay/OverlayCard'
 import { useConfigStore } from '../stores/configStore'
 import { answerDisplayedPermission, useSessionStore } from '../stores/sessionStore'
 import { useThemeStore } from '../stores/themeStore'
+import type { ChatHistorySlice } from '../services/tauriApi'
 import type { OverlayItem, SessionState } from '../types/agent'
 import { MATCH_NOTCH_HEIGHT } from '../utils/islandLayout'
 import { isApplePlatform } from '../utils/platform'
@@ -14,7 +15,7 @@ import { isApplePlatform } from '../utils/platform'
 const tauriMocks = vi.hoisted(() => ({
   listen: vi.fn<typeof import('@tauri-apps/api/event').listen>(() => Promise.resolve(() => {})),
   getChatHistory: vi.fn(() => Promise.resolve([])),
-  getChatHistoryTail: vi.fn(() => Promise.resolve({ messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null })),
+  getChatHistoryTail: vi.fn<typeof import('../services/tauriApi').getChatHistoryTail>(),
   isTerminalFocused: vi.fn((sessionId?: string) => Promise.resolve(Boolean(sessionId && false))),
   jumpToTerminal: vi.fn(() => Promise.resolve()),
   respondPermission: vi.fn(() => Promise.resolve()),
@@ -137,6 +138,13 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
+function assistantHistory(text: string): ChatHistorySlice {
+  return {
+    messages: [{ id: 'reply', role: 'assistant', timestamp: '2026-11-01T00:00:00Z', blocks: [{ type: 'text', text }] }],
+    hasMore: false, firstMessageId: 'reply', totalCount: 1, transcriptPath: null,
+  }
+}
+
 it('opens the notification session list once per keyboard or pointer activation', async () => {
   const onShowSessions = vi.fn()
   render(
@@ -159,6 +167,9 @@ describe('NotchPanel island shell', () => {
     vi.clearAllMocks()
     useSessionStore.setState({ acknowledgedInteractionIds: new Map() })
     tauriMocks.getChatHistory.mockResolvedValue([])
+    tauriMocks.getChatHistoryTail.mockReset().mockResolvedValue({
+      messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null,
+    })
     tauriMocks.isTerminalFocused.mockResolvedValue(false)
     tauriMocks.jumpToTerminal.mockResolvedValue(undefined)
     tauriMocks.respondPermission.mockResolvedValue(undefined)
@@ -1132,6 +1143,76 @@ describe('NotchPanel island shell', () => {
     expect(useSessionStore.getState().panelState).toBe('hover')
     expect(useSessionStore.getState().wakeSilencedUntil).toBe(0)
     expect(await screen.findByRole('button', { name: 'agentbro · Port dynamic island' })).toHaveFocus()
+  })
+
+  it('reads the detail once on open and keeps a newer transcript when the first read finishes late', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail
+      .mockReturnValueOnce(firstRead.promise)
+      .mockResolvedValueOnce(assistantHistory('Current reply from the transcript'))
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledExactlyOnceWith('s1', { limit: 50, minConversationMessages: 10 })
+
+    act(() => {
+      const current = { ...useSessionStore.getState().sessions.s1, lastActivityAt: Date.now() }
+      useSessionStore.setState({ sessions: { s1: current }, sessionList: [current] })
+    })
+    expect(await screen.findByText('Current reply from the transcript')).toBeInTheDocument()
+
+    await act(async () => { firstRead.resolve(assistantHistory('Earlier transcript reply')) })
+    expect(screen.queryByText('Earlier transcript reply')).not.toBeInTheDocument()
+    expect(screen.getByText('Current reply from the transcript')).toBeInTheDocument()
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a transcript pushed by the file watcher while a detail read is pending', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(firstRead.promise)
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    act(() => useSessionStore.getState().setChatHistory('s1', [
+      { role: 'assistant', content: 'Reply from the live watcher', timestamp: Date.now() },
+    ]))
+
+    await act(async () => { firstRead.resolve(assistantHistory('Older disk snapshot')) })
+    expect(screen.getByText('Reply from the live watcher')).toBeInTheDocument()
+    expect(screen.queryByText('Older disk snapshot')).not.toBeInTheDocument()
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards a late detail read after Escape or a keyboard session switch', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    const nextRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(firstRead.promise).mockReturnValueOnce(nextRead.promise)
+    useConfigStore.setState({
+      shortcuts: [{ action: 'next-session', label: 'Next Session', keys: 'CommandOrControl+]' }],
+    })
+    mountIsland()
+    const second = session({ id: 's2', sessionTitle: 'Second workspace' })
+    act(() => {
+      const first = useSessionStore.getState().sessions.s1
+      useSessionStore.setState({ sessions: { s1: first, s2: second }, sessionList: [first, second] })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    fireEvent.keyDown(back, { key: ']', ...primaryModifierKeyEvent() })
+    await waitFor(() => expect(tauriMocks.getChatHistoryTail).toHaveBeenLastCalledWith(
+      's2', { limit: 50, minConversationMessages: 10 },
+    ))
+    await act(async () => { firstRead.resolve(assistantHistory('Late first session reply')) })
+    expect(useSessionStore.getState().sessions.s1.chatHistory).toEqual([])
+
+    fireEvent.keyDown(back, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+    await act(async () => { nextRead.resolve(assistantHistory('Late closed session reply')) })
+    expect(useSessionStore.getState().sessions.s2.chatHistory).toEqual([])
   })
 
   it.each(['Escape', 'Back'])('restores the original session title after a keyboard %s and list reordering', async (exit) => {
