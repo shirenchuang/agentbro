@@ -3223,6 +3223,109 @@ fn syncing_removed_pack_member_preserves_unchanged_targets() {
 }
 
 #[test]
+fn windows_skill_paths_pack_sync_keeps_old_skills_until_replacements_install() {
+    let (_home, svc, _lock) = fresh_service("pack-sync-replacement");
+    for skill in ["old", "shared", "replacement", "second"] {
+        add_center_test_skill(&svc, skill, skill);
+    }
+    let agents = vec!["codex".to_string()];
+    let mut pack = UpsertPackInput {
+        id: "p-replacement".into(),
+        name: "Replacement".into(),
+        description: String::new(),
+        tags: vec![],
+        skill_ids: vec!["old".into(), "shared".into()],
+    };
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    svc.apply_skill_pack(&pack.id, agents.clone(), "copy".into())
+        .unwrap();
+    let shared = svc
+        .preview_distribute_skill(vec!["shared".into()], agents.clone(), "copy".into())
+        .unwrap();
+    svc.execute_distribute_skill(shared, ClaimOrigin::Direct)
+        .unwrap();
+    let agent_dir = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    let old_dir = agent_dir.join("old");
+    let replacement = write_skill(&agent_dir, "replacement", "replacement", Some("local"));
+
+    pack.skill_ids = vec!["replacement".into()];
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    pack.skill_ids.push("second".into());
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+
+    let failed = svc.sync_skill_pack_to_agents(&pack.id, vec![]).unwrap();
+    assert!(old_dir.join("SKILL.md").is_file());
+    assert_eq!(failed.status, "failed");
+    let detail = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(detail.revision, 3);
+    assert_eq!(detail.applied_agents[0].synced_revision, 1);
+
+    let review = |action: &str| {
+        let preview = svc
+            .preview_distribute_skill(pack.skill_ids.clone(), agents.clone(), "copy".into())
+            .unwrap();
+        assert_eq!(preview.blockers.len(), 1);
+        svc.apply_reviewed_skill_pack(
+            &pack.id,
+            preview,
+            vec![DistributionBlockerDecision {
+                skill_id: "replacement".into(),
+                agent_id: "codex".into(),
+                action: action.into(),
+            }],
+        )
+    };
+    assert!(review("skip").unwrap().blockers.is_empty());
+    assert!(old_dir.join("SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(replacement.join("reference.md")).unwrap(),
+        "local"
+    );
+    let pending = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(pending.sync_status, "pending");
+    assert_eq!(pending.applied_agents[0].synced_revision, 1);
+
+    svc.db
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_replacement BEFORE INSERT ON skill_targets
+                 WHEN NEW.skill_id = 'replacement' BEGIN SELECT RAISE(ABORT, 'test install failure'); END;",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert!(review("overwrite")
+        .unwrap_err()
+        .contains("test install failure"));
+    assert!(old_dir.join("SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(replacement.join("reference.md")).unwrap(),
+        "local"
+    );
+    svc.db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_replacement")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    assert!(review("overwrite").unwrap().blockers.is_empty());
+    assert!(!old_dir.exists());
+    assert!(agent_dir.join("shared/SKILL.md").is_file());
+    let shared = svc.get_skill_detail("shared").unwrap();
+    assert_eq!(shared.targets[0].claims.len(), 1);
+    assert_eq!(shared.targets[0].claims[0].claim_type, "direct");
+    assert_eq!(
+        fs::read_to_string(replacement.join("reference.md")).unwrap(),
+        "center"
+    );
+    assert!(agent_dir.join("second/SKILL.md").is_file());
+    let synced = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(synced.sync_status, "synced");
+    assert_eq!(synced.applied_agents[0].synced_revision, 3);
+}
+
+#[test]
 fn reopening_service_recovers_interrupted_pack_syncs() {
     let (_home, svc, _lock) = fresh_service("pack-sync-recovery");
     let src = write_skill(&svc.home.join("s"), "one", "skill-one", Some("v1"));
