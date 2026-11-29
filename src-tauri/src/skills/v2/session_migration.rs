@@ -142,7 +142,7 @@ pub struct GitContext {
     worktree: String,
     common_directory: String,
     branch: Option<String>,
-    commit: String,
+    commit: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -224,12 +224,15 @@ fn source_summaries(
 fn project_directories(root: &Path) -> Vec<PathBuf> {
     let root = project_path(root).unwrap_or_else(|| root.to_owned());
     let mut project_paths = vec![root.clone()];
-    if let Some(top) = git_output(&root, &["rev-parse", "--show-toplevel"])
-        .and_then(|path| Path::new(path.trim_end()).canonicalize().ok())
+    let Some(git) = project_git_executable() else {
+        return project_paths;
+    };
+    if let Some(top) = git_output(&git, &root, &["rev-parse", "--show-toplevel"])
+        .and_then(|path| Path::new(&path).canonicalize().ok())
     {
         if let (Ok(subdirectory), Some(list)) = (
             root.strip_prefix(top),
-            git_output(&root, &["worktree", "list", "--porcelain", "-z"]),
+            git_output(&git, &root, &["worktree", "list", "--porcelain", "-z"]),
         ) {
             project_paths.extend(
                 list.split('\0')
@@ -518,37 +521,54 @@ fn project_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn git_output(directory: &Path, args: &[&str]) -> Option<String> {
-    let result = background_command("git")
-        .args(["--no-optional-locks", "-C"])
-        .arg(directory)
-        .args(args)
-        .output()
-        .ok()?;
+fn project_git_executable() -> Option<PathBuf> {
+    crate::agents::executable::find_binary("git")?
+        .canonicalize()
+        .ok()
+}
+
+fn git_output(git: &Path, directory: &Path, args: &[&str]) -> Option<String> {
+    let mut command = background_command(git);
+    command.current_dir(directory).arg("--no-optional-locks");
+    // A caller started by a Git hook can carry the environment of another checkout.
+    for variable in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(variable);
+    }
+    let result = command.args(args).output().ok()?;
     if !result.status.success() {
         return None;
     }
-    String::from_utf8(result.stdout).ok()
+    let text = std::str::from_utf8(&result.stdout).ok()?;
+    let value = text.strip_suffix('\n').unwrap_or(text);
+    #[cfg(windows)]
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn git_context(directory: &Path) -> Option<GitContext> {
-    let revision = git_output(
-        directory,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-common-dir",
-            "HEAD",
-        ],
-    )?;
-    let mut lines = revision.lines();
+    let git = project_git_executable()?;
+    let read = |args: &[&str]| git_output(&git, directory, args);
     Some(GitContext {
-        worktree: lines.next()?.to_owned(),
-        common_directory: lines.next()?.to_owned(),
-        commit: lines.next()?.to_owned(),
-        branch: git_output(directory, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .map(|name| name.trim().to_owned()),
+        worktree: read(&["rev-parse", "--path-format=absolute", "--show-toplevel"])?,
+        common_directory: read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?,
+        commit: read(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+        branch: read(&["symbolic-ref", "--quiet", "--short", "HEAD"]),
     })
 }
 
@@ -631,11 +651,10 @@ fn write_markdown(output: &mut impl io::Write, bundle: &HandoffBundle) -> io::Re
             )?;
         }
         if let Some(git) = &session.git {
-            writeln!(
-                output,
-                "Worktree: {}\n\nCommit: {}\n",
-                git.worktree, git.commit
-            )?;
+            writeln!(output, "Worktree: {}\n", git.worktree)?;
+            if let Some(commit) = &git.commit {
+                writeln!(output, "Commit: {commit}\n")?;
+            }
             if let Some(branch) = &git.branch {
                 writeln!(output, "Branch: {branch}\n")?;
             }
