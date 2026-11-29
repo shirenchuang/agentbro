@@ -307,21 +307,21 @@ function Find-VisibleIsland {
     }
 }
 
-function Test-CoveredIslandHover([IntPtr]$WindowHandle) {
+function Test-CoveredIslandHover([IntPtr]$WindowHandle, [Windows.Automation.AutomationElement]$Region) {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $desktop = [Windows.Automation.AutomationElement]::RootElement.Current.BoundingRectangle
     if (-not [AgentBroSmokeInput]::SetCursorPos([int]$desktop.Left + 24, [int]$desktop.Bottom - 70)) {
         throw 'Could not move the pointer away before covering the Island'
     }
     $scale = [AgentBroSmokeInput]::GetDpiForWindow($WindowHandle) / 96.0
-    $compact = Wait-IslandValue 'the compact native Island window before covering it' {
+    $native = Wait-IslandValue 'the compact Island before covering it' {
+        $bounds = $Region.Current.BoundingRectangle
         $frame = [AgentBroSmokeInput+Rect]::new()
-        if ([AgentBroSmokeInput]::GetWindowRect($WindowHandle, [ref]$frame) -and
-            $frame.Bottom - $frame.Top -le 68 * $scale) { $frame }
+        if (-not $bounds.IsEmpty -and $bounds.Height -le 68 * $scale -and
+            [AgentBroSmokeInput]::GetWindowRect($WindowHandle, [ref]$frame)) { $frame }
     }
-    $x = [int](($compact.Left + $compact.Right) / 2)
-    $y = $compact.Top + [int](16 * $scale)
-    $compactHeight = $compact.Bottom - $compact.Top
+    $x = [int](($native.Left + $native.Right) / 2)
+    $y = $native.Top + [int](12 * $scale)
     $cover = [Windows.Forms.Form]::new()
     try {
         $cover.Text = 'Island cover fixture'
@@ -350,13 +350,10 @@ function Test-CoveredIslandHover([IntPtr]$WindowHandle) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
             [Windows.Forms.Application]::DoEvents()
-            $frame = [AgentBroSmokeInput+Rect]::new()
-            if (-not [AgentBroSmokeInput]::GetWindowRect($WindowHandle, [ref]$frame)) {
-                throw 'The native Island window disappeared during the hover check'
-            }
-            if ($frame.Bottom - $frame.Top -gt $compactHeight + 2 -or
+            $bounds = $Region.Current.BoundingRectangle
+            if ((-not $bounds.IsEmpty -and $bounds.Height -gt 68 * $scale) -or
                 [AgentBroSmokeInput]::GetForegroundWindow() -ne $coverHandle) {
-                throw "The covered Island reacted to hover at ($x, $y). Heights: $compactHeight -> $($frame.Bottom - $frame.Top). $([AgentBroSmokeInput]::DescribeForegroundFocus())."
+                throw "The covered Island reacted to hover at ($x, $y). Panel height: $($bounds.Height). $([AgentBroSmokeInput]::DescribeForegroundFocus())."
             }
             Start-Sleep -Milliseconds 60
         } while ($timer.Elapsed.TotalMilliseconds -lt 1500)
@@ -368,9 +365,8 @@ function Test-CoveredIslandHover([IntPtr]$WindowHandle) {
         if (-not [AgentBroSmokeInput]::GetCursorPos([ref]$point) -or $point.X -ne $x -or $point.Y -ne $y) {
             throw 'The pointer moved while verifying uncovered hover'
         }
-        $frame = [AgentBroSmokeInput+Rect]::new()
-        [AgentBroSmokeInput]::GetWindowRect($WindowHandle, [ref]$frame) -and
-            $frame.Bottom - $frame.Top -gt $compactHeight + 2
+        $bounds = $Region.Current.BoundingRectangle
+        -not $bounds.IsEmpty -and $bounds.Height -gt 68 * $scale
     }
     Write-Output 'Windows left the Island compact and kept focus on the covering window. Hover resumed at the same point after uncovering it.'
 }
@@ -1511,7 +1507,7 @@ try {
         $islandWindow = Wait-IslandValue 'the visible native Island region after the display mode change' { Find-VisibleIsland }
     }
     $island = $islandWindow.Element
-    Test-CoveredIslandHover $islandWindow.Handle
+    Test-CoveredIslandHover $islandWindow.Handle $island
     Move-ToIslandHoverPoint $islandWindow.Handle $island
     if ($VerifyQwenWork) {
         Test-InstalledQwenWork $island
