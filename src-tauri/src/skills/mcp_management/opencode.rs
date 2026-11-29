@@ -6,15 +6,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 pub(crate) fn list_opencode_mcp(home: &Path) -> Result<McpInventory, String> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".config"));
-    read_inventory(&config_home.join("opencode"))
+    read_inventory(&crate::skills::agent_paths::opencode_config_dir_for(home))
 }
 
 fn read_inventory(directory: &Path) -> Result<McpInventory, String> {

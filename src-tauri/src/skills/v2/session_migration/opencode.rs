@@ -693,6 +693,41 @@ mod tests {
             conversations: vec![manifest("native-fixture")],
         };
         let cli = Client::connect(binary).unwrap();
+        let config_dir = crate::skills::agent_paths::opencode_config_dir();
+        let config_args = if cli.generation == Generation::V1 {
+            &["debug", "paths"][..]
+        } else {
+            &["debug", "paths", "config"][..]
+        };
+        let reported = run(
+            &cli.binary,
+            &target,
+            config_args,
+            "read the OpenCode config directory",
+        )
+        .unwrap();
+        assert!(reported.success);
+        let config = if cli.generation == Generation::V1 {
+            reported
+                .stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("config "))
+                .unwrap()
+                .trim()
+        } else {
+            reported.stdout.trim()
+        };
+        let normalized = crate::skills::v2::fsutil::normalized_path;
+        assert_eq!(normalized(Path::new(config)), normalized(&config_dir));
+        let profile = crate::agents::profiles::opencode_profile();
+        assert_eq!(
+            crate::agents::profiles::configuration_url(&profile),
+            config_dir.join("plugins/agentbro.js")
+        );
+        assert_eq!(
+            crate::agents::profiles::activation_url(&profile),
+            Some(config_dir.join("opencode.json"))
+        );
         let first = import_with(&cli, &bundle).unwrap().remove(0);
         let second = import_with(&cli, &bundle).unwrap().remove(0);
         assert!(!first.reused && second.reused);
