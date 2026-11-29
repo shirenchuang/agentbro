@@ -68,8 +68,10 @@ try {
     }
     execFileSync(binary, ['--version'], { env, stdio: 'inherit' })
     rustTest('skills::v2::session_migration::opencode::tests::native_open_code_migration_round_trip', env)
-    await testOpenCodeHook(binary, profile, env, archivePath.startsWith('@opencode/'), bridge, (hookEnv) =>
-      rustTest('agents::profiles::tests::install_opencode_hook_for_native_fixture', hookEnv))
+    await testOpenCodeHook(binary, profile, env, archivePath.startsWith('@opencode/'), bridge, (hookEnv) => {
+      rustTest('agents::profiles::tests::install_opencode_hook_for_native_fixture', hookEnv)
+      rustTest('switch::live_writer::tests::switch_opencode_provider_for_native_fixture', hookEnv)
+    })
   }
 } finally {
   rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 })

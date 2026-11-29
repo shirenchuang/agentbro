@@ -21,6 +21,7 @@ pub mod hook_manager;
 pub mod kimi;
 pub mod kiro;
 pub mod opencode;
+pub(crate) mod opencode_config;
 pub mod pi;
 pub mod profiles;
 pub mod programs;

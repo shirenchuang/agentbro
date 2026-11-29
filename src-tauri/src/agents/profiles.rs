@@ -2788,10 +2788,7 @@ fn update_plugin_file(
     path: &Path,
     source: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WRITES
-        .lock()
-        .map_err(|_| "OpenCode Hook update lock is unavailable")?;
+    let _guard = super::opencode_config::lock()?;
     let config =
         plugin_activation_path(profile, path).ok_or("Missing OpenCode configuration path")?;
     let entry = path.join("index.js");
@@ -2833,7 +2830,7 @@ fn update_plugin_file(
             applied += 1;
         }
         if let Some(settings) = registration {
-            replace_plugin_file(&config, &settings)?;
+            super::opencode_config::replace(&config, &settings)?;
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })();
@@ -2873,40 +2870,11 @@ fn write_plugin_content(
     source: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(content) = source {
-        replace_plugin_file(path, content.as_bytes())
+        Ok(super::opencode_config::replace(path, content.as_bytes())?)
     } else {
         std::fs::remove_file(path)?;
         Ok(())
     }
-}
-
-fn replace_plugin_file(path: &Path, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Write;
-    let path = if path.exists() {
-        path.canonicalize()?
-    } else {
-        path.to_owned()
-    };
-    let parent = path
-        .parent()
-        .ok_or("OpenCode Hook file has no parent directory")?;
-    let stage = crate::skills::installer::TempInstallDir::create_hidden_in(parent)?;
-    let incoming = stage.path().join("config");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&incoming)?;
-    file.write_all(data)?;
-    drop(file);
-    if path.exists() {
-        std::fs::set_permissions(&incoming, std::fs::metadata(&path)?.permissions())?;
-    }
-    std::fs::rename(incoming, path)?;
-    Ok(())
 }
 
 fn write_plugin_directory(

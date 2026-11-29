@@ -1,7 +1,13 @@
+use anyhow::{bail, Context};
 use serde_json::{Map, Value};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::agents::opencode_config;
 
 use super::app_type::SwitchAppType;
-use super::providers::SwitchProvider;
+use super::db::SwitchDatabase;
+use super::providers::{self, SwitchProvider};
 
 pub fn write_provider_to_agent_config(provider: &SwitchProvider) -> anyhow::Result<()> {
     let app_type: SwitchAppType = provider
@@ -12,7 +18,9 @@ pub fn write_provider_to_agent_config(provider: &SwitchProvider) -> anyhow::Resu
         SwitchAppType::Claude => write_claude_config(provider),
         SwitchAppType::Codex => write_codex_config(provider),
         SwitchAppType::Gemini => write_gemini_config(provider),
-        SwitchAppType::OpenCode => write_opencode_config(provider),
+        SwitchAppType::OpenCode => {
+            write_opencode_config_at(provider, &crate::skills::agent_paths::opencode_config_dir())
+        }
         SwitchAppType::Hermes => write_hermes_config(provider),
     }
 }
@@ -137,23 +145,151 @@ fn write_gemini_config(provider: &SwitchProvider) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_opencode_config(provider: &SwitchProvider) -> anyhow::Result<()> {
-    let config_path = home()?
-        .join(".config")
-        .join("opencode")
-        .join("opencode.json");
-    write_opencode_config_at(provider, &config_path)
+pub fn activate_opencode(db: &SwitchDatabase, id: &str) -> anyhow::Result<()> {
+    activate_opencode_at(db, id, &crate::skills::agent_paths::opencode_config_dir())
 }
 
-fn write_opencode_config_at(
-    provider: &SwitchProvider,
-    config_path: &std::path::Path,
-) -> anyhow::Result<()> {
-    let mut config = read_json_file(config_path);
-    if !config.is_object() {
-        config = Value::Object(Map::new());
+fn activate_opencode_at(db: &SwitchDatabase, id: &str, directory: &Path) -> anyhow::Result<()> {
+    let _guard = opencode_config::lock()?;
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let app = SwitchAppType::OpenCode;
+        let provider = providers::get_provider_on(&tx, &app, id)?
+            .with_context(|| format!("Provider not found: {id}"))?;
+        providers::select_current_on(&tx, &app, id)?;
+        let update = prepare_opencode_config(&provider, directory)?;
+        let replaced = update.publish()?;
+        if let Err(error) = tx.commit() {
+            if replaced {
+                update.restore().with_context(|| {
+                    format!("Could not commit OpenCode provider selection: {error}")
+                })?;
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    })
+}
+
+fn write_opencode_config_at(provider: &SwitchProvider, directory: &Path) -> anyhow::Result<()> {
+    let _guard = opencode_config::lock()?;
+    prepare_opencode_config(provider, directory)?.publish()?;
+    Ok(())
+}
+
+struct OpenCodeConfigFile {
+    path: PathBuf,
+    source: Option<String>,
+}
+
+impl OpenCodeConfigFile {
+    fn read(path: PathBuf) -> anyhow::Result<Self> {
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => Some(source),
+            Err(error) if error.kind() == ErrorKind::NotFound => match path.symlink_metadata() {
+                Err(stat) if stat.kind() == ErrorKind::NotFound => None,
+                _ => return Err(error).with_context(|| format!("Cannot read {}", path.display())),
+            },
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot read {}", path.display()))
+            }
+        };
+        Ok(Self { path, source })
     }
 
+    fn settings(&self) -> anyhow::Result<Value> {
+        let settings = opencode_config::parse_jsonc(self.source.as_deref().unwrap_or_default())
+            .with_context(|| format!("Cannot parse {}", self.path.display()))?;
+        if !settings.is_object() {
+            bail!(
+                "OpenCode settings in {} must be an object",
+                self.path.display()
+            );
+        }
+        Ok(settings)
+    }
+
+    fn ensure_unchanged(&self) -> anyhow::Result<()> {
+        if Self::read(self.path.clone())?.source != self.source {
+            bail!(
+                "{} changed while switching OpenCode providers. Retry the switch.",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+struct OpenCodeConfigUpdate {
+    target: OpenCodeConfigFile,
+    companion: OpenCodeConfigFile,
+    updated: String,
+}
+
+impl OpenCodeConfigUpdate {
+    fn publish(&self) -> anyhow::Result<bool> {
+        self.target.ensure_unchanged()?;
+        self.companion.ensure_unchanged()?;
+        if self.target.source.as_deref() == Some(self.updated.as_str()) {
+            return Ok(false);
+        }
+        opencode_config::replace(&self.target.path, self.updated.as_bytes())
+            .with_context(|| format!("Cannot write {}", self.target.path.display()))?;
+        Ok(true)
+    }
+
+    fn restore(&self) -> anyhow::Result<()> {
+        if OpenCodeConfigFile::read(self.target.path.clone())?
+            .source
+            .as_deref()
+            != Some(self.updated.as_str())
+        {
+            bail!(
+                "{} changed while rolling back OpenCode provider selection",
+                self.target.path.display()
+            );
+        }
+        match &self.target.source {
+            Some(source) => opencode_config::replace(&self.target.path, source.as_bytes()),
+            None => Ok(std::fs::remove_file(&self.target.path)?),
+        }
+    }
+}
+
+fn prepare_opencode_config(
+    provider: &SwitchProvider,
+    directory: &Path,
+) -> anyhow::Result<OpenCodeConfigUpdate> {
+    let json = OpenCodeConfigFile::read(directory.join("opencode.json"))?;
+    let jsonc = OpenCodeConfigFile::read(directory.join("opencode.jsonc"))?;
+    let (target, companion) = if jsonc.source.is_some() {
+        (jsonc, json)
+    } else {
+        (json, jsonc)
+    };
+    let original = target.settings()?;
+    let inherited = companion.settings()?;
+    let mut updated = original.clone();
+    update_opencode_settings(provider, &mut updated, &inherited)
+        .with_context(|| format!("Invalid provider settings in {}", target.path.display()))?;
+    let updated = opencode_config::update_jsonc(
+        target.source.as_deref().unwrap_or_default(),
+        &original,
+        &updated,
+    )
+    .with_context(|| format!("Cannot update {}", target.path.display()))?;
+    Ok(OpenCodeConfigUpdate {
+        target,
+        companion,
+        updated,
+    })
+}
+
+fn update_opencode_settings(
+    provider: &SwitchProvider,
+    config: &mut Value,
+    inherited: &Value,
+) -> anyhow::Result<()> {
     let sc = provider.settings_config.as_object();
     let env = sc
         .and_then(|settings| settings.get("env"))
@@ -194,74 +330,66 @@ fn write_opencode_config_at(
         env.and_then(|settings| settings.get("ANTHROPIC_DEFAULT_HAIKU_MODEL")),
     ]);
 
-    let Some(root) = config.as_object_mut() else {
-        anyhow::bail!("OpenCode config root is not a JSON object");
+    for settings in [&*config, inherited] {
+        optional_object(settings.get("provider"), "provider")?;
+        optional_object(settings.get("providers"), "providers")?;
+    }
+    let modern = config.get("providers").is_some() || inherited.get("providers").is_some();
+    let (providers_key, package_key, default_package, settings_key) = if modern {
+        (
+            "providers",
+            "package",
+            "@opencode/ai/providers/openai-compatible",
+            "settings",
+        )
+    } else {
+        ("provider", "npm", "@ai-sdk/openai-compatible", "options")
     };
+
+    let inherited_provider = optional_object(inherited.get(providers_key), providers_key)?
+        .and_then(|providers| providers.get(&provider_id));
+    let inherited_entry = optional_object(inherited_provider, "inherited provider")?;
+    let root = config
+        .as_object_mut()
+        .context("OpenCode config must be an object")?;
+    let providers = open_code_object(root, providers_key)?;
+    let entry = open_code_object(providers, &provider_id)?;
+    if inherited_entry.is_none_or(|entry| !entry.contains_key(package_key)) {
+        entry
+            .entry(package_key)
+            .or_insert_with(|| Value::String(default_package.to_owned()));
+    }
+    entry.insert("name".into(), Value::String(provider_name));
+    optional_object(
+        inherited_entry.and_then(|entry| entry.get(settings_key)),
+        settings_key,
+    )?;
+    let local_settings = optional_object(entry.get(settings_key), settings_key)?;
+    if api_key.is_some() || base_url.is_some() || local_settings.is_some() {
+        let settings = open_code_object(entry, settings_key)?;
+        if let Some(value) = api_key {
+            settings.insert("apiKey".into(), Value::String(value));
+        }
+        if let Some(value) = base_url {
+            settings.insert("baseURL".into(), Value::String(value));
+        }
+    }
+    let inherited_models = optional_object(
+        inherited_entry.and_then(|entry| entry.get("models")),
+        "models",
+    )?;
+    optional_object(entry.get("models"), "models")?;
+    for model in [default_model.as_deref(), small_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| opencode_model_key(value, &provider_id))
     {
-        let provider_root = root
-            .entry("provider")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !provider_root.is_object() {
-            *provider_root = Value::Object(Map::new());
+        if inherited_models.is_some_and(|models| models.contains_key(&model)) {
+            continue;
         }
-        let provider_map = provider_root
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("OpenCode provider config is not a JSON object"))?;
-
-        let entry = provider_map
-            .entry(provider_id.clone())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !entry.is_object() {
-            *entry = Value::Object(Map::new());
-        }
-        let provider_entry = entry
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("OpenCode provider entry is not a JSON object"))?;
-
-        provider_entry
-            .entry("npm")
-            .or_insert_with(|| Value::String("@ai-sdk/openai-compatible".to_string()));
-        provider_entry.insert("name".into(), Value::String(provider_name));
-
-        if api_key.is_some() || base_url.is_some() {
-            let options = provider_entry
-                .entry("options")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !options.is_object() {
-                *options = Value::Object(Map::new());
-            }
-            let options = options.as_object_mut().ok_or_else(|| {
-                anyhow::anyhow!("OpenCode provider options are not a JSON object")
-            })?;
-            if let Some(value) = api_key {
-                options.insert("apiKey".into(), Value::String(value));
-            }
-            if let Some(value) = base_url {
-                options.insert("baseURL".into(), Value::String(value));
-            }
-        }
-
-        let model_keys = [default_model.as_deref(), small_model.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|value| opencode_model_key(value, &provider_id))
-            .collect::<Vec<_>>();
-        if !model_keys.is_empty() {
-            let models = provider_entry
-                .entry("models")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !models.is_object() {
-                *models = Value::Object(Map::new());
-            }
-            let models = models
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("OpenCode provider models are not a JSON object"))?;
-            for model in model_keys {
-                models
-                    .entry(model.clone())
-                    .or_insert_with(|| serde_json::json!({ "name": model }));
-            }
-        }
+        open_code_object(entry, "models")?
+            .entry(model.clone())
+            .or_insert_with(|| serde_json::json!({"name": model}));
     }
 
     if let Some(value) = default_model.and_then(|value| opencode_model_ref(&value, &provider_id)) {
@@ -271,7 +399,31 @@ fn write_opencode_config_at(
         root.insert("small_model".into(), Value::String(value));
     }
 
-    write_json_file(config_path, &config)
+    Ok(())
+}
+
+fn open_code_object<'a>(
+    object: &'a mut Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<&'a mut Map<String, Value>> {
+    object
+        .entry(key)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| format!("OpenCode {key} must be an object"))
+}
+
+fn optional_object<'a>(
+    value: Option<&'a Value>,
+    key: &str,
+) -> anyhow::Result<Option<&'a Map<String, Value>>> {
+    value
+        .map(|value| {
+            value
+                .as_object()
+                .with_context(|| format!("OpenCode {key} must be an object"))
+        })
+        .transpose()
 }
 
 fn write_hermes_config(_provider: &SwitchProvider) -> anyhow::Result<()> {
@@ -412,7 +564,7 @@ mod tests {
             Value::Object(Map::new()),
         );
 
-        write_opencode_config_at(&provider, &config_path).unwrap();
+        write_opencode_config_at(&provider, &dir).unwrap();
 
         let config: Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
@@ -440,6 +592,155 @@ mod tests {
         assert!(config["provider"]["volcengine-agentplan"]["models"]["ark-code-lite"].is_object());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opencode_writer_updates_the_native_provider_without_losing_options() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("opencode.json");
+        let before = serde_json::json!({
+            "provider": {"fixture":{"options":{"baseURL":"http://127.0.0.1:1"}}},
+            "providers": {
+                "fixture": {
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {"baseURL":"http://127.0.0.1:2","timeout":1200},
+                    "models":{"echo":{"name":"Original","limit":{"context":1024}}}
+                },
+                "other":{"env":["OTHER_API_KEY"]}
+            },
+            "plugins":["other-plugin"],
+            "mcp":{"servers":{}}
+        });
+        std::fs::write(&path, before.to_string()).unwrap();
+        let provider = opencode_provider(
+            serde_json::json!({
+                "providerId":"fixture","baseUrl":"http://127.0.0.1:3","model":"echo"
+            }),
+            Value::Null,
+        );
+        write_opencode_config_at(&provider, fixture.path()).unwrap();
+        let after = read_json_file(&path);
+        assert_eq!(
+            after["providers"]["fixture"]["settings"]["baseURL"],
+            "http://127.0.0.1:3"
+        );
+        assert_eq!(after["providers"]["fixture"]["settings"]["timeout"], 1200);
+        assert_eq!(
+            after["providers"]["fixture"]["models"],
+            before["providers"]["fixture"]["models"]
+        );
+        assert_eq!(after["providers"]["other"], before["providers"]["other"]);
+        assert_eq!(after["plugins"], before["plugins"]);
+        assert_eq!(after["mcp"], before["mcp"]);
+    }
+
+    #[test]
+    fn opencode_writer_preserves_malformed_settings() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("opencode.json");
+        let provider = opencode_provider(serde_json::json!({"model":"echo"}), Value::Null);
+        for original in [
+            r#"{"mcp": {"servers": {} }, "provider":"broken" }"#,
+            r#"{"provider": {"unfinished": "#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            assert!(write_opencode_config_at(&provider, fixture.path()).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn opencode_writer_preserves_jsonc_comments_and_lower_priority_settings() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let lower = fixture.path().join("opencode.json");
+        let higher = fixture.path().join("opencode.jsonc");
+        let lower_source = r#"{"providers":{"fixture":{"package":"custom","settings":{"apiKey":"keep"},"models":{"echo":{"name":"保留"}}}}}"#;
+        let higher_source = "\u{feff}{\r\n  // 项目设置\r\n  \"model\": \"old/model\",\r\n  \"mcp\": {\"servers\": {}}, /* 未修改 */\r\n}";
+        std::fs::write(&lower, lower_source).unwrap();
+        std::fs::write(&higher, higher_source).unwrap();
+        let provider = opencode_provider(
+            serde_json::json!({"providerId":"fixture","baseUrl":"http://127.0.0.1:3","model":"echo"}),
+            Value::Null,
+        );
+        write_opencode_config_at(&provider, fixture.path()).unwrap();
+        let saved = std::fs::read_to_string(&higher).unwrap();
+        let parsed = opencode_config::parse_jsonc(&saved).unwrap();
+        assert!(saved.contains("// 项目设置") && saved.contains("/* 未修改 */"));
+        assert!(saved.starts_with('\u{feff}'));
+        assert_eq!(parsed["model"], "fixture/echo");
+        assert_eq!(
+            parsed["providers"]["fixture"]["settings"]["baseURL"],
+            "http://127.0.0.1:3"
+        );
+        assert!(parsed["providers"]["fixture"].get("package").is_none());
+        assert!(parsed["providers"]["fixture"].get("models").is_none());
+        assert_eq!(std::fs::read_to_string(&lower).unwrap(), lower_source);
+    }
+
+    #[test]
+    fn opencode_activation_keeps_selection_on_config_error_and_restores_on_commit_error() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("opencode.json");
+        let db = SwitchDatabase::open_in_memory().unwrap();
+        let app = SwitchAppType::OpenCode;
+        let mut original = opencode_provider(serde_json::json!({}), Value::Null);
+        original.id = "original".into();
+        original.is_current = true;
+        providers::create_provider(&db, &original).unwrap();
+        let mut next = opencode_provider(serde_json::json!({"model":"echo"}), Value::Null);
+        next.id = "next".into();
+        providers::create_provider(&db, &next).unwrap();
+
+        std::fs::write(&path, "{ invalid").unwrap();
+        assert!(activate_opencode_at(&db, &next.id, fixture.path()).is_err());
+        assert_eq!(
+            providers::get_current(&db, &app).unwrap().unwrap().id,
+            original.id
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ invalid");
+
+        let valid = "{ \"model\": \"original/echo\" }";
+        std::fs::write(&path, valid).unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE allowed_selection (id TEXT PRIMARY KEY);
+                 CREATE TABLE activation (id TEXT REFERENCES allowed_selection(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER activation_test AFTER UPDATE OF is_current ON providers
+                 WHEN NEW.is_current = 1 BEGIN INSERT INTO activation VALUES (NEW.id); END;",
+            )?;
+            Ok(())
+        }).unwrap();
+        assert!(activate_opencode_at(&db, &next.id, fixture.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
+        assert_eq!(
+            providers::get_current(&db, &app).unwrap().unwrap().id,
+            original.id
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked by the native OpenCode fixture runner"]
+    fn switch_opencode_provider_for_native_fixture() {
+        let endpoint = std::env::var("AGENTBRO_OPENCODE_SWITCH_ENDPOINT").unwrap();
+        let db = SwitchDatabase::open_in_memory().unwrap();
+        let mut provider = opencode_provider(
+            serde_json::json!({"providerId":"fixture","baseUrl":endpoint,"model":"echo"}),
+            Value::Null,
+        );
+        provider.id = "native-fixture".into();
+        providers::create_provider(&db, &provider).unwrap();
+        activate_opencode(&db, &provider.id).unwrap();
+        assert_eq!(
+            providers::get_current(&db, &SwitchAppType::OpenCode)
+                .unwrap()
+                .unwrap()
+                .id,
+            provider.id
+        );
     }
 
     #[test]
