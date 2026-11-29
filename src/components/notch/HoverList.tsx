@@ -1463,6 +1463,11 @@ function SessionCard({
   )
 }
 
+function sessionTitleButtons(list: HTMLDivElement) {
+  return Array.from(list.querySelectorAll<HTMLButtonElement>('[data-session-title-id]'))
+    .filter((button) => !button.closest('[inert]'))
+}
+
 export function HoverList({
   sessions,
   onSessionClick,
@@ -1506,8 +1511,7 @@ export function HoverList({
 
   useLayoutEffect(() => {
     if (!isPresent || restoreFocusTo === undefined || !listRef.current) return
-    const titles = Array.from(listRef.current.querySelectorAll<HTMLButtonElement>('[data-session-title-id]'))
-      .filter((button) => !button.closest('[inert]'))
+    const titles = sessionTitleButtons(listRef.current)
     const target = titles.find((button) => button.dataset.sessionTitleId === restoreFocusTo) ?? titles[0] ?? listRef.current
     target.focus()
     onFocusRestored?.()
@@ -1519,21 +1523,35 @@ export function HoverList({
     const handler = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || isComposingKey(event)) return
       const target = event.target
-      if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) return
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return
+      const control = target instanceof Element ? target.closest('button, [role="button"], a[href]') : null
 
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault()
-        const currentIndex = visibleSessions.findIndex((session) => session.id === selectedSessionIdRef.current)
+        const list = listRef.current
+        if (!list) return
+        const focusedTitle = control instanceof HTMLButtonElement && list.contains(control) && !control.closest('[inert]')
+          ? control.dataset.sessionTitleId
+          : undefined
+        if (control && focusedTitle === undefined) return
+
+        const currentId = focusedTitle ?? selectedSessionIdRef.current
+        const currentIndex = visibleSessions.findIndex((session) => session.id === currentId)
         const step = event.key === 'ArrowDown' ? 1 : -1
         const nextIndex = Math.max(0, Math.min(currentIndex + step, visibleSessions.length - 1))
         const nextId = visibleSessions[nextIndex].id
+        if (focusedTitle !== undefined) {
+          const nextTitle = sessionTitleButtons(list).find((title) => title.dataset.sessionTitleId === nextId)
+          if (!nextTitle) return
+          nextTitle.focus()
+        }
+        event.preventDefault()
         selectedSessionIdRef.current = nextId
         setSelectedSessionId(nextId)
         return
       }
 
       if (event.key === 'Enter') {
-        if (target instanceof HTMLElement && target.closest('button, [role="button"], a[href]')) return
+        if (control) return
         const id = selectedSessionIdRef.current
         if (id === null || !visibleSessions.some((session) => session.id === id)) return
         event.preventDefault()
