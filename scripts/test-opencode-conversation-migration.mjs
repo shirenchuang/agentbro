@@ -18,7 +18,7 @@ const platform = process.platform + '-' + process.arch
 const fixtures = builds[platform]
 if (!fixtures) throw new Error('No pinned OpenCode test fixtures for ' + platform)
 
-const root = mkdtempSync(join(tmpdir(), 'agentbro-opencode-ci-'))
+const root = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'agentbro-opencode-ci-'))
 const testName = 'skills::v2::session_migration::opencode::tests::native_open_code_migration_round_trip'
 const testExecutable = process.env.AGENTBRO_WINDOWS_AGENT_TEST_EXE
 
@@ -59,5 +59,5 @@ try {
     }
   }
 } finally {
-  rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+  rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 })
 }
