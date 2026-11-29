@@ -2464,12 +2464,20 @@ function SkillsTab({
       setConfirmingPackApply(false)
     }
   }
-  const finishInstallFromLibrary = async () => {
+  const finishInstallFromLibrary = async (result: DistributionPreview) => {
     if (!(await refreshAgentSkills())) return
     setInstallDialogOpen(false)
     setSource('agent')
     setStatus('managed')
-    setLocalNotice('Skill 已安装到当前 Agent')
+    const skipped = result.changes.filter((change) => change.action === 'skip').length
+    if (skipped === 0) {
+      setLocalNotice('Skill 已安装到当前 Agent')
+      return
+    }
+    const applied = result.changes.length - skipped
+    setLocalNotice(applied > 0
+      ? t('skills.agentManagement.installWithSkipped', { applied, skipped })
+      : t('skills.agentManagement.installAllSkipped'))
   }
 
   return (
@@ -3504,7 +3512,7 @@ function AgentSkillInstallDialog({
   skills: SkillSummary[]
   defaultMode: 'link' | 'copy'
   onClose: () => void
-  onDone: () => void | Promise<void>
+  onDone: (result: DistributionPreview) => void | Promise<void>
 }) {
   const { t } = useTranslation()
   const [scope, setScope] = useState<AgentLibraryScope>('uninstalled')
@@ -3627,8 +3635,8 @@ function AgentSkillInstallDialog({
           return action ? { skillId: blocker.skillId, agentId: blocker.agentId, action } : null
         })
         .filter((item): item is { skillId: string; agentId: string; action: InstallBlockerDecision } => Boolean(item))
-      await skillApiV2.executeDistribute({ ...preview, blockerDecisions: blockerDecisionsPayload })
-      if (isRuntimeEnvironment(runtimeId, runtimeRevision)) await onDone()
+      const result = await skillApiV2.executeDistribute({ ...preview, blockerDecisions: blockerDecisionsPayload })
+      if (isRuntimeEnvironment(runtimeId, runtimeRevision)) await onDone(result)
     } catch (e) {
       if (isRuntimeEnvironment(runtimeId, runtimeRevision)) setError(String(e))
     } finally {

@@ -5449,6 +5449,50 @@ describe('Skill detail slider + agent page render without crashing', () => {
     return within(screen.getByRole('dialog', { name: '从技能库添加' }))
   }
 
+  it.each([
+    { installSecondSkill: false, notice: '已跳过所选的全部 Skill。' },
+    { installSecondSkill: true, notice: '已应用 1 个 Skill，跳过 1 个。' },
+  ])('reports the executed Skill install outcome: $notice', async ({ installSecondSkill, notice }) => {
+    await i18n.changeLanguage('zh')
+    const library = await openAgentSkillLibrary()
+    const blockedPath = '/c/skills/first-skill'
+    const preview: DistributionPreview = {
+      skillIds: installSecondSkill ? ['first-skill', 'second-skill'] : ['first-skill'],
+      targetAgents: ['claude-code'],
+      requestedMode: 'link',
+      changes: installSecondSkill ? [{
+        skillId: 'second-skill', agentId: 'claude-code', action: 'create',
+        actualMode: 'link', targetPath: '/c/skills/second-skill',
+      }] : [],
+      blockers: [{
+        skillId: 'first-skill', agentId: 'claude-code', reason: 'An unmanaged Skill exists.',
+        existingPath: blockedPath,
+      }],
+      blockerDecisions: [],
+    }
+    vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValueOnce(preview)
+    const decisions = [{ skillId: 'first-skill', agentId: 'claude-code', action: 'skip' as const }]
+    const execute = vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValueOnce({
+      ...preview,
+      blockers: [],
+      blockerDecisions: decisions,
+      changes: [...preview.changes, {
+        skillId: 'first-skill', agentId: 'claude-code', action: 'skip', targetPath: blockedPath,
+      }],
+    })
+
+    fireEvent.click(library.getByRole('checkbox', { name: '选择 First skill' }))
+    if (installSecondSkill) fireEvent.click(library.getByRole('checkbox', { name: '选择 Second skill' }))
+    fireEvent.click(library.getByRole('button', { name: installSecondSkill ? '添加 2 个 Skill' : '添加 1 个 Skill' }))
+    const review = within(await screen.findByRole('dialog', { name: '确认安装 Skill' }))
+    fireEvent.click(review.getByRole('button', { name: '忽略此目标' }))
+    fireEvent.click(review.getByRole('button', { name: '按选择执行' }))
+
+    expect(await screen.findByText(notice)).toBeInTheDocument()
+    expect(execute).toHaveBeenCalledWith({ ...preview, blockerDecisions: decisions })
+    expect(screen.queryByText('Skill 已安装到当前 Agent')).not.toBeInTheDocument()
+  })
+
   it('discards a late Agent Skill preview after the selection and mode change', async () => {
     const dialog = await openAgentSkillLibrary()
     const older: DistributionPreview = {
