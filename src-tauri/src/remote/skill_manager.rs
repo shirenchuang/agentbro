@@ -559,6 +559,57 @@ json.dump = fail_snapshot_write
             serde_json::json!({ "skillIds": ["restored"] }),
         );
         assert!(reviewed[0].get("source").is_none());
+        let alias = "RESTORED";
+        let alias_review = run_script(
+            home.path(),
+            "get_skill_pack_fingerprints",
+            serde_json::json!({ "skillIds": [alias] }),
+        );
+        assert_eq!(alias_review[0]["occupiedBy"], "restored");
+        assert_eq!(alias_review[0]["missing"], false);
+        let case_manifest = serde_json::json!({
+            "format": "agentbro-skill-pack", "version": 3, "name": "Case conflict",
+            "skillIds": [alias],
+            "skillFingerprints": { (alias): reviewed[0]["fingerprint"] },
+            "skillSources": { (alias): fingerprints[0]["source"] },
+        });
+        let error = run_script_error(
+            home.path(),
+            restore_command,
+            serde_json::json!({ "manifest": case_manifest, "skillId": alias }),
+        );
+        assert!(error.contains("occupied by 'restored'"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("SKILL.md")).unwrap(),
+            contents
+        );
+        let late_id = "Late-Skill";
+        let late_manifest = serde_json::json!({
+            "format": "agentbro-skill-pack", "version": 3, "name": "Late case conflict",
+            "skillIds": [late_id],
+            "skillFingerprints": { (late_id): reviewed[0]["fingerprint"] },
+            "skillSources": { (late_id): fingerprints[0]["source"] },
+        });
+        let error = run_script_error_with_prelude(
+            home.path(),
+            restore_command,
+            serde_json::json!({ "manifest": late_manifest, "skillId": late_id }),
+            r#"
+original_checkout = checked_pack_checkout
+def checked_pack_checkout(*args, **kwargs):
+    result = original_checkout(*args, **kwargs)
+    occupied = center_path() / "late-skill"
+    occupied.mkdir()
+    (occupied / "SKILL.md").write_text('# Existing local skill', encoding="utf-8")
+    return result
+"#,
+        );
+        assert!(error.contains("occupied by 'late-skill'"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".agentbro/skills/late-skill/SKILL.md"))
+                .unwrap(),
+            "# Existing local skill"
+        );
         let pack = run_script(
             home.path(),
             "execute_import_skill_pack_manifest",

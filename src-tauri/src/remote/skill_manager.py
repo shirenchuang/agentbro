@@ -780,8 +780,16 @@ def pack_git_source_from_record(record):
     return source if valid_pack_git_source(source) else None
 
 
+def pack_destination_names(names):
+    by_case = {}
+    for name in sorted(names):
+        by_case.setdefault(name.lower(), name)
+    return by_case
+
+
 def skill_pack_fingerprints(skill_ids, include_sources=False):
     paths = {path.name: path for path in center_path().iterdir()}
+    by_case = pack_destination_names(paths)
     items = []
     sources = {}
     for skill_id in skill_ids:
@@ -793,7 +801,11 @@ def skill_pack_fingerprints(skill_ids, include_sources=False):
             (path / "SKILL.md").lstat()
             entry["fingerprint"] = pack_content_fingerprint(path)
         except (FileNotFoundError, NotADirectoryError):
-            entry["missing"] = True
+            occupied = by_case.get(skill_id.lower())
+            if occupied is None:
+                entry["missing"] = True
+            else:
+                entry["occupiedBy"] = occupied
         except (OSError, RuntimeError, ValueError):
             pass
         if (include_sources and entry["fingerprint"]
@@ -879,6 +891,18 @@ def validate_reviewable_skill_pack(manifest):
         raise ValueError("Suggested Agent IDs must be unique lowercase identifiers")
 
 
+def ensure_pack_restore_destination(destination):
+    name = destination.name
+    names = {path.name for path in destination.parent.iterdir()}
+    if name in names:
+        raise ValueError("The Skill already exists in the selected library")
+    occupied = pack_destination_names(names).get(name.lower())
+    if occupied is not None:
+        raise ValueError(f"The destination for '{name}' is occupied by '{occupied}'.")
+    if path_present(destination):
+        raise ValueError("The Skill already exists in the selected library")
+
+
 def restore_pack_skill(manifest, skill_id):
     validate_reviewable_skill_pack(manifest)
     source = manifest.get("skillSources", {}).get(skill_id)
@@ -886,8 +910,7 @@ def restore_pack_skill(manifest, skill_id):
         raise ValueError("The Skill has no pinned GitHub source")
     center = center_path().resolve()
     destination = center / skill_id
-    if path_present(destination):
-        raise ValueError("The Skill already exists in the selected library")
+    ensure_pack_restore_destination(destination)
     commit = source["commit"]
     repository = "https://github.com/" + source["repository"] + ".git"
     checkout, temporary = checked_pack_checkout(source["repository"], commit)
@@ -896,6 +919,7 @@ def restore_pack_skill(manifest, skill_id):
         with tempfile.TemporaryDirectory(prefix=".agentbro-skill-import-", dir=str(center)) as staging:
             staged = pathlib.Path(staging) / "skill"
             stage_verified_pack_skill(checkout, source, staged, expected)
+            ensure_pack_restore_destination(destination)
             try:
                 destination.mkdir()
             except FileExistsError:
@@ -934,6 +958,8 @@ def import_reviewed_skill_pack(manifest, reviewed, accept_local_copies):
         raise ValueError("The selected library changed since review. Recheck the Skill Pack.")
     for item in current:
         skill_id = item["skillId"]
+        if item.get("occupiedBy"):
+            raise ValueError(f"The destination for '{skill_id}' is occupied by '{item['occupiedBy']}'.")
         if item["missing"]:
             raise ValueError(f"Skill '{skill_id}' is missing from the center library.")
         if not item["fingerprint"]:
