@@ -643,7 +643,7 @@ static class LaunchPath
         $null = Wait-IslandValue 'the launched Agent reporting its PATH lookup' {
             Test-Path -LiteralPath $resultPath -PathType Leaf
         }
-        $result = Get-Content -LiteralPath $resultPath -Raw
+        $result = Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8
         if ($result -ne $helperPath) {
             throw "The launched Agent could not find the helper in the newly saved PATH: '$result'"
         }
