@@ -1336,7 +1336,54 @@ def filter_pack_target_claims(pack_id, keep):
         STATE["packTargetClaims"][pack_id] = remaining
     else:
         STATE["packTargetClaims"].pop(pack_id, None)
+    syncs = STATE["packs"].get(pack_id, {}).get("agentSyncs", {})
+    if syncs:
+        applied = pack_applied_scopes(pack_id)
+        for scope in set(syncs) - applied:
+            del syncs[scope]
     return remaining != claims
+
+
+def pack_claimed_member_count(pack_id, scope, member_ids):
+    if scope in STATE["packs"].get(pack_id, {}).get("appliedAgents", []):
+        return len(member_ids)
+    claims = STATE["packTargetClaims"].get(pack_id, {})
+    return sum(scope + "::" + skill_id in claims for skill_id in member_ids)
+
+
+def set_pack_agent_sync(pack, scope, status, error=None):
+    revision = pack.get("revision", 1)
+    syncs = pack.setdefault("agentSyncs", {})
+    synced_revision = revision
+    if status != "synced":
+        previous = syncs.get(scope)
+        member_ids = pack.get("skillIds", [])
+        if previous:
+            synced_revision = previous["syncedRevision"]
+        elif pack_claimed_member_count(pack["id"], scope, member_ids) < len(member_ids):
+            synced_revision = 0
+    state = {
+        "syncedRevision": synced_revision,
+        "syncStatus": status,
+        "syncError": error,
+    }
+    changed = syncs.get(scope) != state
+    syncs[scope] = state
+    return changed
+
+
+def change_pack_members(pack_id, skill_ids):
+    pack = STATE["packs"][pack_id]
+    old_members = pack.get("skillIds", [])
+    if old_members == skill_ids:
+        return False
+    for scope in pack_applied_scopes(pack_id):
+        set_pack_agent_sync(pack, scope, "pending")
+    for scope in pack.pop("appliedAgents", []):
+        add_pack_target_claims(pack_id, [scope + "::" + skill_id for skill_id in old_members])
+    pack["skillIds"] = skill_ids
+    pack["revision"] = pack.get("revision", 1) + 1
+    return True
 
 
 def pack_claims(target_id):
@@ -1551,8 +1598,9 @@ def pack_detail(pack_id, skills=None, agents=None):
         data = STATE["packs"].get(pack_id)
         if not data:
             raise ValueError("Skill Pack not found: " + pack_id)
+    member_ids = data.get("skillIds", [])
     members = []
-    for index, skill_id in enumerate(data.get("skillIds", [])):
+    for index, skill_id in enumerate(member_ids):
         skill = skills.get(skill_id)
         members.append({
             "skillId": skill_id,
@@ -1562,17 +1610,23 @@ def pack_detail(pack_id, skills=None, agents=None):
             "missing": skill is None,
         })
     applied = []
-    claimed_targets = STATE["packTargetClaims"].get(pack_id, {})
-    legacy_agents = set(data.get("appliedAgents", []))
     active_agents = {agent["targetScope"]: agent for agent in agents}
+    revision = data.get("revision", 1)
+    syncs = data.get("agentSyncs", {})
     for scope in sorted(pack_applied_scopes(pack_id)):
         agent = active_agents.get(scope)
         if not agent and scope.partition("@")[0] == "claude-code":
             continue
         agent_id = agent["id"] if agent else scope
-        member_count = len(members) if scope in legacy_agents else sum(
-            scope + "::" + item["skillId"] in claimed_targets for item in members
-        )
+        member_count = pack_claimed_member_count(pack_id, scope, member_ids)
+        synced = pack_id == "default" or member_count == len(members)
+        state = syncs.get(scope, {
+            "syncedRevision": revision if synced else 0,
+            "syncStatus": "synced" if synced else "pending",
+            "syncError": None,
+        })
+        if state["syncStatus"] == "synced" and (not synced or state["syncedRevision"] < revision):
+            state = {**state, "syncStatus": "pending"}
         applied.append({
             "packId": data["id"],
             "packName": data["name"],
@@ -1580,11 +1634,15 @@ def pack_detail(pack_id, skills=None, agents=None):
             "agentId": agent_id,
             "displayName": agent["displayName"] if agent else agent_id,
             "iconKey": agent["iconKey"] if agent else agent_id,
-            "packRevision": data.get("revision", 1),
-            "syncedRevision": data.get("revision", 1),
-            "syncStatus": "synced",
-            "syncError": None,
+            "packRevision": revision,
+            **state,
         })
+    failed = sum(item["syncStatus"] == "failed" for item in applied)
+    pending = sum(item["syncStatus"] == "pending" for item in applied)
+    if failed:
+        status = "partial" if len(applied) > failed + pending else "failed"
+    else:
+        status = "pending" if pending else "synced"
     return {
         "id": data["id"],
         "name": data["name"],
@@ -1592,10 +1650,10 @@ def pack_detail(pack_id, skills=None, agents=None):
         "tags": data.get("tags", []),
         "members": members,
         "appliedAgents": applied,
-        "revision": data.get("revision", 1),
-        "syncStatus": "synced",
-        "pendingSyncCount": 0,
-        "failedSyncCount": 0,
+        "revision": revision,
+        "syncStatus": status,
+        "pendingSyncCount": pending,
+        "failedSyncCount": failed,
         "createdAt": data.get("createdAt", now()),
         "updatedAt": data.get("updatedAt", now()),
     }
@@ -2455,26 +2513,27 @@ def execute_add(input_value, decisions):
             temporary.cleanup()
 
 
-def upsert_pack(pack):
+def upsert_pack(pack, defer_sync=False):
     pack_id = "pack-" + uuid.uuid4().hex if pack["id"] == "" else safe_id(pack["id"])
     if pack_id == "default":
         raise ValueError("The default Skill Pack cannot be edited")
-    existing = STATE["packs"].get(pack_id, {})
     skill_ids = [safe_id(item) for item in pack.get("skillIds", [])]
-    filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[2] in skill_ids)
     stamp = now()
-    STATE["packs"][pack_id] = {
+    if pack_id in STATE["packs"]:
+        members_changed = change_pack_members(pack_id, skill_ids)
+    else:
+        STATE["packs"][pack_id] = {"skillIds": skill_ids, "revision": 1, "createdAt": stamp}
+        members_changed = False
+    STATE["packs"][pack_id].update({
         "id": pack_id,
         "name": str(pack.get("name") or pack_id),
         "description": str(pack.get("description") or ""),
         "tags": [str(item) for item in pack.get("tags", [])],
-        "skillIds": skill_ids,
-        "appliedAgents": existing.get("appliedAgents", []),
-        "revision": int(existing.get("revision", 0)) + 1,
-        "createdAt": existing.get("createdAt", stamp),
         "updatedAt": stamp,
-    }
+    })
     save_state()
+    if members_changed and not defer_sync and STATE["settings"]["autoSyncSkillPacks"]:
+        sync_pack_to_agents(pack_id, [])
     return pack_detail(pack_id)
 
 
@@ -2484,6 +2543,17 @@ def preview_pack_distribution(pack_id, target_agents, requested_mode, skills, ag
     return distribution_preview(skill_ids, target_agents, requested_mode, skills)
 
 
+def record_failed_pack_sync(pack_id, scopes, error):
+    if pack_id == "default":
+        return
+    pack = STATE["packs"][pack_id]
+    changed = False
+    for scope in pack_applied_scopes(pack_id).intersection(scopes):
+        changed |= set_pack_agent_sync(pack, scope, "failed", error)
+    if changed:
+        save_state()
+
+
 def apply_pack(pack_id, target_agents, requested_mode, decisions=None, reviewed=None, snapshot=None):
     skills, agents, _, _ = inventory() if snapshot is None else snapshot
     preview = preview_pack_distribution(pack_id, target_agents, requested_mode, skills, agents)
@@ -2491,15 +2561,40 @@ def apply_pack(pack_id, target_agents, requested_mode, decisions=None, reviewed=
         validate_distribution_review(reviewed, preview)
     if preview["blockers"] and not decisions:
         return preview
-    result = execute_distribution(preview, skills, decisions or [])
+    scopes = {agent["id"]: agent["targetScope"] for agent in agents}
+    selected = {agent_id: scopes[agent_id] for agent_id in preview["targetAgents"] if agent_id in scopes}
+    try:
+        result = execute_distribution(preview, skills, decisions or [])
+    except (OSError, ValueError, RuntimeError) as error:
+        record_failed_pack_sync(pack_id, selected.values(), str(error))
+        raise
     applied_targets = [
         item["targetId"]
         for item in result["changes"] if item["action"] != "skip"
     ]
-    if applied_targets:
-        add_pack_target_claims(pack_id, applied_targets)
-        if pack_id != "default":
-            STATE["packs"][pack_id]["updatedAt"] = now()
+    add_pack_target_claims(pack_id, applied_targets)
+    changed = bool(applied_targets)
+    if pack_id != "default":
+        pack = STATE["packs"][pack_id]
+        applied = pack_applied_scopes(pack_id)
+        members = set(preview["skillIds"])
+        skipped = {item["agentId"] for item in result["changes"] if item["action"] == "skip"}
+        for agent_id, scope in selected.items():
+            if scope not in applied:
+                continue
+            if agent_id in skipped:
+                changed |= set_pack_agent_sync(pack, scope, "pending")
+                continue
+            changed |= filter_pack_target_claims(
+                pack_id,
+                lambda target_id: not target_id.startswith(scope + "::")
+                or target_id.partition("::")[2] in members,
+            )
+            if scope in pack_applied_scopes(pack_id):
+                changed |= set_pack_agent_sync(pack, scope, "synced")
+        if changed:
+            pack["updatedAt"] = now()
+    if changed:
         save_state()
     return result
 
@@ -2509,6 +2604,7 @@ def sync_pack_to_agents(pack_id, target_agents):
     skills, agents, _, _ = snapshot
     detail = pack_detail(pack_id, skills, agents)
     target_agents = target_agents or [item["agentId"] for item in detail["appliedAgents"]]
+    scopes = {agent["id"]: agent["targetScope"] for agent in agents}
     mode = STATE["settings"]["defaultDistributeMode"]
     results = []
     for agent_id in dict.fromkeys(target_agents):
@@ -2520,6 +2616,8 @@ def sync_pack_to_agents(pack_id, target_agents):
                 error = f"{len(result['blockers'])} conflict(s) need review before syncing."
         except (OSError, ValueError, RuntimeError) as failure:
             error = str(failure)
+        if error and agent_id in scopes:
+            record_failed_pack_sync(pack_id, [scopes[agent_id]], error)
         results.append({
             "agentId": agent_id,
             "displayName": spec["displayName"] if spec else agent_id,
@@ -5034,7 +5132,7 @@ def dispatch():
     if command == "execute_import_skill_pack_manifest":
         return import_reviewed_skill_pack(args["manifest"], args["reviewed"], args["acceptLocalCopies"])
     if command == "execute_upsert_skill_pack":
-        return upsert_pack(args["pack"])
+        return upsert_pack(args["pack"], args.get("deferSync", False))
     if command == "preview_delete_skill_pack":
         detail = pack_detail(args["packId"])
         return {
