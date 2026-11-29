@@ -510,12 +510,18 @@ function Test-InstalledAgentPackageConsole([Windows.Automation.AutomationElement
         Invoke-PackControl $retry
     }
 
+    $posixShim = Join-Path (Split-Path $fixtureLauncher) 'claude'
+    Set-Content -LiteralPath $posixShim -Value '#!/bin/sh' -Encoding ascii
     $confirm = Wait-IslandValue 'the successful uninstall confirmation' { Find-PackControl $settings '确认卸载' }
     Invoke-PackControl $confirm
     $null = Wait-IslandValue 'the confirmed uninstall of the fixture launcher' {
         -not (Test-Path -LiteralPath $fixtureLauncher -PathType Leaf) -and
             (Test-PackVisibleText $settings 'Agent「Claude Code」已卸载')
     }
+    if (-not (Test-Path -LiteralPath $posixShim -PathType Leaf)) {
+        throw 'The POSIX shim must still exist when Agent Management confirms the Windows uninstall'
+    }
+    Write-Output 'Agent Management confirmed the Windows uninstall with only the extensionless POSIX shim left on PATH.'
     $cleanedSettings = Get-Content -LiteralPath $fixtureSettings -Raw
     if (-not (Test-Path -LiteralPath (Join-Path $env:npm_config_prefix 'claude.cmd') -PathType Leaf) -or
         (Get-Content -LiteralPath $defaultManifest -Raw | ConvertFrom-Json).version -ne '9.0.0') {

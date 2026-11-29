@@ -57,7 +57,6 @@ fn find_windows_qoder_cli_binary(directories: &[PathBuf], home: Option<&Path>) -
                 binary,
                 &windows_binary_candidates(binary),
             )
-            .filter(|path| path.extension().is_some())
         })
         .or_else(|| {
             let launcher = home?.join(".qoder/bin/qodercli/qodercli.exe");
@@ -319,30 +318,12 @@ fn find_windows_binary_in_dirs(
     let is_launcher = |path: &Path| {
         path.is_file() && (!qoder_cli || super::qoder::windows_qoder_app_source(path).is_none())
     };
-    if candidates.len() == 1 {
-        return directories
-            .into_iter()
-            .map(|dir| dir.join(binary))
-            .find(|path| is_launcher(path));
-    }
-
-    let mut extensionless = None;
-    for directory in directories {
-        if let Some(path) = candidates
+    directories.into_iter().find_map(|directory| {
+        candidates
             .iter()
-            .filter(|candidate| candidate.as_str() != binary)
             .map(|candidate| directory.join(candidate))
             .find(|path| is_launcher(path))
-        {
-            return Some(path);
-        }
-        // npm also installs extensionless shims for POSIX shells.
-        if extensionless.is_none() {
-            let path = directory.join(binary);
-            extensionless = is_launcher(&path).then_some(path);
-        }
-    }
-    extensionless
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -373,7 +354,6 @@ fn windows_binary_candidates(binary: &str) -> Vec<String> {
             format!("{binary}.bat"),
         ],
     };
-    candidates.push(binary.to_string());
     if let Ok(extensions) = std::env::var("PATHEXT") {
         for extension in extensions
             .split(';')
@@ -391,6 +371,7 @@ fn windows_binary_candidates(binary: &str) -> Vec<String> {
             }
         }
     }
+    // npm also installs extensionless POSIX shims, which Windows cannot launch.
     candidates
 }
 
@@ -1120,7 +1101,7 @@ exit 0
             std::fs::write(directory.join("qoder.exe"), []).unwrap();
         }
 
-        let candidates = ["qoder.exe", "qoder.cmd", "qoder"].map(String::from);
+        let candidates = ["qoder.exe", "qoder.cmd"].map(String::from);
         let find_cli = || {
             super::find_windows_binary_in_dirs(
                 [desktop.clone(), ide.clone(), cli.clone()],
@@ -1206,7 +1187,7 @@ exit 0
         #[cfg(target_os = "windows")]
         let candidates = super::windows_binary_candidates(binary);
         #[cfg(not(target_os = "windows"))]
-        let candidates = ["agentbro-fixture.exe", "agentbro-fixture.cmd", binary].map(String::from);
+        let candidates = ["agentbro-fixture.exe", "agentbro-fixture.cmd"].map(String::from);
         assert_eq!(
             super::find_windows_binary_in_dirs(directories.clone(), binary, &candidates),
             Some(shim.clone())
@@ -1226,9 +1207,11 @@ exit 0
             Some(fallback.clone())
         );
         std::fs::remove_file(fallback).unwrap();
+        #[cfg(target_os = "windows")]
+        assert!(std::process::Command::new(extensionless).output().is_err());
         assert_eq!(
             super::find_windows_binary_in_dirs(directories, binary, &candidates),
-            Some(extensionless)
+            None
         );
     }
 
@@ -1269,10 +1252,8 @@ exit 0
             Some(bundled)
         );
         std::fs::remove_file(launcher).unwrap();
-        assert_eq!(
-            super::find_windows_codex_cli_binary([], directories),
-            Some(shim)
-        );
+        assert!(std::process::Command::new(shim).output().is_err());
+        assert_eq!(super::find_windows_codex_cli_binary([], directories), None);
     }
 
     #[cfg(target_os = "windows")]
