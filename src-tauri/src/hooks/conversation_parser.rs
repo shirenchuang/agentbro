@@ -220,6 +220,61 @@ const MAX_RETAINED_MESSAGES: usize = 500;
 /// very long sessions. Old IDs almost never collide with new ones.
 const MAX_SEEN_TOOL_IDS: usize = 4_000;
 
+enum TranscriptRecord {
+    Skip,
+    Clear,
+    Json(serde_json::Value),
+}
+
+fn read_transcript_record(
+    reader: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+    path: &Path,
+) -> Result<Option<(u64, TranscriptRecord)>, std::io::Error> {
+    const CLEAR_MARKER: &str = "<command-name>/clear</command-name>";
+
+    buffer.clear();
+    let bytes_read = reader.read_until(b'\n', buffer)? as u64;
+    if bytes_read == 0 {
+        return Ok(None);
+    }
+    let delimited = buffer.ends_with(b"\n");
+    let record = std::str::from_utf8(buffer)
+        .map(str::trim)
+        .map_err(|error| error.to_string())
+        .and_then(|line| {
+            if line.is_empty() {
+                return Ok(TranscriptRecord::Skip);
+            }
+            let clears_history = line.contains(CLEAR_MARKER);
+            if clears_history && (delimited || line == CLEAR_MARKER) {
+                return Ok(TranscriptRecord::Clear);
+            }
+            serde_json::from_str(line)
+                .map(|value| {
+                    if clears_history {
+                        TranscriptRecord::Clear
+                    } else {
+                        TranscriptRecord::Json(value)
+                    }
+                })
+                .map_err(|error| error.to_string())
+        });
+    match record {
+        Ok(record) => Ok(Some((bytes_read, record))),
+        // A writer can leave part of the last JSON record or UTF-8 character on disk.
+        Err(_) if !delimited => Ok(None),
+        Err(error) => {
+            log::warn!(
+                "Skipping malformed JSONL line in {}: {}",
+                path.display(),
+                error
+            );
+            Ok(Some((bytes_read, TranscriptRecord::Skip)))
+        }
+    }
+}
+
 /// Incremental JSONL conversation parser.
 ///
 /// Tracks file offset so that repeated calls only parse newly-appended lines.
@@ -302,51 +357,32 @@ impl ConversationParser {
         let mut new_messages = Vec::new();
         let mut lines_read: usize = 0;
 
-        let mut line_buf = String::new();
-        loop {
-            line_buf.clear();
-            let bytes_read = reader.read_line(&mut line_buf)?;
-            if bytes_read == 0 {
-                break;
-            }
-            lines_read += 1;
-
-            let line = line_buf.trim();
-            if line.is_empty() {
-                continue;
-            }
-
-            // Detect /clear command
-            if line.contains("<command-name>/clear</command-name>") {
-                self.reset();
-                clear_detected = true;
-                new_messages.clear();
-                continue;
-            }
-
-            // Parse the JSON line
-            let json: serde_json::Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!(
-                        "Skipping malformed JSONL line in {}: {}",
-                        self.file_path.display(),
-                        e
-                    );
-                    continue;
+        let mut line_buf = Vec::new();
+        while let Some((bytes_read, record)) =
+            read_transcript_record(&mut reader, &mut line_buf, &self.file_path)?
+        {
+            let next_offset = self.last_offset + bytes_read;
+            match record {
+                TranscriptRecord::Skip => {}
+                TranscriptRecord::Clear => {
+                    self.reset();
+                    clear_detected = true;
+                    new_messages.clear();
                 }
-            };
-
-            if let Some(msg) = self.parse_line(&json) {
-                new_messages.push(msg.clone());
-                self.push_message(msg);
+                TranscriptRecord::Json(json) => {
+                    if let Some(message) = self.parse_line(&json) {
+                        new_messages.push(message.clone());
+                        self.push_message(message);
+                    }
+                }
             }
+            self.last_offset = next_offset;
+            lines_read += 1;
         }
 
-        self.last_offset = file_size;
         self.compact_seen_tool_ids();
 
-        Ok(self.build_result(new_messages, clear_detected, file_size, lines_read))
+        Ok(self.build_result(new_messages, clear_detected, self.last_offset, lines_read))
     }
 
     /// Push a freshly-parsed message into the retention buffer, dropping the
@@ -419,43 +455,29 @@ impl ConversationParser {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let file_size = file.metadata()?.len();
-
         let mut reader = BufReader::new(file);
         let mut all = Vec::new();
-        let mut line_buf = String::new();
-        loop {
-            line_buf.clear();
-            let bytes_read = reader.read_line(&mut line_buf)?;
-            if bytes_read == 0 {
-                break;
-            }
-            let line = line_buf.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.contains("<command-name>/clear</command-name>") {
-                all.clear();
-                self.seen_tool_ids.clear();
-                continue;
-            }
-            let json: serde_json::Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!(
-                        "Skipping malformed JSONL line in {}: {}",
-                        self.file_path.display(),
-                        e
-                    );
-                    continue;
+        let mut line_buf = Vec::new();
+        let mut read_offset = 0;
+        while let Some((bytes_read, record)) =
+            read_transcript_record(&mut reader, &mut line_buf, &self.file_path)?
+        {
+            read_offset += bytes_read;
+            match record {
+                TranscriptRecord::Skip => {}
+                TranscriptRecord::Clear => {
+                    all.clear();
+                    self.seen_tool_ids.clear();
                 }
-            };
-            if let Some(msg) = self.parse_line(&json) {
-                all.push(msg);
+                TranscriptRecord::Json(json) => {
+                    if let Some(message) = self.parse_line(&json) {
+                        all.push(message);
+                    }
+                }
             }
         }
 
-        self.last_offset = file_size;
+        self.last_offset = read_offset;
         self.total_parsed = all.len();
         let tail_start = all.len().saturating_sub(MAX_RETAINED_MESSAGES);
         for message in &all[..tail_start] {
@@ -3144,6 +3166,85 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn retries_split_transcript_records_without_replaying_the_prefix() {
+        use std::io::Write;
+
+        let prefix = concat!(
+            r#"{"uuid":"prompt","type":"user","message":{"content":"Earlier prompt"}}"#,
+            "\r\n",
+        );
+        for (name, reply, split_at) in [("ascii", "A split reply", 3), ("utf8", "回复已完成", 1)]
+        {
+            let complete = serde_json::json!({
+                "uuid": "answer", "type": "assistant", "message": {"content": reply}
+            })
+            .to_string();
+            let split = complete.find(reply).unwrap() + split_at;
+            let (first_half, second_half) = complete.as_bytes().split_at(split);
+            let fixture =
+                crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+            let path = fixture.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, [prefix.as_bytes(), first_half].concat()).unwrap();
+
+            let mut live = ConversationParser::new(path.clone());
+            let first = live.parse_incremental().unwrap();
+            assert_eq!(first.byte_offset, prefix.len() as u64);
+            assert_eq!(first.lines_read, 1);
+            assert_eq!(first.new_messages[0].id, "prompt");
+            assert!(live.parse_incremental().unwrap().new_messages.is_empty());
+            let mut opened = ConversationParser::new(path.clone());
+            let initial = opened.parse_full().unwrap();
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].id, "prompt");
+            assert_eq!(opened.last_byte_offset(), prefix.len() as u64);
+
+            let mut writer = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writer.write_all(second_half).unwrap();
+            drop(writer);
+            for parser in [&mut live, &mut opened] {
+                let result = parser.parse_incremental().unwrap();
+                assert_eq!(result.total_count, 2);
+                assert_eq!(result.new_messages.len(), 1);
+                assert_eq!(result.new_messages[0].id, "answer");
+                let [MessageBlock::Text { text }] = result.new_messages[0].blocks.as_slice() else {
+                    panic!("expected one text block");
+                };
+                assert_eq!(text, reply);
+                assert_eq!(result.byte_offset, (prefix.len() + complete.len()) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn skips_delimited_invalid_utf8_and_reads_a_complete_final_record_once() {
+        use std::io::Write;
+
+        let record = br#"{"uuid":"final","type":"assistant","message":{"content":"Finished"}}"#;
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("invalid-record.jsonl");
+        std::fs::write(&path, [b"\xff\n", record.as_slice()].concat()).unwrap();
+        let mut parser = ConversationParser::new(path.clone());
+        let result = parser.parse_incremental().unwrap();
+        assert_eq!(result.new_messages.len(), 1);
+        assert_eq!(result.new_messages[0].id, "final");
+        assert_eq!(result.lines_read, 2);
+
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        drop(writer);
+        let next = parser.parse_incremental().unwrap();
+        assert!(next.new_messages.is_empty());
+        assert_eq!(next.total_count, 1);
     }
 
     #[test]

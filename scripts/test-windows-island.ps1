@@ -794,6 +794,22 @@ function Test-InstalledLiveTranscript([Windows.Automation.AutomationElement]$Isl
             Test-IslandVisibleText $Island 'Fresh reply at the same timestamp'
         }
         Write-Output 'The installed Island displayed a same-time reply appended after the transcript retention limit.'
+        $splitPrompt = 'Request before an unfinished reply'
+        $splitReply = 'The reply arrived in two writes'
+        $promptRecord = & $message 'user' 'split-prompt' $splitPrompt
+        $answerRecord = & $message 'assistant' 'split-reply' $splitReply
+        $split = $answerRecord.IndexOf($splitReply, [StringComparison]::Ordinal) + 8
+        Start-Sleep -Milliseconds 1100
+        [IO.File]::AppendAllText($path, "$promptRecord`n$($answerRecord.Substring(0, $split))", $encoding)
+        $null = Wait-IslandValue 'the complete prompt preceding the unfinished reply' {
+            Test-IslandVisibleText $Island $splitPrompt
+        }
+        Start-Sleep -Milliseconds 1100
+        [IO.File]::AppendAllText($path, "$($answerRecord.Substring($split))`n", $encoding)
+        $null = Wait-IslandValue 'the reply completed by the second file append' {
+            Test-IslandVisibleText $Island $splitReply
+        }
+        Write-Output 'The installed Island displayed the completed reply after two separately observed writes.'
     } finally {
         & $hook 'SessionEnd'
         Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
