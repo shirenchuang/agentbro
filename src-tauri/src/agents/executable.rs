@@ -57,7 +57,6 @@ fn find_windows_qoder_cli_binary(directories: &[PathBuf], home: Option<&Path>) -
                 binary,
                 &windows_binary_candidates(binary),
             )
-            .filter(|path| path.extension().is_some())
         })
         .or_else(|| {
             let launcher = home?.join(".qoder/bin/qodercli/qodercli.exe");
@@ -319,30 +318,45 @@ fn find_windows_binary_in_dirs(
     let is_launcher = |path: &Path| {
         path.is_file() && (!qoder_cli || super::qoder::windows_qoder_app_source(path).is_none())
     };
-    if candidates.len() == 1 {
-        return directories
-            .into_iter()
-            .map(|dir| dir.join(binary))
-            .find(|path| is_launcher(path));
-    }
-
     let mut extensionless = None;
     for directory in directories {
         if let Some(path) = candidates
             .iter()
-            .filter(|candidate| candidate.as_str() != binary)
             .map(|candidate| directory.join(candidate))
             .find(|path| is_launcher(path))
         {
             return Some(path);
         }
-        // npm also installs extensionless shims for POSIX shells.
-        if extensionless.is_none() {
+        // npm also installs extensionless POSIX shims in Windows PATH directories.
+        if !qoder_cli && extensionless.is_none() && Path::new(binary).extension().is_none() {
             let path = directory.join(binary);
-            extensionless = is_launcher(&path).then_some(path);
+            if is_launcher(&path) {
+                extensionless = path
+                    .canonicalize()
+                    .ok()
+                    .filter(|path| is_native_windows_binary(path));
+            }
         }
     }
     extensionless
+}
+
+#[cfg(target_os = "windows")]
+fn is_native_windows_binary(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetBinaryTypeW;
+
+    const SCS_32BIT_BINARY: u32 = 0;
+    const SCS_64BIT_BINARY: u32 = 6;
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut binary_type = 0;
+    let detected = unsafe { GetBinaryTypeW(name.as_ptr(), &mut binary_type) };
+    detected != 0 && matches!(binary_type, SCS_32BIT_BINARY | SCS_64BIT_BINARY)
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+fn is_native_windows_binary(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -373,7 +387,6 @@ fn windows_binary_candidates(binary: &str) -> Vec<String> {
             format!("{binary}.bat"),
         ],
     };
-    candidates.push(binary.to_string());
     if let Ok(extensions) = std::env::var("PATHEXT") {
         for extension in extensions
             .split(';')
@@ -1120,7 +1133,7 @@ exit 0
             std::fs::write(directory.join("qoder.exe"), []).unwrap();
         }
 
-        let candidates = ["qoder.exe", "qoder.cmd", "qoder"].map(String::from);
+        let candidates = ["qoder.exe", "qoder.cmd"].map(String::from);
         let find_cli = || {
             super::find_windows_binary_in_dirs(
                 [desktop.clone(), ide.clone(), cli.clone()],
@@ -1206,7 +1219,7 @@ exit 0
         #[cfg(target_os = "windows")]
         let candidates = super::windows_binary_candidates(binary);
         #[cfg(not(target_os = "windows"))]
-        let candidates = ["agentbro-fixture.exe", "agentbro-fixture.cmd", binary].map(String::from);
+        let candidates = ["agentbro-fixture.exe", "agentbro-fixture.cmd"].map(String::from);
         assert_eq!(
             super::find_windows_binary_in_dirs(directories.clone(), binary, &candidates),
             Some(shim.clone())
@@ -1226,10 +1239,26 @@ exit 0
             Some(fallback.clone())
         );
         std::fs::remove_file(fallback).unwrap();
+        #[cfg(target_os = "windows")]
+        assert!(std::process::Command::new(&extensionless).output().is_err());
         assert_eq!(
-            super::find_windows_binary_in_dirs(directories, binary, &candidates),
-            Some(extensionless)
+            super::find_windows_binary_in_dirs(directories.clone(), binary, &candidates),
+            None
         );
+        #[cfg(target_os = "windows")]
+        {
+            let system32 =
+                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(system32.join("whoami.exe"), &extensionless).unwrap();
+            let selected = super::find_windows_binary_in_dirs(directories, binary, &candidates)
+                .expect("find a native Windows binary without a suffix");
+            assert_eq!(selected, extensionless.canonicalize().unwrap());
+            assert!(std::process::Command::new(selected)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1269,10 +1298,8 @@ exit 0
             Some(bundled)
         );
         std::fs::remove_file(launcher).unwrap();
-        assert_eq!(
-            super::find_windows_codex_cli_binary([], directories),
-            Some(shim)
-        );
+        assert!(std::process::Command::new(shim).output().is_err());
+        assert_eq!(super::find_windows_codex_cli_binary([], directories), None);
     }
 
     #[cfg(target_os = "windows")]
