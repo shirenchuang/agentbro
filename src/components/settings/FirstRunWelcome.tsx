@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useConfigStore } from '../../stores/configStore'
 import { completeFirstRunSetup } from '../../services/tauriApi'
@@ -41,9 +42,20 @@ export function FirstRunWelcome() {
     }
   }
 
+  const wrapTab = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Tab') return
+    const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')
+    const first = buttons[0]
+    const last = buttons[buttons.length - 1]
+    if (!first || document.activeElement !== (event.shiftKey ? first : last)) return
+    event.preventDefault()
+    const next = event.shiftKey ? last : first
+    next.focus()
+  }
+
   return (
     <ModalDialog titleId="first-run-title" overlayClassName="first-run-overlay" busy={saving} initialFocusRef={initialSurfaceRef}>
-      <section className="first-run-dialog">
+      <section className="first-run-dialog" onKeyDown={wrapTab}>
         <div className="first-run-dialog__brand">
           <img src="/agentbro-app-icon.png" alt="" />
           <span>AgentBro</span>
