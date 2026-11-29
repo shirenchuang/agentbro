@@ -554,6 +554,11 @@ function Write-StartupWindowSnapshot([string]$Description) {
     }
 }
 
+function Test-StartupWindowTree([string]$Tree) {
+    $Tree -match '(?m)^\s*native-window top .* class=Tauri Window\r?$' -and
+        $Tree -match '(?m)^\s*native-window child .* class=Chrome_(WidgetWin_1|RenderWidgetHostHWND)\r?$'
+}
+
 function Write-LocalStartupStacks {
     $pdb = Get-ChildItem -LiteralPath $SymbolsDirectory -Filter agentbro.pdb -Recurse -File |
         Select-Object -First 1
@@ -587,10 +592,7 @@ function Write-LocalStartupStacks {
         if ($stacks -notmatch '(?m)^  agentbro![^+]+\+0x') {
             throw 'Local startup stacks do not contain a resolved AgentBro frame'
         }
-        if ($VerifyStartupStackSampler -and (
-            $stacks -notmatch '(?m)^  native-window top .* class=Tauri Window\r?$' -or
-            $stacks -notmatch '(?m)^  native-window child .* class=Chrome_(WidgetWin_1|RenderWidgetHostHWND)\r?$'
-        )) {
+        if ($VerifyStartupStackSampler -and -not (Test-StartupWindowTree $stacks)) {
             throw 'Startup sampler did not capture both a native AgentBro host and a WebView2 child'
         }
     } finally {
@@ -753,18 +755,15 @@ $startupSampler = if ($VerifyStartupStackSampler) {
 $app = Start-Process -FilePath $appPath -WorkingDirectory $installDir -PassThru `
     -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 $startupWindowTrace = @{ Latest = $null; Stage = $null }
-$hookReady = $false
 $desktopReady = $false
 try {
     Wait-AppCondition 'the installed app to listen on its Hook port' {
         Get-NetTCPConnection -LocalPort $port -State Listen -OwningProcess $app.Id -ErrorAction SilentlyContinue
     } -SampleStartupWindows
-    $hookReady = $true
     if ($VerifyStartupOrder) {
         Wait-AppCondition 'the installed Windows desktop setup to finish' {
             Select-String -LiteralPath $stdoutPath -SimpleMatch 'Startup: Windows desktop setup complete' -Quiet
         } -SampleStartupWindows
-        $desktopReady = $true
         $listener = Select-String -LiteralPath $stdoutPath -SimpleMatch "Listening on TCP: 127.0.0.1:$port" |
             Select-Object -First 1
         $notch = Select-String -LiteralPath $stdoutPath -SimpleMatch "Startup: creating Windows window 'notch'" |
@@ -774,12 +773,16 @@ try {
         }
         Write-Output 'The Hook listener opened before the Island WebView, and desktop setup completed.'
     }
-    if ($VerifyStartupLock) {
-        Test-DuplicateStartup 'active-primary'
-    }
     if ($VerifyStartupStackSampler) {
+        Wait-AppCondition 'the installed Island WebView2 renderer window' {
+            Test-StartupWindowTree $startupWindowTrace.Latest
+        } -SampleStartupWindows
         Write-StartupStacks
         Write-Output 'Local stack sampler resolved AgentBro frames before the installed desktop check.'
+    }
+    $desktopReady = $true
+    if ($VerifyStartupLock) {
+        Test-DuplicateStartup 'active-primary'
     }
     Wait-AppCondition 'AgentBro to restore the Unicode session' {
         Select-String -LiteralPath $stdoutPath -SimpleMatch "session ${restoredSession}: project=$restoredProjectName" -Quiet
@@ -857,7 +860,7 @@ try {
             Get-Content -LiteralPath $diagnosticLog -Tail 30
         }
     }
-    if ($SymbolsDirectory -and (-not $hookReady -or ($VerifyStartupOrder -and -not $desktopReady)) -and -not $app.HasExited) {
+    if ($SymbolsDirectory -and -not $desktopReady -and -not $app.HasExited) {
         try {
             Write-StartupStacks
         } catch {
