@@ -2599,7 +2599,9 @@ describe('Agent sync local agent chips', () => {
     const { AgentSyncPanel } = await import('../components/skills-v2/InstallView')
     render(<AgentSyncPanel onDone={() => {}} />)
 
-    fireEvent.click(await screen.findByRole('button', { name: '批量处理冲突' }))
+    const openBatch = await screen.findByRole('button', { name: '批量处理冲突' })
+    await waitFor(() => expect(openBatch).toBeEnabled())
+    fireEvent.click(openBatch)
     expect(await screen.findByRole('heading', { name: '批量处理冲突' })).toBeInTheDocument()
     expect(screen.getByLabelText('中心库为准（推荐）')).toHaveAttribute('aria-checked', 'true')
 
@@ -5399,8 +5401,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     }
     const previewDistribute = vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValueOnce(preview)
     const executeDistribute = vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValueOnce(preview)
-    const loadAgentDetail = vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue(undefined)
-    const loadOverview = vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue(undefined)
+    const refresh = vi.spyOn(skillApiV2, 'refreshAgentSkillView')
 
     const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
     render(<AgentManagementPage />)
@@ -5429,8 +5430,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     })
     fireEvent.click(await screen.findByRole('button', { name: '执行分发' }))
     await waitFor(() => expect(executeDistribute).toHaveBeenCalledWith(preview))
-    expect(loadAgentDetail).toHaveBeenCalledWith('claude-code', true)
-    expect(loadOverview).toHaveBeenCalledWith(true)
+    expect(refresh).toHaveBeenCalledExactlyOnceWith('claude-code')
   })
 
   async function openAgentSkillLibrary() {
@@ -5491,6 +5491,46 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(await screen.findByText(notice)).toBeInTheDocument()
     expect(execute).toHaveBeenCalledWith({ ...preview, blockerDecisions: decisions })
     expect(screen.queryByText('Skill 已安装到当前 Agent')).not.toBeInTheDocument()
+  })
+
+  it('closes completed Skill installs and retries only the list when refresh fails', async () => {
+    await i18n.changeLanguage('zh')
+    const library = await openAgentSkillLibrary()
+    const preview: DistributionPreview = {
+      skillIds: ['first-skill'],
+      targetAgents: ['claude-code'],
+      requestedMode: 'copy',
+      changes: [{
+        skillId: 'first-skill', agentId: 'claude-code', action: 'create',
+        actualMode: 'copy', targetPath: '/c/skills/first-skill',
+      }],
+      blockers: [],
+      blockerDecisions: [],
+    }
+    const failure = new Error('test inventory is temporarily unavailable')
+    vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValueOnce(preview)
+    const execute = vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValueOnce(preview)
+    let rejectRefresh!: (error: Error) => void
+    const firstRefresh = new Promise<AgentSkillViewSnapshot>((_resolve, reject) => {
+      rejectRefresh = reject
+    })
+    const refresh = vi.spyOn(skillApiV2, 'refreshAgentSkillView')
+      .mockReturnValueOnce(firstRefresh)
+      .mockRejectedValue(failure)
+
+    fireEvent.click(library.getByRole('checkbox', { name: '选择 First skill' }))
+    fireEvent.click(library.getByRole('button', { name: '添加 1 个 Skill' }))
+    const review = within(await screen.findByRole('dialog', { name: '确认安装 Skill' }))
+    await act(async () => { fireEvent.click(review.getByRole('button', { name: '执行分发' })) })
+
+    expect(screen.queryByRole('dialog', { name: '确认安装 Skill' })).not.toBeInTheDocument()
+    expect(screen.getByText('Skill 已安装到当前 Agent')).toBeInTheDocument()
+    expect(refresh).toHaveBeenCalledTimes(1)
+    await act(async () => { rejectRefresh(failure) })
+
+    expect(await screen.findByText(/Skill 操作已完成，列表刷新失败/)).toHaveTextContent(failure.message)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    expect(execute).toHaveBeenCalledTimes(1)
   })
 
   it('discards a late Agent Skill preview after the selection and mode change', async () => {
@@ -5565,26 +5605,29 @@ describe('Skill detail slider + agent page render without crashing', () => {
     }
     vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValue(preview)
     vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValue(preview)
-    let resolveInventory!: (value: UnmanagedItemDto[]) => void
-    const inventory = new Promise<UnmanagedItemDto[]>((resolve) => { resolveInventory = resolve })
-    const listUnmanaged = vi.spyOn(skillApiV2, 'listUnmanaged').mockReturnValue(inventory)
+    let resolveInventory!: (value: AgentSkillViewSnapshot) => void
+    const inventory = new Promise<AgentSkillViewSnapshot>((resolve) => { resolveInventory = resolve })
+    const refresh = vi.mocked(skillApiV2.refreshAgentSkillView).mockReturnValueOnce(inventory)
     const initialInventory = useSkillStoreV2.getState().unmanaged
-    const loadAgentDetail = vi.mocked(useSkillStoreV2.getState().loadAgentDetail)
-    loadAgentDetail.mockClear()
+    const applySnapshot = vi.spyOn(useSkillStoreV2.getState(), 'applyAgentSkillViewSnapshot')
     fireEvent.click(dialog.getByRole('checkbox', { name: '选择 First skill' }))
     fireEvent.click(dialog.getByRole('button', { name: '添加 1 个 Skill' }))
     fireEvent.click(await screen.findByRole('button', { name: '执行分发' }))
-    await waitFor(() => expect(listUnmanaged).toHaveBeenCalled())
+    await waitFor(() => expect(refresh).toHaveBeenCalledWith('claude-code'))
 
     await act(async () => {
       const { selectEnvironment } = useRuntimeEnvironmentStore.getState()
       selectEnvironment('other-machine')
       selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
-      resolveInventory([])
+      resolveInventory({
+        agentDetail: { ...agentDetail, displayName: 'Stale Agent detail' },
+        overview: makeOverview(),
+        unmanaged: [],
+      })
     })
 
     expect(useSkillStoreV2.getState().unmanaged).toEqual(initialInventory)
-    expect(loadAgentDetail).not.toHaveBeenCalled()
+    expect(applySnapshot).not.toHaveBeenCalled()
   })
 
   it('hides pack controls and center-library install action on unmanaged skills', async () => {
@@ -5725,6 +5768,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     const listUnmanaged = vi.spyOn(skillApiV2, 'listUnmanaged')
     const loadAgentDetail = vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue(undefined)
     const loadOverview = vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue(undefined)
+    loadAgentDetail.mockClear()
     loadOverview.mockClear()
 
     const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
