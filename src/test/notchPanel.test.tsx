@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Profiler } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +7,9 @@ import { OverlayCard } from '../components/overlay/OverlayCard'
 import { useConfigStore } from '../stores/configStore'
 import { answerDisplayedPermission, useSessionStore } from '../stores/sessionStore'
 import { useThemeStore } from '../stores/themeStore'
-import type { ChatHistorySlice } from '../services/tauriApi'
+import { mapParsedMessages, useConversationUpdates } from '../hooks/useTauri'
+import type { ChatHistorySlice, ParsedMessage } from '../services/tauriApi'
+import type { EventCallback } from '@tauri-apps/api/event'
 import type { OverlayItem, SessionState } from '../types/agent'
 import { MATCH_NOTCH_HEIGHT } from '../utils/islandLayout'
 import { isApplePlatform } from '../utils/platform'
@@ -1183,6 +1185,53 @@ describe('NotchPanel island shell', () => {
     expect(screen.getByText('Reply from the live watcher')).toBeInTheDocument()
     expect(screen.queryByText('Older disk snapshot')).not.toBeInTheDocument()
     expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps same-time replies and updates existing tools in a bounded live transcript', async () => {
+    const timestamp = '2026-11-01T00:00:00Z'
+    const prompt: ParsedMessage = { id: 'prompt', role: 'user', timestamp, blocks: [{ type: 'text', text: 'Check the file' }] }
+    const tool: ParsedMessage = {
+      id: 'tool', role: 'assistant', timestamp, blocks: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }],
+    }
+    const result: ParsedMessage = {
+      id: 'result', role: 'user', timestamp,
+      blocks: [{ type: 'tool_result', toolUseId: 'read', content: 'Missing file', isError: true }],
+    }
+    const reply: ParsedMessage = {
+      id: 'reply', role: 'assistant', timestamp, blocks: [{ type: 'text', text: 'The file is missing' }],
+    }
+    const allMessages = [prompt, tool, result, reply]
+    const update = {
+      sessionId: 's1',
+      history: { messages: allMessages, hasMore: true, totalCount: 612, firstMessageId: 'prompt', transcriptPath: null },
+    }
+    const pendingRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(pendingRead.promise)
+    tauriMocks.isTauri.mockReturnValue(true)
+    renderHook(() => useConversationUpdates())
+    await waitFor(() => expect(tauriMocks.listen).toHaveBeenCalledWith('conversation-update', expect.any(Function)))
+    const emit = tauriMocks.listen.mock.calls.find(([name]) => name === 'conversation-update')?.[1] as EventCallback<typeof update>
+    tauriMocks.isTauri.mockReturnValue(false)
+    mountIsland(null, {
+      chatHistory: [
+        { role: 'user', content: 'An old parsed prompt', timestamp: Date.parse(timestamp) },
+        ...mapParsedMessages([prompt, tool]),
+        { role: 'user', content: 'An unsynced follow-up', timestamp: Date.parse(timestamp) + 1, optimistic: true },
+      ],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    act(() => emit({ event: 'conversation-update', id: 1, payload: update }))
+
+    expect(await screen.findByText('The file is missing')).toBeInTheDocument()
+    expect(screen.getByText('An unsynced follow-up')).toBeInTheDocument()
+    expect(screen.queryByText('An old parsed prompt')).not.toBeInTheDocument()
+    const readTool = useSessionStore.getState().sessions.s1.chatHistory.find((message) => message.role === 'assistant')
+    expect(readTool?.toolCalls).toMatchObject([{ toolUseId: 'read', status: 'error', result: 'Missing file' }])
+    act(() => emit({ event: 'conversation-update', id: 2, payload: update }))
+    await act(async () => { pendingRead.resolve(assistantHistory('Earlier disk snapshot')) })
+    expect(screen.getAllByText('The file is missing')).toHaveLength(1)
+    expect(screen.queryByText('Earlier disk snapshot')).not.toBeInTheDocument()
   })
 
   it('discards a late detail read after Escape or a keyboard session switch', async () => {

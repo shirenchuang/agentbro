@@ -10,8 +10,9 @@ use crate::energy::{self, EnergyMode};
 use crate::hook_endpoint;
 use crate::hooks::conversation_parser::{
     all_projects_dirs, discover_antigravity_session_file, discover_codex_session_file,
-    discover_session_file_in_dirs, extract_subagents_from_transcript, ChatRole, MessageBlock,
-    ParsedMessage, TranscriptSubagentInfo,
+    discover_session_file_in_dirs, extract_subagents_from_transcript, select_chat_history_tail,
+    ChatHistorySlice, ChatRole, MessageBlock, ParsedMessage, TranscriptSubagentInfo,
+    ISLAND_DIALOG_MINIMUM, ISLAND_HISTORY_LIMIT,
 };
 use crate::hooks::diagnostics::DiagnosticRingBuffer;
 use crate::hooks::file_watcher::ConversationWatcher;
@@ -5706,20 +5707,7 @@ pub async fn get_chat_history(
         .map(|history| history.messages)
 }
 
-/// Paginated slice of a session's chat history.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatHistorySlice {
-    pub messages: Vec<ParsedMessage>,
-    pub has_more: bool,
-    pub first_message_id: Option<String>,
-    pub total_count: usize,
-    pub transcript_path: Option<String>,
-}
-
-const DEFAULT_TAIL_LIMIT: usize = 50;
 const MAX_TAIL_LIMIT: usize = 500;
-const MAX_CONVERSATION_MINIMUM: usize = 10;
 
 #[tauri::command]
 pub async fn get_chat_history_tail(
@@ -5729,10 +5717,12 @@ pub async fn get_chat_history_tail(
     before_id: Option<String>,
     min_conversation_messages: Option<usize>,
 ) -> Result<ChatHistorySlice, String> {
-    let limit = limit.unwrap_or(DEFAULT_TAIL_LIMIT).clamp(1, MAX_TAIL_LIMIT);
+    let limit = limit
+        .unwrap_or(ISLAND_HISTORY_LIMIT)
+        .clamp(1, MAX_TAIL_LIMIT);
     let minimum = min_conversation_messages
         .unwrap_or(0)
-        .min(MAX_CONVERSATION_MINIMUM);
+        .min(ISLAND_DIALOG_MINIMUM);
     let history = parse_session_messages_for_command(&state, &session_id, minimum > 0).await?;
     let messages = &history.messages;
     let total_count = messages.len();
@@ -5755,50 +5745,6 @@ pub async fn get_chat_history_tail(
             .transcript_path
             .map(|path| path.to_string_lossy().into_owned()),
     })
-}
-
-fn select_chat_history_tail(
-    messages: &[ParsedMessage],
-    limit: usize,
-    minimum: usize,
-) -> (usize, Vec<ParsedMessage>) {
-    let start = messages.len().saturating_sub(limit);
-    let mut earlier = Vec::new();
-    if minimum > 0 && start > 0 {
-        let mut count = 0;
-        let mut newer_role = None;
-        for (index, message) in messages.iter().enumerate().rev() {
-            if count >= minimum {
-                break;
-            }
-            let has_dialog = message.blocks.iter().any(|block| match block {
-                MessageBlock::Text { text } => !text.trim().is_empty(),
-                MessageBlock::Image { source } => !source.is_empty(),
-                _ => false,
-            });
-            if !has_dialog {
-                continue;
-            }
-            // The Island folds consecutive assistant records into one bubble.
-            let starts_bubble = message.role == ChatRole::User || newer_role != Some(&message.role);
-            newer_role = Some(&message.role);
-            if starts_bubble {
-                count += 1;
-                if index < start {
-                    earlier.push((index, message));
-                }
-            }
-        }
-    }
-    let first_index = earlier.last().map_or(start, |(index, _)| *index);
-    let slice = earlier
-        .into_iter()
-        .rev()
-        .map(|(_, message)| message)
-        .chain(&messages[start..])
-        .cloned()
-        .collect();
-    (first_index, slice)
 }
 
 struct SessionMessagesResult {

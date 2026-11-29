@@ -55,6 +55,69 @@ pub struct ParsedMessage {
     pub blocks: Vec<MessageBlock>,
 }
 
+impl ParsedMessage {
+    fn has_dialog(&self) -> bool {
+        self.blocks.iter().any(|block| match block {
+            MessageBlock::Text { text } => !text.trim().is_empty(),
+            MessageBlock::Image { source } => !source.is_empty(),
+            _ => false,
+        })
+    }
+}
+
+pub(crate) const ISLAND_HISTORY_LIMIT: usize = 50;
+pub(crate) const ISLAND_DIALOG_MINIMUM: usize = 10;
+
+/// Paginated slice of a session's chat history.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatHistorySlice {
+    pub messages: Vec<ParsedMessage>,
+    pub has_more: bool,
+    pub first_message_id: Option<String>,
+    pub total_count: usize,
+    pub transcript_path: Option<String>,
+}
+
+pub(crate) fn select_chat_history_tail(
+    messages: &[ParsedMessage],
+    limit: usize,
+    minimum: usize,
+) -> (usize, Vec<ParsedMessage>) {
+    let start = messages.len().saturating_sub(limit);
+    let mut earlier = Vec::new();
+    if minimum > 0 && start > 0 {
+        let mut count = 0;
+        let mut newer_role = None;
+        for (index, message) in messages.iter().enumerate().rev() {
+            if count >= minimum {
+                break;
+            }
+            if !message.has_dialog() {
+                continue;
+            }
+            // The Island folds consecutive assistant records into one bubble.
+            let starts_bubble = message.role == ChatRole::User || newer_role != Some(&message.role);
+            newer_role = Some(&message.role);
+            if starts_bubble {
+                count += 1;
+                if index < start {
+                    earlier.push((index, message));
+                }
+            }
+        }
+    }
+    let first_index = earlier.last().map_or(start, |(index, _)| *index);
+    let slice = earlier
+        .into_iter()
+        .rev()
+        .map(|(_, message)| message)
+        .chain(&messages[start..])
+        .cloned()
+        .collect();
+    (first_index, slice)
+}
+
 /// Result of an incremental parse
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +137,24 @@ pub struct IncrementalParseResult {
     /// evicted to keep memory bounded.
     #[serde(default)]
     pub truncated: bool,
+    #[serde(skip)]
+    earlier_dialog: Vec<ParsedMessage>,
+}
+
+impl IncrementalParseResult {
+    pub fn into_island_history(self, transcript_path: &Path) -> ChatHistorySlice {
+        let mut retained = self.earlier_dialog;
+        retained.extend(self.all_messages);
+        let (first_index, messages) =
+            select_chat_history_tail(&retained, ISLAND_HISTORY_LIMIT, ISLAND_DIALOG_MINIMUM);
+        ChatHistorySlice {
+            first_message_id: messages.first().map(|message| message.id.clone()),
+            has_more: first_index > 0 || retained.len() < self.total_count,
+            messages,
+            total_count: self.total_count,
+            transcript_path: Some(transcript_path.to_string_lossy().into_owned()),
+        }
+    }
 }
 
 /// Cache TTL metadata inferred from the latest main-agent assistant JSONL entry.
@@ -147,6 +228,7 @@ pub struct ConversationParser {
     file_path: PathBuf,
     last_offset: u64,
     messages: Vec<ParsedMessage>,
+    earlier_dialog: Vec<ParsedMessage>,
     /// Count of messages ever parsed (including any evicted from `messages`).
     total_parsed: usize,
     seen_tool_ids: HashSet<String>,
@@ -159,6 +241,7 @@ impl ConversationParser {
             file_path,
             last_offset: 0,
             messages: Vec::new(),
+            earlier_dialog: Vec::new(),
             total_parsed: 0,
             seen_tool_ids: HashSet::new(),
         }
@@ -191,7 +274,11 @@ impl ConversationParser {
         let file = match File::open(&self.file_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(self.build_result(vec![], false, self.last_offset, 0));
+                let clear_detected = self.last_offset > 0;
+                if clear_detected {
+                    self.reset();
+                }
+                return Ok(self.build_result(vec![], clear_detected, self.last_offset, 0));
             }
             Err(e) => return Err(e),
         };
@@ -199,23 +286,20 @@ impl ConversationParser {
         let file_size = file.metadata()?.len();
 
         // If file shrank (e.g. was recreated), reset state
-        if file_size < self.last_offset {
-            self.last_offset = 0;
-            self.messages.clear();
-            self.total_parsed = 0;
-            self.seen_tool_ids.clear();
+        let mut clear_detected = file_size < self.last_offset;
+        if clear_detected {
+            self.reset();
         }
 
         // Nothing new
         if file_size == self.last_offset {
-            return Ok(self.build_result(vec![], false, self.last_offset, 0));
+            return Ok(self.build_result(vec![], clear_detected, self.last_offset, 0));
         }
 
         let mut reader = BufReader::new(file);
         reader.seek(SeekFrom::Start(self.last_offset))?;
 
         let mut new_messages = Vec::new();
-        let mut clear_detected = false;
         let mut lines_read: usize = 0;
 
         let mut line_buf = String::new();
@@ -234,9 +318,7 @@ impl ConversationParser {
 
             // Detect /clear command
             if line.contains("<command-name>/clear</command-name>") {
-                self.messages.clear();
-                self.total_parsed = 0;
-                self.seen_tool_ids.clear();
+                self.reset();
                 clear_detected = true;
                 new_messages.clear();
                 continue;
@@ -271,11 +353,27 @@ impl ConversationParser {
     /// oldest entries if we are already at `MAX_RETAINED_MESSAGES`.
     fn push_message(&mut self, msg: ParsedMessage) {
         self.total_parsed = self.total_parsed.saturating_add(1);
-        if self.messages.len() >= MAX_RETAINED_MESSAGES {
-            let drop_count = self.messages.len() + 1 - MAX_RETAINED_MESSAGES;
-            self.messages.drain(0..drop_count);
+        if self.messages.len() == MAX_RETAINED_MESSAGES {
+            let evicted = self.messages.remove(0);
+            self.retain_earlier_dialog(&evicted);
         }
         self.messages.push(msg);
+    }
+
+    fn retain_earlier_dialog(&mut self, message: &ParsedMessage) {
+        if !message.has_dialog() {
+            return;
+        }
+        if let Some(previous) = self.earlier_dialog.last_mut() {
+            if previous.role == ChatRole::Assistant && message.role == ChatRole::Assistant {
+                *previous = message.clone();
+                return;
+            }
+        }
+        if self.earlier_dialog.len() == ISLAND_DIALOG_MINIMUM {
+            self.earlier_dialog.remove(0);
+        }
+        self.earlier_dialog.push(message.clone());
     }
 
     /// Keep `seen_tool_ids` bounded. We trade a vanishing chance of
@@ -303,6 +401,7 @@ impl ConversationParser {
             lines_read,
             total_count: self.total_parsed,
             truncated: self.total_parsed > self.messages.len(),
+            earlier_dialog: self.earlier_dialog.clone(),
         }
     }
 
@@ -313,10 +412,7 @@ impl ConversationParser {
     /// complete history. Internal state is left primed with only the tail,
     /// so subsequent `parse_incremental` calls stay bounded.
     pub fn parse_full(&mut self) -> Result<Vec<ParsedMessage>, std::io::Error> {
-        self.last_offset = 0;
-        self.messages.clear();
-        self.total_parsed = 0;
-        self.seen_tool_ids.clear();
+        self.reset();
 
         let file = match File::open(&self.file_path) {
             Ok(f) => f,
@@ -362,6 +458,9 @@ impl ConversationParser {
         self.last_offset = file_size;
         self.total_parsed = all.len();
         let tail_start = all.len().saturating_sub(MAX_RETAINED_MESSAGES);
+        for message in &all[..tail_start] {
+            self.retain_earlier_dialog(message);
+        }
         self.messages = all[tail_start..].to_vec();
         self.compact_seen_tool_ids();
 
@@ -372,6 +471,7 @@ impl ConversationParser {
     pub fn reset(&mut self) {
         self.last_offset = 0;
         self.messages.clear();
+        self.earlier_dialog.clear();
         self.total_parsed = 0;
         self.seen_tool_ids.clear();
     }
@@ -3044,6 +3144,93 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_island_history_matches_detail_after_retention_and_resets() {
+        use std::io::Write;
+
+        let mut initial = String::new();
+        for index in 0..15 {
+            for (part, role) in ["user", "assistant", "assistant"].into_iter().enumerate() {
+                initial.push_str(&format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": role, "uuid": format!("dialog-{index}-{part}"),
+                        "message": {"role": role, "content": [{"type": "text", "text": "dialog"}]}
+                    })
+                ));
+            }
+        }
+        for index in 0..=MAX_RETAINED_MESSAGES {
+            initial.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant", "uuid": format!("tool-{index}"),
+                    "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": format!("read-{index}"), "name": "Read", "input": {}}
+                    ]}
+                })
+            ));
+        }
+        let path = write_temp_jsonl("live-island-history", &initial);
+        let mut parser = ConversationParser::new(path.clone());
+        let _ = parser.parse_incremental().unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            writer,
+            r#"{{"type":"assistant","uuid":"fresh-answer","message":{{"role":"assistant","content":"article"}}}}"#
+        )
+        .unwrap();
+        drop(writer);
+
+        let live = parser
+            .parse_incremental()
+            .unwrap()
+            .into_island_history(&path);
+        let full = ConversationParser::new(path.clone()).parse_full().unwrap();
+        let (_, detail) =
+            select_chat_history_tail(&full, ISLAND_HISTORY_LIMIT, ISLAND_DIALOG_MINIMUM);
+        assert!(live.has_more);
+        assert_eq!(live.total_count, full.len());
+        assert_eq!(
+            live.messages
+                .iter()
+                .map(|message| &message.id)
+                .collect::<Vec<_>>(),
+            detail.iter().map(|message| &message.id).collect::<Vec<_>>()
+        );
+        assert_eq!(live.messages.last().unwrap().id, "fresh-answer");
+
+        std::fs::write(&path, "").unwrap();
+        let reset = parser.parse_incremental().unwrap();
+        assert!(reset.clear_detected);
+        let cleared = reset.into_island_history(&path);
+        assert_eq!(cleared.total_count, 0);
+        assert!(cleared.messages.is_empty());
+        assert!(!cleared.has_more);
+
+        std::fs::write(&path, initial).unwrap();
+        assert!(parser.parse_incremental().unwrap().truncated);
+        std::fs::remove_file(&path).unwrap();
+        let missing = parser.parse_incremental().unwrap();
+        assert!(missing.clear_detected);
+        assert!(missing.into_island_history(&path).messages.is_empty());
+        std::fs::write(
+            &path,
+            r#"{"type":"assistant","uuid":"recreated","message":{"role":"assistant","content":"fresh transcript"}}"#,
+        )
+        .unwrap();
+        let recreated = parser
+            .parse_incremental()
+            .unwrap()
+            .into_island_history(&path);
+        assert_eq!(recreated.total_count, 1);
+        assert_eq!(recreated.messages[0].id, "recreated");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

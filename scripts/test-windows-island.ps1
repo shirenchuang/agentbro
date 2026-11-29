@@ -721,6 +721,85 @@ function Open-HookFixture([hashtable]$Event) {
     }
 }
 
+function Test-InstalledLiveTranscript([Windows.Automation.AutomationElement]$Island, [IntPtr]$Handle) {
+    $session = "live-transcript-$([Guid]::NewGuid())"
+    $project = 'Live transcript fixture'
+    $directory = Join-Path (Split-Path -Parent $Workspace) $project
+    $null = New-Item -ItemType Directory -Path $directory
+    $path = Join-Path $env:CLAUDE_CONFIG_DIR "projects\$session.jsonl"
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    $message = {
+        param($Role, $Id, $Text)
+        @{
+            type = $Role
+            uuid = $Id
+            timestamp = $timestamp
+            message = @{ role = $Role; content = $Text }
+        } | ConvertTo-Json -Depth 8 -Compress
+    }
+    $hook = {
+        param($Event)
+        $fixture = Open-HookFixture @{
+            agent = 'claude-code'
+            event = $Event
+            session_id = $session
+            cwd = $directory
+            prompt = $project
+        }
+        try {
+            if (-not $fixture.Reply.Wait(5000)) { throw "The transcript fixture $Event Hook did not finish" }
+            $null = $fixture.Reply.GetAwaiter().GetResult()
+        } finally {
+            $fixture.Connection.Dispose()
+        }
+    }
+    try {
+        & $hook 'UserPromptSubmit'
+        $back = Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
+        if ($back) { Click-IslandElement $back 'return to the Island session list' }
+        $desktop = [Windows.Automation.AutomationElement]::RootElement.Current.BoundingRectangle
+        if (-not [AgentBroSmokeInput]::SetCursorPos([int]$desktop.Left + 24, [int]$desktop.Bottom - 48)) {
+            throw 'Could not move the cursor away from the Island before opening the transcript'
+        }
+        Start-Sleep -Milliseconds 350
+        Move-ToIslandHoverPoint $Handle $Island
+        Click-IslandElement $null 'open the live transcript session' -CenterAfterLayout -FindElement {
+            $visible = Find-VisibleIsland
+            if ($visible) {
+                Find-IslandSessionOpener (Find-IslandSessionGroup $visible.Element { param($Name) $Name.Contains($project) })
+            }
+        }
+        $null = Wait-IslandValue 'the open live transcript detail' {
+            Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
+        }
+        $timestamp = [DateTimeOffset]::UtcNow.ToString('o')
+        $prefix = @(
+            for ($i = 0; $i -le 500; $i++) {
+                & $message 'assistant' "old-$i" "Earlier assistant record $i"
+            }
+            & $message 'user' 'first-prompt' $project
+            & $message 'assistant' 'first-reply' 'Initial bounded reply'
+        )
+        [IO.File]::WriteAllLines($path, [string[]]$prefix, $encoding)
+        $null = Wait-IslandValue 'the initial transcript reply in the visible Island' {
+            Test-IslandVisibleText $Island 'Initial bounded reply'
+        }
+        $next = @(
+            & $message 'user' 'next-prompt' 'A follow-up from the transcript'
+            & $message 'assistant' 'next-reply' 'Fresh reply at the same timestamp'
+        )
+        Start-Sleep -Milliseconds 1100
+        [IO.File]::AppendAllLines($path, [string[]]$next, $encoding)
+        $null = Wait-IslandValue 'the appended same-time reply in the visible Island' {
+            Test-IslandVisibleText $Island 'Fresh reply at the same timestamp'
+        }
+        Write-Output 'The installed Island displayed a same-time reply appended after the transcript retention limit.'
+    } finally {
+        & $hook 'SessionEnd'
+        Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    }
+}
+
 function Open-GlobalPermissionFixture([string]$Label, [string]$TargetSession) {
     $command = "echo AgentBro global shortcut $Label"
     $fixture = Open-HookFixture @{
@@ -1362,6 +1441,7 @@ try {
     }
     Test-InstalledPlanReview $island -Disconnect
     Test-InstalledPlanReview $island
+    Test-InstalledLiveTranscript $island $islandWindow.Handle
     if ($PackImportPath -or $PinnedPackImportPath -or $PackManifestLink -or $DiagnosticsExportPath -or $VerifyAgentPackageConsole -or $VerifyRegisteredAgentApp -or $VerifyGlobalShortcuts) {
         . (Join-Path $PSScriptRoot 'test-windows-pack-manifest.ps1')
     }

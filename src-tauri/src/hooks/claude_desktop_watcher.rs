@@ -189,9 +189,6 @@ fn poll_sessions(state: &mut WatchState, session_store: &SessionStore, app_handl
         }
 
         if current_size < session.file_size {
-            if let Some(parser) = state.parsers.get_mut(&local_session_id) {
-                parser.reset();
-            }
             session.result_scan_offset = 0;
         }
 
@@ -212,7 +209,12 @@ fn poll_sessions(state: &mut WatchState, session_store: &SessionStore, app_handl
 
         if let Some(result) = parsed {
             apply_parse_result(session_store, &session.cli_session_id, &result);
-            emit_conversation_update(app_handle, &session.cli_session_id, result);
+            emit_conversation_update(
+                app_handle,
+                &session.cli_session_id,
+                &session.audit_path,
+                result,
+            );
         }
 
         if let Some(result) = completed {
@@ -254,6 +256,7 @@ fn apply_parse_result(
 fn emit_conversation_update(
     app_handle: &AppHandle,
     session_id: &str,
+    transcript_path: &Path,
     result: IncrementalParseResult,
 ) {
     if result.new_messages.is_empty() && !result.clear_detected {
@@ -262,7 +265,7 @@ fn emit_conversation_update(
 
     let payload = ConversationUpdatePayload {
         session_id: session_id.to_string(),
-        result,
+        history: result.into_island_history(transcript_path),
     };
     if let Err(err) = app_handle.emit(CONVERSATION_UPDATE_EVENT, &payload) {
         log::debug!(
