@@ -8,6 +8,7 @@ interface SwitchState {
   prompts: SwitchPrompt[]
   presets: ProviderPreset[]
   loading: boolean
+  promptsLoading: boolean
   error: string | null
   ccSwitchDetected: boolean | null
   importPreview: ImportPreview | null
@@ -17,19 +18,19 @@ interface SwitchState {
 
 interface SwitchActions {
   setActiveAppType: (appType: SwitchAppType) => void
-  loadProviders: () => Promise<void>
-  createProvider: (provider: SwitchProvider) => Promise<void>
-  updateProvider: (provider: SwitchProvider) => Promise<void>
-  deleteProvider: (id: string) => Promise<void>
-  duplicateProvider: (id: string) => Promise<void>
-  setCurrent: (id: string) => Promise<void>
+  loadProviders: (appType?: SwitchAppType) => Promise<void>
+  createProvider: (provider: SwitchProvider) => Promise<boolean>
+  updateProvider: (provider: SwitchProvider) => Promise<boolean>
+  deleteProvider: (appType: SwitchAppType, id: string) => Promise<void>
+  duplicateProvider: (appType: SwitchAppType, id: string) => Promise<void>
+  setCurrent: (appType: SwitchAppType, id: string) => Promise<void>
   // Prompts
-  loadPrompts: () => Promise<void>
-  createPrompt: (prompt: SwitchPrompt) => Promise<void>
-  updatePrompt: (prompt: SwitchPrompt) => Promise<void>
-  deletePrompt: (id: string) => Promise<void>
-  togglePrompt: (id: string) => Promise<void>
-  applyPrompts: () => Promise<void>
+  loadPrompts: (appType?: SwitchAppType) => Promise<void>
+  createPrompt: (prompt: SwitchPrompt) => Promise<boolean>
+  updatePrompt: (prompt: SwitchPrompt) => Promise<boolean>
+  deletePrompt: (appType: SwitchAppType, id: string) => Promise<void>
+  togglePrompt: (appType: SwitchAppType, id: string) => Promise<void>
+  applyPrompts: (appType: SwitchAppType) => Promise<void>
   // Presets
   loadPresets: () => Promise<void>
   // Import
@@ -40,194 +41,182 @@ interface SwitchActions {
   clearError: () => void
 }
 
-export const useSwitchStore = create<SwitchState & SwitchActions>((set, get) => ({
-  activeAppType: 'claude',
-  providers: [],
-  prompts: [],
-  presets: [],
-  loading: false,
-  error: null,
-  ccSwitchDetected: null,
-  importPreview: null,
-  importResult: null,
-  importing: false,
+export const useSwitchStore = create<SwitchState & SwitchActions>((set, get) => {
+  let tabRevision = 0
+  let providerRequest = 0
+  let promptRequest = 0
 
-  async clearAllData() {
+  const isCurrentTab = (appType: SwitchAppType, revision: number) =>
+    appType === get().activeAppType && revision === tabRevision
+
+  async function runTabAction(
+    appType: SwitchAppType,
+    action: () => Promise<unknown>,
+    failure: string,
+    refresh?: (appType: SwitchAppType) => Promise<void>,
+  ): Promise<boolean> {
+    const revision = tabRevision
     try {
-      await switchApi.clearAllData()
-      set({ providers: [], prompts: [], error: null })
-      get().loadProviders()
-      get().loadPrompts()
+      await action()
+      // A successful write still affects this app if the user returned to its tab meanwhile.
+      if (get().activeAppType === appType) void refresh?.(appType)
+      return true
     } catch (e) {
-      set({ error: `清除失败: ${e}` })
+      if (isCurrentTab(appType, revision)) set({ error: `${failure}: ${e}` })
+      return false
     }
-  },
+  }
 
-  clearError() {
-    set({ error: null })
-  },
+  return {
+    activeAppType: 'claude',
+    providers: [],
+    prompts: [],
+    presets: [],
+    loading: false,
+    promptsLoading: false,
+    error: null,
+    ccSwitchDetected: null,
+    importPreview: null,
+    importResult: null,
+    importing: false,
 
-  setActiveAppType(appType) {
-    set({ activeAppType: appType, error: null })
-    get().loadProviders()
-    get().loadPrompts()
-  },
+    async clearAllData() {
+      try {
+        await switchApi.clearAllData()
+        set({ providers: [], prompts: [], error: null })
+        get().loadProviders()
+        get().loadPrompts()
+      } catch (e) {
+        set({ error: `清除失败: ${e}` })
+      }
+    },
 
-  // --- Providers ---
+    clearError() {
+      set({ error: null })
+    },
 
-  async loadProviders() {
-    set({ loading: true, error: null })
-    try {
-      const providers = await switchApi.listProviders(get().activeAppType)
-      set({ providers, loading: false })
-    } catch (e) {
-      set({ loading: false, error: `Failed to load providers: ${e}` })
-    }
-  },
+    setActiveAppType(appType) {
+      if (appType === get().activeAppType) return
+      tabRevision += 1
+      set({ activeAppType: appType, providers: [], prompts: [], loading: false, promptsLoading: false, error: null })
+    },
 
-  async createProvider(provider) {
-    try {
-      await switchApi.createProvider(provider)
-      get().loadProviders()
-    } catch (e) {
-      set({ error: `Failed to create provider: ${e}` })
-      throw e
-    }
-  },
+    // --- Providers ---
 
-  async updateProvider(provider) {
-    try {
-      await switchApi.updateProvider(provider)
-      get().loadProviders()
-    } catch (e) {
-      set({ error: `Failed to update provider: ${e}` })
-      throw e
-    }
-  },
+    async loadProviders(appType = get().activeAppType) {
+      const revision = tabRevision
+      if (!isCurrentTab(appType, revision)) return
+      const request = ++providerRequest
+      set({ loading: true, error: null })
+      try {
+        const providers = await switchApi.listProviders(appType)
+        if (request === providerRequest && isCurrentTab(appType, revision)) set({ providers, loading: false })
+      } catch (e) {
+        if (request === providerRequest && isCurrentTab(appType, revision)) {
+          set({ loading: false, error: `Failed to load providers: ${e}` })
+        }
+      }
+    },
 
-  async deleteProvider(id) {
-    try {
-      await switchApi.deleteProvider(get().activeAppType, id)
-      get().loadProviders()
-    } catch (e) {
-      set({ error: `Failed to delete provider: ${e}` })
-    }
-  },
+    createProvider(provider) {
+      return runTabAction(provider.app_type, () => switchApi.createProvider(provider), 'Failed to create provider', get().loadProviders)
+    },
 
-  async duplicateProvider(id) {
-    try {
-      await switchApi.duplicateProvider(get().activeAppType, id)
-      get().loadProviders()
-    } catch (e) {
-      set({ error: `Failed to duplicate provider: ${e}` })
-    }
-  },
+    updateProvider(provider) {
+      return runTabAction(provider.app_type, () => switchApi.updateProvider(provider), 'Failed to update provider', get().loadProviders)
+    },
 
-  async setCurrent(id) {
-    try {
-      await switchApi.setCurrent(get().activeAppType, id)
-      get().loadProviders()
-    } catch (e) {
-      set({ error: `Failed to set current provider: ${e}` })
-    }
-  },
+    async deleteProvider(appType, id) {
+      await runTabAction(appType, () => switchApi.deleteProvider(appType, id), 'Failed to delete provider', get().loadProviders)
+    },
 
-  // --- Prompts ---
+    async duplicateProvider(appType, id) {
+      await runTabAction(appType, () => switchApi.duplicateProvider(appType, id), 'Failed to duplicate provider', get().loadProviders)
+    },
 
-  async loadPrompts() {
-    try {
-      const prompts = await switchApi.listPrompts(get().activeAppType)
-      set({ prompts })
-    } catch (e) {
-      set({ error: `Failed to load prompts: ${e}` })
-    }
-  },
+    async setCurrent(appType, id) {
+      await runTabAction(appType, () => switchApi.setCurrent(appType, id), 'Failed to set current provider', get().loadProviders)
+    },
 
-  async createPrompt(prompt) {
-    try {
-      await switchApi.createPrompt(prompt)
-      get().loadPrompts()
-    } catch (e) {
-      set({ error: `Failed to create prompt: ${e}` })
-      throw e
-    }
-  },
+    // --- Prompts ---
 
-  async updatePrompt(prompt) {
-    try {
-      await switchApi.updatePrompt(prompt)
-      get().loadPrompts()
-    } catch (e) {
-      set({ error: `Failed to update prompt: ${e}` })
-      throw e
-    }
-  },
+    async loadPrompts(appType = get().activeAppType) {
+      const revision = tabRevision
+      if (!isCurrentTab(appType, revision)) return
+      const request = ++promptRequest
+      set({ promptsLoading: true })
+      try {
+        const prompts = await switchApi.listPrompts(appType)
+        if (request === promptRequest && isCurrentTab(appType, revision)) set({ prompts, promptsLoading: false })
+      } catch (e) {
+        if (request === promptRequest && isCurrentTab(appType, revision)) {
+          set({ promptsLoading: false, error: `Failed to load prompts: ${e}` })
+        }
+      }
+    },
 
-  async deletePrompt(id) {
-    try {
-      await switchApi.deletePrompt(id, get().activeAppType)
-      get().loadPrompts()
-    } catch (e) {
-      set({ error: `Failed to delete prompt: ${e}` })
-    }
-  },
+    createPrompt(prompt) {
+      return runTabAction(prompt.app_type, () => switchApi.createPrompt(prompt), 'Failed to create prompt', get().loadPrompts)
+    },
 
-  async togglePrompt(id) {
-    try {
-      await switchApi.togglePrompt(id, get().activeAppType)
-      get().loadPrompts()
-    } catch (e) {
-      set({ error: `Failed to toggle prompt: ${e}` })
-    }
-  },
+    updatePrompt(prompt) {
+      return runTabAction(prompt.app_type, () => switchApi.updatePrompt(prompt), 'Failed to update prompt', get().loadPrompts)
+    },
 
-  async applyPrompts() {
-    try {
-      await switchApi.applyPrompts(get().activeAppType)
-    } catch (e) {
-      set({ error: `Failed to apply prompts: ${e}` })
-    }
-  },
+    async deletePrompt(appType, id) {
+      await runTabAction(appType, () => switchApi.deletePrompt(id, appType), 'Failed to delete prompt', get().loadPrompts)
+    },
 
-  // --- Presets ---
+    async togglePrompt(appType, id) {
+      await runTabAction(appType, () => switchApi.togglePrompt(id, appType), 'Failed to toggle prompt', get().loadPrompts)
+    },
 
-  async loadPresets() {
-    try {
-      const presets = await switchApi.listPresets()
-      set({ presets })
-    } catch (e) {
-      set({ error: `Failed to load presets: ${e}` })
-    }
-  },
+    async applyPrompts(appType) {
+      await runTabAction(appType, () => switchApi.applyPrompts(appType), 'Failed to apply prompts')
+    },
 
-  // --- Import ---
+    // --- Presets ---
 
-  async detectCcSwitch() {
-    try {
-      const detected = await switchApi.detectCcSwitch()
-      set({ ccSwitchDetected: detected })
-    } catch {
-      set({ ccSwitchDetected: false })
-    }
-  },
+    async loadPresets() {
+      const appType = get().activeAppType
+      const revision = tabRevision
+      try {
+        const presets = await switchApi.listPresets()
+        set({ presets })
+      } catch (e) {
+        if (isCurrentTab(appType, revision)) set({ error: `Failed to load presets: ${e}` })
+      }
+    },
 
-  async previewImport() {
-    try {
-      const preview = await switchApi.importCcSwitchPreview()
-      set({ importPreview: preview })
-    } catch (e) {
-      set({ error: `Failed to preview import: ${e}` })
-    }
-  },
+    // --- Import ---
 
-  async runImport() {
-    set({ importing: true, error: null })
-    try {
-      const result = await switchApi.importCcSwitch()
-      set({ importResult: result, importing: false })
-      get().loadProviders()
-    } catch (e) {
-      set({ importing: false, error: `Import failed: ${e}` })
-    }
-  },
-}))
+    async detectCcSwitch() {
+      try {
+        const detected = await switchApi.detectCcSwitch()
+        set({ ccSwitchDetected: detected })
+      } catch {
+        set({ ccSwitchDetected: false })
+      }
+    },
+
+    async previewImport() {
+      try {
+        const preview = await switchApi.importCcSwitchPreview()
+        set({ importPreview: preview })
+      } catch (e) {
+        set({ error: `Failed to preview import: ${e}` })
+      }
+    },
+
+    async runImport() {
+      set({ importing: true, error: null })
+      try {
+        const result = await switchApi.importCcSwitch()
+        set({ importResult: result, importing: false })
+        get().loadProviders()
+      } catch (e) {
+        set({ importing: false, error: `Import failed: ${e}` })
+      }
+    },
+  }
+})

@@ -4,7 +4,7 @@ export type SwitchAppType = 'claude' | 'codex' | 'gemini' | 'opencode' | 'hermes
 
 export interface SwitchProvider {
   id: string
-  app_type: string
+  app_type: SwitchAppType
   name: string
   settings_config: Record<string, unknown>
   website_url?: string | null
@@ -21,7 +21,7 @@ export interface SwitchProvider {
 
 export interface SwitchPrompt {
   id: string
-  app_type: string
+  app_type: SwitchAppType
   name: string
   content: string
   description?: string | null

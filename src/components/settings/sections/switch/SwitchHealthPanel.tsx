@@ -1,55 +1,62 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSwitchStore } from '../../../../stores/switchStore'
-import type { ProviderHealthInfo, SpeedTestResult } from '../../../../services/switchApi'
+import type { ProviderHealthInfo, SpeedTestResult, SwitchAppType } from '../../../../services/switchApi'
 import { switchApi } from '../../../../services/switchApi'
 
 const MAX_LATENCY = 3000
 
-export function SwitchHealthPanel() {
-  const { activeAppType } = useSwitchStore()
+export function SwitchHealthPanel({ appType }: { appType: SwitchAppType }) {
   const [providers, setProviders] = useState<ProviderHealthInfo[]>([])
   const [results, setResults] = useState<Record<string, SpeedTestResult>>({})
   const [testing, setTesting] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [tested, setTested] = useState(0)
   const [total, setTotal] = useState(0)
 
+  const lifetime = useRef<AbortController | null>(null)
   useEffect(() => {
-    let cancelled = false
-    const id = window.setTimeout(() => {
-      setLoading(true)
-      switchApi
-        .getProviderHealth(activeAppType)
-        .then((nextProviders) => {
-          if (!cancelled) setProviders(nextProviders)
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false)
-        })
-    }, 0)
+    const controller = new AbortController()
+    lifetime.current = controller
+    void switchApi.getProviderHealth(appType)
+      .then((nextProviders) => {
+        if (!controller.signal.aborted) setProviders(nextProviders)
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(`加载健康检测失败: ${e}`)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [appType])
 
-    return () => {
-      cancelled = true
-      window.clearTimeout(id)
-    }
-  }, [activeAppType])
+  const stillVisible = (signal: AbortSignal) =>
+    !signal.aborted && useSwitchStore.getState().activeAppType === appType
 
   const runTest = async (providerId: string) => {
+    const signal = lifetime.current?.signal
+    if (!signal || !stillVisible(signal)) return
     setTesting(providerId)
     try {
-      const result = await switchApi.speedTest(activeAppType, providerId)
-      setResults((prev) => ({ ...prev, [providerId]: result }))
+      const result = await switchApi.speedTest(appType, providerId)
+      if (stillVisible(signal)) setResults((prev) => ({ ...prev, [providerId]: result }))
     } catch {
-      // silent
+      // The speed test API reports provider errors in its result.
+    } finally {
+      if (stillVisible(signal)) setTesting(null)
     }
-    setTesting(null)
   }
 
   const runAll = async () => {
+    const signal = lifetime.current?.signal
+    if (!signal) return
     setTested(0)
     setTotal(providers.length)
     for (const p of providers) {
+      if (!stillVisible(signal)) return
       await runTest(p.provider_id)
+      if (!stillVisible(signal)) return
       setTested((prev) => prev + 1)
     }
     setTotal(0)
@@ -70,16 +77,17 @@ export function SwitchHealthPanel() {
         <button
           type="button"
           className="switch-btn switch-btn--primary"
-          disabled={testing !== null}
+          disabled={loading || testing !== null || total > 0 || providers.length === 0}
           onClick={runAll}
         >
           {total > 0 ? `测试中 (${tested}/${total})` : '全部测试'}
         </button>
       </div>
 
+      {error && <div className="switch-error">{error}</div>}
       {loading && <div className="switch-loading">加载中...</div>}
 
-      {!loading && providers.length === 0 && (
+      {!loading && !error && providers.length === 0 && (
         <div className="switch-empty">当前未配置任何供应商。</div>
       )}
 
@@ -122,7 +130,7 @@ export function SwitchHealthPanel() {
                 <button
                   type="button"
                   className="switch-btn switch-btn--small"
-                  disabled={testing === p.provider_id}
+                  disabled={testing !== null || total > 0}
                   onClick={() => runTest(p.provider_id)}
                 >
                   {testing === p.provider_id ? '测试中...' : '测试'}
