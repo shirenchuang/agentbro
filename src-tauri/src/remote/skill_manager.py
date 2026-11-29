@@ -1306,13 +1306,13 @@ def prepare_shared_target_write(path, center_source, replace_center=False):
     return path
 
 
-def remove_shared_skill_path(path):
+def remove_shared_skill_path(path, remove=remove_path):
     path = shared_skill_mutation_path(path)
     detach_center_symlink_dependents(path)
     path = shared_skill_mutation_path(path)
     if center_symlink_dependents(path):
         raise ValueError("Dependent center Skill links still reference the shared source")
-    remove_path(path)
+    remove(path)
 
 
 def skill_target_scope(agent_id, root):
@@ -2152,9 +2152,9 @@ def takeover_center_agent_skill(agent_id, unmanaged_id, skills, targets):
     return skill_id
 
 
-def remove_agent_skill_path(agent_id, target_id, path):
+def remove_agent_skill_path(agent_id, target_id, path, remove=remove_path):
     if agent_id == SHARED_SKILLS_AGENT_ID:
-        remove_shared_skill_path(path)
+        remove_shared_skill_path(path, remove)
         return
     path = pathlib.Path(path)
     if agent_id == "claude-code":
@@ -2162,7 +2162,7 @@ def remove_agent_skill_path(agent_id, target_id, path):
         if skill_target_scope(agent_id, root) + "::" + path.name != target_id:
             raise ValueError("The Claude Code Skills directory changed. Refresh Agent Skills and try again.")
         path = root / path.name
-    remove_path(path)
+    remove(path)
 
 
 def remove_unmanaged_item(item, requested_agent_id):
@@ -2171,13 +2171,58 @@ def remove_unmanaged_item(item, requested_agent_id):
     remove_agent_skill_path(requested_agent_id, item["id"], item["path"])
 
 
-def remove_target_distribution(target):
-    remove_agent_skill_path(target["agentId"], target["id"], target["targetPath"])
+def remove_target_distribution(target, remove=remove_path):
+    remove_agent_skill_path(target["agentId"], target["id"], target["targetPath"], remove)
     changed = False
     for pack_id in list(STATE["packTargetClaims"]):
         if filter_pack_target_claims(pack_id, lambda target_id: target_id != target["id"]):
             changed = True
     return changed
+
+
+@contextmanager
+def staged_skill_removals():
+    staged = []
+
+    def stage(path):
+        if not path_present(path):
+            return
+        root = pathlib.Path(tempfile.mkdtemp(prefix=".agentbro-revoke-", dir=str(path.parent)))
+        backup = root / "previous"
+        try:
+            path.rename(backup)
+        except OSError:
+            root.rmdir()
+            raise
+        staged.append((path, backup))
+
+    try:
+        yield stage
+    except Exception as error:
+        failures = []
+        for path, backup in reversed(staged):
+            try:
+                if backup.is_symlink() or backup.is_dir():
+                    publish_new_skill(backup, path)
+                else:
+                    os.link(backup, path)
+            except OSError as restore_error:
+                failures.append(f"Could not restore '{path}': {restore_error}. Recovery files are at '{backup}'.")
+                continue
+            clean_removal_backup(backup)
+        if failures:
+            raise ValueError(f"{error} {' '.join(failures)}") from error
+        raise
+    else:
+        for _, backup in staged:
+            clean_removal_backup(backup)
+
+
+def clean_removal_backup(backup):
+    try:
+        remove_path(backup.parent)
+    except OSError as error:
+        print(f"Could not clean up Skill removal backup '{backup}': {error}", file=sys.stderr)
 
 
 def adopt_preview(agent_id, unmanaged_id):
@@ -5260,17 +5305,18 @@ def dispatch():
             targetScope=scope, affectedTargets=affected,
         )
         removed = 0
-        for target in agent_targets:
-            if len(target["claims"]) == 1:
-                remove_target_distribution(target)
-                removed += 1
-        if scope == agent_id and pack_id in STATE["packs"]:
-            STATE["packs"][pack_id]["appliedAgents"] = [
-                item for item in STATE["packs"][pack_id].get("appliedAgents", [])
-                if item != agent_id
-            ]
-        filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[0] != scope)
-        save_state()
+        with staged_skill_removals() as stage:
+            for target in agent_targets:
+                if len(target["claims"]) == 1:
+                    remove_target_distribution(target, stage)
+                    removed += 1
+            if scope == agent_id and pack_id in STATE["packs"]:
+                STATE["packs"][pack_id]["appliedAgents"] = [
+                    item for item in STATE["packs"][pack_id].get("appliedAgents", [])
+                    if item != agent_id
+                ]
+            filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[0] != scope)
+            save_state()
         return {
             "packId": pack_id,
             "agentId": agent_id,

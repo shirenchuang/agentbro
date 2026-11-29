@@ -613,6 +613,45 @@ pub(crate) fn replace_skill_directory_checked<P, T>(
     result
 }
 
+pub(crate) fn with_staged_skill_removals<T>(
+    operation: impl FnOnce(&mut dyn FnMut(&Path) -> Result<(), String>) -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::data_dir::rename_path_if_absent;
+
+    let mut staged = Vec::new();
+    let result = operation(&mut |path| {
+        let backup = path.with_file_name(format!(".agentbro-revoke-{}.tmp", uuid::Uuid::new_v4()));
+        match rename_path_if_absent(path, &backup) {
+            Ok(()) => staged.push((path.to_owned(), backup)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Stage Skill removal '{}': {error}", path.display())),
+        }
+        Ok(())
+    });
+    match result {
+        Ok(value) => {
+            for (_, backup) in staged {
+                if let Err(error) = remove_path(&backup) {
+                    log::warn!("Could not clean up Skill removal backup: {error}");
+                }
+            }
+            Ok(value)
+        }
+        Err(mut error) => {
+            for (path, backup) in staged.into_iter().rev() {
+                if let Err(restore_error) = rename_path_if_absent(&backup, &path) {
+                    error.push_str(&format!(
+                        " Restoration of '{}' failed: {restore_error}. Skill recovery files are at '{}'.",
+                        path.display(),
+                        backup.display()
+                    ));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Recursive copy of a directory, skipping ignored entries. Used for `copy`
 /// distribution and importing into the center library.
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
