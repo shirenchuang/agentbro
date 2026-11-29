@@ -908,6 +908,34 @@ function Test-InstalledLiveTranscript([Windows.Automation.AutomationElement]$Isl
             Test-IslandVisibleText $Island $splitReply
         }
         Write-Output 'The installed Island displayed the completed reply after two separately observed writes.'
+
+        [AgentBroSmokeInput]::PressKeyInWindow($Handle, 0x1B)
+        $transcriptTitle = Wait-IslandValue 'keyboard focus on the transcript session title' {
+            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($project) }
+            $button = Find-IslandSessionOpener $group
+            if ($button -and $button.Current.HasKeyboardFocus) { $button }
+        }
+        $findOriginalTitle = {
+            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+            Find-IslandSessionOpener $group
+        }
+        $originalTitle = Wait-IslandValue 'the original session title beside the transcript fixture' $findOriginalTitle
+        $arrow = if ($originalTitle.Current.BoundingRectangle.Top -gt $transcriptTitle.Current.BoundingRectangle.Top) {
+            0x28
+        } else {
+            0x26
+        }
+        [AgentBroSmokeInput]::PressKeyInWindow($Handle, $arrow)
+        $null = Wait-IslandValue 'native Arrow focus on the other session title' {
+            $button = & $findOriginalTitle
+            $button -and $button.Current.HasKeyboardFocus
+        }
+        [AgentBroSmokeInput]::PressKeyInWindow($Handle, 0x0D)
+        $null = Wait-IslandValue 'the Arrow-selected session after native Enter' {
+            $back = Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
+            $back -and $back.Current.HasKeyboardFocus -and (Test-IslandVisibleText $Island $ProjectName)
+        }
+        Write-Output 'Windows Island moved keyboard focus between session titles with an Arrow key and opened the new selection with Enter.'
     } finally {
         & $hook 'SessionEnd'
         Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue

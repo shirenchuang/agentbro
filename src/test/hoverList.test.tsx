@@ -810,6 +810,37 @@ describe('HoverList interactions', () => {
     expect(onJumpToTerminal).not.toHaveBeenCalled()
   })
 
+  it('moves title focus with the selection so Enter and Space open the displayed row', async () => {
+    const onSessionClick = vi.fn()
+    const onJumpToTerminal = vi.fn()
+    const user = userEvent.setup()
+    render(
+      <HoverList
+        sessions={[
+          session({ id: 'working', phase: 'processing', sessionTitle: 'Working session' }),
+          session({ id: 'idle', phase: 'idle', sessionTitle: 'Other session' }),
+        ]}
+        onSessionClick={onSessionClick}
+        onJumpToTerminal={onJumpToTerminal}
+      />,
+    )
+    const working = screen.getByRole('button', { name: /Working session/ })
+    const idle = screen.getByRole('button', { name: /Other session/ })
+    working.focus()
+
+    await user.keyboard('{ArrowDown}')
+    expect(idle).toHaveFocus()
+    expect(screen.getByRole('group', { name: /Other session/ })).toHaveClass('hover-list__card--selected')
+    await user.keyboard('{Enter}')
+    expect(onSessionClick).toHaveBeenNthCalledWith(1, 'idle', { fromKeyboard: true })
+
+    await user.keyboard('{ArrowUp}')
+    expect(working).toHaveFocus()
+    await user.keyboard(' ')
+    expect(onSessionClick).toHaveBeenNthCalledWith(2, 'working', { fromKeyboard: true })
+    expect(onJumpToTerminal).not.toHaveBeenCalled()
+  })
+
   it('keeps Enter and Space on the focused inline permission control', async () => {
     const onSessionClick = vi.fn()
     const onJumpToTerminal = vi.fn()
@@ -817,9 +848,10 @@ describe('HoverList interactions', () => {
     const denied = session({ phase: 'waiting_approval', pendingPermission: { toolName: 'Bash', toolInput: 'pnpm test' } })
     const allowed = session({ phase: 'waiting_approval', pendingPermission: { toolName: 'Bash', toolInput: 'pnpm build' } })
     useSessionStore.setState({ sessions: { s1: denied } })
+    const other = session({ id: 'other', phase: 'idle', sessionTitle: 'Unrelated session' })
     const { rerender } = render(
       <HoverList
-        sessions={[denied]}
+        sessions={[denied, other]}
         onSessionClick={onSessionClick}
         onJumpToTerminal={onJumpToTerminal}
       />,
@@ -827,6 +859,8 @@ describe('HoverList interactions', () => {
     fireEvent.keyDown(window, { key: 'ArrowDown' })
 
     screen.getByRole('button', { name: '拒绝' }).focus()
+    await user.keyboard('{ArrowDown}')
+    expect(screen.getByRole('group', { name: /Unrelated session/ })).not.toHaveClass('hover-list__card--selected')
     await user.keyboard('{Enter}')
     act(() => useSessionStore.setState({ sessions: { s1: allowed } }))
     rerender(<HoverList sessions={[allowed]} onSessionClick={onSessionClick} onJumpToTerminal={onJumpToTerminal} />)
