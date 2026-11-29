@@ -1284,6 +1284,115 @@ enabled = false
     }
 
     #[test]
+    fn remote_project_skill_install_preserves_the_previous_version_on_failure() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("isolated remote home");
+        let home = fixture.path();
+        let project = home.join("project");
+        let source = home.join(".agentbro/skills/demo");
+        let target = project.join(".codex/skills/demo");
+        write_remote_skill(&source, "Demo", "center version");
+        write_remote_skill(&target, "Demo", "project version");
+        let original = std::fs::read(target.join("SKILL.md")).unwrap();
+        let registered = run_script(
+            home,
+            "add_skill_project_v2",
+            serde_json::json!({"rootPath":project}),
+        );
+        let args = |mode| {
+            serde_json::json!({
+                "projectId":registered["id"], "expectedRootPath":registered["rootPath"],
+                "agentId":"codex", "skillIds":["demo"], "requestedMode":mode,
+            })
+        };
+        let command = "install_center_skills_to_project_v2";
+        for (fault, message) in [
+            (FAIL_REMOTE_SKILL_COPY, "injected incomplete copy"),
+            (FAIL_REMOTE_SKILL_ACTIVATION, "injected activation failure"),
+        ] {
+            let error = run_script_error_with_prelude(home, command, args("copy"), fault);
+            assert!(error.contains(message), "{error}");
+            assert_eq!(std::fs::read(target.join("SKILL.md")).unwrap(), original);
+            assert!(!target.join("partial").exists());
+            assert!(recovery_artifacts(target.parent().unwrap()).is_empty());
+        }
+        for mode in ["copy", "link", "link", "copy"] {
+            run_script(home, command, args(mode));
+            assert_eq!(target.is_symlink(), mode == "link");
+            assert_eq!(
+                std::fs::read(target.join("SKILL.md")).unwrap(),
+                std::fs::read(source.join("SKILL.md")).unwrap(),
+            );
+        }
+    }
+
+    const FAIL_REMOTE_SKILL_COPY: &str = r#"
+def _agentbro_fail_skill_copy(source, destination, *args, **kwargs):
+    pathlib.Path(destination).mkdir(parents=True, exist_ok=True)
+    (pathlib.Path(destination) / "partial").write_text("unfinished")
+    raise OSError("injected incomplete copy")
+shutil.copytree = _agentbro_fail_skill_copy
+"#;
+
+    const FAIL_REMOTE_SKILL_ACTIVATION: &str = r#"
+_agentbro_original_replace = os.replace
+def _agentbro_fail_skill_activation(source, destination):
+    if pathlib.Path(source).name == "staged":
+        raise OSError("injected activation failure")
+    return _agentbro_original_replace(source, destination)
+os.replace = _agentbro_fail_skill_activation
+"#;
+
+    #[test]
+    fn remote_agent_skill_install_can_retry_failed_new_copies() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("isolated remote home");
+        let home = fixture.path();
+        let source = home.join(".agentbro/skills/demo");
+        let target = home.join(".codex/skills/demo");
+        write_remote_skill(&source, "Demo", "center version");
+        let preview = run_script(
+            home,
+            "preview_distribute_skill",
+            serde_json::json!({"skillIds":["demo"],"targetAgents":["codex"],"requestedMode":"copy"}),
+        );
+        let command = "execute_distribute_skill";
+        let args = serde_json::json!({"preview":preview});
+        for (fault, message) in [
+            (FAIL_REMOTE_SKILL_COPY, "injected incomplete copy"),
+            (FAIL_REMOTE_SKILL_ACTIVATION, "injected activation failure"),
+        ] {
+            let error = run_script_error_with_prelude(home, command, args.clone(), fault);
+            assert!(error.contains(message), "{error}");
+            assert!(!target.exists());
+            assert!(recovery_artifacts(target.parent().unwrap()).is_empty());
+        }
+        let error = run_script_error_with_prelude(
+            home,
+            command,
+            args.clone(),
+            r#"
+_agentbro_original_mkdir = pathlib.Path.mkdir
+def _agentbro_create_concurrent_target(path, *args, **kwargs):
+    if path.name == "demo" and path.parent.name == "skills":
+        _agentbro_original_mkdir(path)
+    return _agentbro_original_mkdir(path, *args, **kwargs)
+pathlib.Path.mkdir = _agentbro_create_concurrent_target
+"#,
+        );
+        assert!(error.contains("File exists"), "{error}");
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert!(recovery_artifacts(target.parent().unwrap()).is_empty());
+        std::fs::remove_dir(&target).unwrap();
+        run_script(home, command, args);
+        assert_eq!(
+            std::fs::read(target.join("SKILL.md")).unwrap(),
+            std::fs::read(source.join("SKILL.md")).unwrap(),
+        );
+    }
+
+    #[test]
     fn remote_custom_agent_legacy_records_use_existing_defaults() {
         let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
             .expect("temporary remote home");
