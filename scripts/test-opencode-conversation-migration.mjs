@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { testOpenCodeHook } from './test-opencode-hook.mjs'
 
 const builds = {
   'darwin-arm64': [
@@ -19,10 +20,24 @@ const fixtures = builds[platform]
 if (!fixtures) throw new Error('No pinned OpenCode test fixtures for ' + platform)
 
 const root = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'agentbro-opencode-ci-'))
-const testName = 'skills::v2::session_migration::opencode::tests::native_open_code_migration_round_trip'
-const testExecutable = process.env.AGENTBRO_WINDOWS_AGENT_TEST_EXE
+function buildExecutable(command, flags, name) {
+  const output = execFileSync('cargo', [
+    command, '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--message-format=json', ...flags,
+  ], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  const executable = output.trim().split(/\r?\n/).map((line) => JSON.parse(line)).find((row) =>
+    row.reason === 'compiler-artifact' && row.target.name === name && row.executable)?.executable
+  if (!executable) throw new Error('Could not locate ' + name)
+  return executable
+}
 
 try {
+  const bridge = buildExecutable('build', ['--bin', 'agentbro-bridge'], 'agentbro-bridge')
+  const testExecutable = process.env.AGENTBRO_WINDOWS_AGENT_TEST_EXE
+    || buildExecutable('test', ['--lib', '--no-run'], 'agentbro_lib')
+  const rustTest = (testName, env) =>
+    execFileSync(testExecutable, ['--ignored', '--exact', testName], { env, stdio: 'inherit' })
+  const baseEnv = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !key.toUpperCase().startsWith('OPENCODE_')))
   for (const [archivePath, digest] of fixtures) {
     const fixture = mkdtempSync(join(root, 'fixture-'))
     const response = await fetch('https://registry.npmjs.org/' + archivePath, { signal: AbortSignal.timeout(120_000) })
@@ -42,7 +57,7 @@ try {
     const profile = join(fixture, 'profile')
     mkdirSync(profile)
     const env = {
-      ...process.env,
+      ...baseEnv,
       AGENTBRO_OPENCODE_TEST_BINARY: binary,
       AGENTBRO_OPENCODE_TEST_PROFILE: profile,
       OPENCODE_DB: join(profile, 'history.db'),
@@ -52,11 +67,9 @@ try {
       XDG_STATE_HOME: join(profile, 'state'),
     }
     execFileSync(binary, ['--version'], { env, stdio: 'inherit' })
-    if (testExecutable) {
-      execFileSync(testExecutable, ['--ignored', '--exact', testName], { env, stdio: 'inherit' })
-    } else {
-      execFileSync('cargo', ['test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--lib', testName, '--', '--ignored', '--exact'], { env, stdio: 'inherit' })
-    }
+    rustTest('skills::v2::session_migration::opencode::tests::native_open_code_migration_round_trip', env)
+    await testOpenCodeHook(binary, profile, env, archivePath.startsWith('@opencode/'), bridge, (hookEnv) =>
+      rustTest('agents::profiles::tests::install_opencode_hook_for_native_fixture', hookEnv))
   }
 } finally {
   rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 })

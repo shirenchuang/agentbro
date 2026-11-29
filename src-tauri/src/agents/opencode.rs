@@ -38,7 +38,9 @@ impl OpenCodeAdapter {
     pub fn verify_hooks(&self) -> OpenCodeHookVerificationResult {
         let profile = profiles::opencode_profile();
         let plugin_path = profiles::configuration_url(&profile);
-        if !plugin_path.exists() {
+        if profiles::install_health(&profile, &plugin_path)
+            == profiles::HookInstallHealth::NotInstalled
+        {
             return OpenCodeHookVerificationResult::MissingPluginFile;
         }
 
@@ -190,6 +192,11 @@ impl AgentAdapter for OpenCodeAdapter {
                 agent_type: "opencode".to_string(),
             }),
             "SessionEnd" => Ok(AgentEvent::SessionEnd { session_id }),
+            "Interrupt" => Ok(AgentEvent::Interrupt { session_id }),
+            "TaskStart" => Ok(AgentEvent::Processing {
+                session_id,
+                description: "OpenCode is working".to_string(),
+            }),
             "Stop" => {
                 let summary = raw
                     .get("summary")
@@ -380,6 +387,7 @@ impl AgentAdapter for OpenCodeAdapter {
                 session_id,
                 message: raw
                     .get("message")
+                    .or_else(|| raw.get("error"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("OpenCode error")
                     .to_string(),

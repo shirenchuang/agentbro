@@ -722,7 +722,7 @@ mod tests {
         let profile = crate::agents::profiles::opencode_profile();
         assert_eq!(
             crate::agents::profiles::configuration_url(&profile),
-            config_dir.join("plugins/agentbro.js")
+            config_dir.join("agentbro-hook")
         );
         assert_eq!(
             crate::agents::profiles::activation_url(&profile),

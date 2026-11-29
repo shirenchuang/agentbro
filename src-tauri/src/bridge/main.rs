@@ -1417,6 +1417,10 @@ fn main() {
         "TaskStart" | "TaskResume" => {
             obj.insert("status".into(), "processing".into());
         }
+        "TokenUsage" if source == "opencode" => {
+            copy_optional_field(obj, &data, "input_tokens", &["input_tokens"]);
+            copy_optional_field(obj, &data, "output_tokens", &["output_tokens"]);
+        }
         "TaskCancel" => {
             obj.insert("status".into(), "interrupted".into());
         }
