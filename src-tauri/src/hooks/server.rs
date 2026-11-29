@@ -4107,7 +4107,7 @@ mod tests {
                 store.get_session(id).unwrap().phase,
                 SessionPhase::WaitingApproval
             );
-            if let Some(decision) = reply {
+            let phase_after_reply = if let Some(decision) = reply {
                 hook_server
                     .respond_permission(id, decision == "allow", false, Some(tool_id))
                     .await
@@ -4119,18 +4119,31 @@ mod tests {
                     .unwrap();
                 let result: serde_json::Value = serde_json::from_str(&response).unwrap();
                 assert_eq!(result["decision"], decision);
+                SessionPhase::Processing
             } else {
+                let (mut turn_client, turn_server) = tokio::io::duplex(4096);
+                let end = serde_json::json!({
+                    "agent": "deepseek-harness",
+                    "event": "turn_end",
+                    "session_id": id,
+                    "outcome": "aborted",
+                });
+                turn_client
+                    .write_all(format!("{end}\n").as_bytes())
+                    .await
+                    .unwrap();
+                HookServer::handle_connection(turn_server, context.clone())
+                    .await
+                    .unwrap();
                 drop(client);
-            }
+                SessionPhase::Interrupted
+            };
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                store.get_session(id).unwrap().phase,
-                SessionPhase::Processing
-            );
+            assert_eq!(store.get_session(id).unwrap().phase, phase_after_reply);
             assert!(store.get_session(id).unwrap().pending_permission.is_none());
         }
         assert!(pending.lock().await.is_empty());

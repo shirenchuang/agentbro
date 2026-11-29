@@ -33,6 +33,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Test DeepSeek Harness approval withdrawal
+        run: node --test scripts/test-deepseek-harness-bridge.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -55,6 +60,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Test DeepSeek Harness approval withdrawal
+        run: node --test scripts/test-deepseek-harness-bridge.mjs
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -121,6 +131,8 @@ jobs:
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::qoder_cli::tests
       - name: Test Qoder sessions and permission responses
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::qoder_'
+      - name: Test DeepSeek Harness Hook health and server cleanup
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE harness_'
       - name: Test QwenWork Desk and Flash activity
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::qwenwork_watcher::tests::'
       - name: Test Hook question and plan responses
