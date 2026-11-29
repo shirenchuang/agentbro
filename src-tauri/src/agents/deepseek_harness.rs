@@ -1,4 +1,5 @@
 use super::{profiles::HookInstallHealth, AdapterStatus, AgentAdapter, AgentEvent};
+use crate::hook_endpoint::HookEndpoint;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -40,11 +41,61 @@ impl DeepSeekHarnessAdapter {
         let Some(path) = Self::installed_plugin_entry(manifest_path) else {
             return HookInstallHealth::NotInstalled;
         };
-        if std::fs::read(path).is_ok_and(|code| code == BRIDGE) {
+        let (key, expected) = Self::plugin_endpoint(&crate::hook_endpoint::current());
+        let settings: Option<Value> = std::fs::read(path.with_file_name("package.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        if std::fs::read(path).is_ok_and(|code| code == BRIDGE)
+            && settings.as_ref().and_then(|settings| settings.get(key)) == Some(&expected)
+        {
             HookInstallHealth::Installed
         } else {
             HookInstallHealth::NeedsReinstall
         }
+    }
+
+    fn plugin_endpoint(endpoint: &HookEndpoint) -> (&'static str, Value) {
+        if cfg!(target_os = "windows") {
+            ("agentbroHookPort", Value::from(endpoint.tcp_port))
+        } else {
+            (
+                "agentbroHookSocket",
+                Value::from(endpoint.socket_path.as_str()),
+            )
+        }
+    }
+
+    fn prepare_package(
+        home: &Path,
+        endpoint: &HookEndpoint,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let packages = home.join(".agentbro").join("harness-hooks");
+        std::fs::create_dir_all(&packages)?;
+        // Harness pins each file dependency by path. Keep its sources available for profile reinstalls.
+        let package = packages.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&package)?;
+        let (key, value) = Self::plugin_endpoint(endpoint);
+        let manifest = serde_json::json!({
+            "name": PLUGIN,
+            "version": "1.0.0",
+            "type": "module",
+            "exports": "./index.js",
+            key: value,
+            "dsh": { "bundle": { "patch": "./bundle.yml" } }
+        });
+        let result = (|| -> std::io::Result<()> {
+            std::fs::write(package.join("package.json"), manifest.to_string())?;
+            std::fs::write(
+                package.join("bundle.yml"),
+                format!("- insert:\n    - id: {PLUGIN}\n      name: {PLUGIN}\n"),
+            )?;
+            std::fs::write(package.join("index.js"), BRIDGE)
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(&package);
+            return Err(error.into());
+        }
+        Ok(package)
     }
 
     fn command() -> Option<PathBuf> {
@@ -102,30 +153,19 @@ impl AgentAdapter for DeepSeekHarnessAdapter {
 
     fn install_hooks(&self) -> Result<(), Box<dyn std::error::Error>> {
         let home = dirs::home_dir().ok_or("Home directory was not found")?;
-        let package = home.join(".agentbro").join(PLUGIN);
-        std::fs::create_dir_all(&package)?;
-        std::fs::write(
-            package.join("package.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "name": PLUGIN,
-                "version": "1.0.0",
-                "type": "module",
-                "exports": "./index.js",
-                "agentbroHookPort": crate::hook_endpoint::current().tcp_port,
-                "dsh": { "bundle": { "patch": "./bundle.yml" } }
-            }))?,
-        )?;
-        std::fs::write(
-            package.join("bundle.yml"),
-            format!("- insert:\n    - id: {PLUGIN}\n      name: {PLUGIN}\n"),
-        )?;
-        std::fs::write(package.join("index.js"), BRIDGE)?;
+        let package = Self::prepare_package(&home, &crate::hook_endpoint::current())?;
         Self::plugin_command(&[
             "add",
             &format!("file:{}", package.display()),
             "--offline",
             "--ignore-scripts",
-        ])
+        ])?;
+        if Self::plugin_health(&Self::profile().join("package.json"))
+            != HookInstallHealth::Installed
+        {
+            return Err("DeepSeek Harness did not activate the prepared AgentBro Hook".into());
+        }
+        Ok(())
     }
 
     fn remove_hooks(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -197,5 +237,43 @@ impl AgentAdapter for DeepSeekHarnessAdapter {
             _ => return Err("Unknown DeepSeek Harness event".into()),
         };
         Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_hook_reinstall_prepares_a_new_package_without_changing_the_old_one() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let old_endpoint = HookEndpoint {
+            socket_path: "/tmp/harness old.sock".to_string(),
+            tcp_port: 20001,
+        };
+        let new_endpoint = HookEndpoint {
+            socket_path: "/tmp/harness new.sock".to_string(),
+            tcp_port: 20002,
+        };
+        let old_package =
+            DeepSeekHarnessAdapter::prepare_package(home.path(), &old_endpoint).unwrap();
+        let new_package =
+            DeepSeekHarnessAdapter::prepare_package(home.path(), &new_endpoint).unwrap();
+        assert_ne!(old_package, new_package);
+
+        for (package, endpoint) in [(old_package, old_endpoint), (new_package, new_endpoint)] {
+            let manifest: Value =
+                serde_json::from_slice(&std::fs::read(package.join("package.json")).unwrap())
+                    .unwrap();
+            assert_eq!(manifest["name"], PLUGIN);
+            assert_eq!(manifest["version"], "1.0.0");
+            if cfg!(target_os = "windows") {
+                assert_eq!(manifest["agentbroHookPort"], endpoint.tcp_port);
+            } else {
+                assert_eq!(manifest["agentbroHookSocket"], endpoint.socket_path);
+            }
+            assert_eq!(std::fs::read(package.join("index.js")).unwrap(), BRIDGE);
+        }
     }
 }

@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 
 const agent = 'deepseek-harness'
+const config = createRequire(import.meta.url)('./package.json')
 const endpoint = process.platform === 'win32'
-  ? { host: '127.0.0.1', port: createRequire(import.meta.url)('./package.json').agentbroHookPort }
-  : { path: process.env.AGENTBRO_HOOK_SOCKET ?? '/tmp/agentbro-' + process.getuid?.() + '.sock' }
+  ? { host: '127.0.0.1', port: config.agentbroHookPort }
+  : { path: config.agentbroHookSocket ?? process.env.AGENTBRO_HOOK_SOCKET ?? '/tmp/agentbro-' + process.getuid?.() + '.sock' }
 
 function send(payload, timeout, signal) {
   if (signal?.aborted) return Promise.resolve(null)
