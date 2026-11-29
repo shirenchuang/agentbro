@@ -2622,6 +2622,81 @@ fn revoke_pack_keeps_file_when_other_claim_remains() {
 }
 
 #[test]
+fn windows_skill_paths_pack_revocation_restores_files_and_claims_on_commit_failure() {
+    let (_home, svc, _lock) = fresh_service("pack-revoke-rollback");
+    let skills = ["first", "second"];
+    for skill in skills {
+        add_center_test_skill(&svc, skill, skill);
+    }
+    svc.upsert_skill_pack(UpsertPackInput {
+        id: "team".into(),
+        name: "Team".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        skill_ids: skills.map(String::from).into(),
+    })
+    .unwrap();
+    svc.apply_skill_pack("team", vec!["codex".into()], "copy".into())
+        .unwrap();
+    let agent = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TABLE reject_revocation (
+                       target_id TEXT REFERENCES skill_targets(id) DEFERRABLE INITIALLY DEFERRED
+                     );
+                     CREATE TRIGGER reject_last_target AFTER DELETE ON skill_targets
+                       WHEN OLD.skill_id = 'second'
+                       BEGIN INSERT INTO reject_revocation VALUES (OLD.id); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let error = svc
+        .remove_skill_pack_from_agent("team", "codex")
+        .unwrap_err();
+    assert!(error.contains("FOREIGN KEY"), "{error}");
+    let preview = svc.preview_remove_pack_from_agent("team", "codex").unwrap();
+    assert_eq!(
+        preview.will_remove_targets, 2,
+        "both Pack claims must survive"
+    );
+    for skill in skills {
+        assert_eq!(
+            fs::read_to_string(agent.join(skill).join("reference.md")).unwrap(),
+            "center"
+        );
+    }
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_last_target; DROP TABLE reject_revocation;")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let retry = svc.remove_skill_pack_from_agent("team", "codex").unwrap();
+    assert_eq!(retry.removed_claims, 2);
+    assert_eq!(retry.removed_targets, 2);
+    assert!(svc
+        .get_skill_pack_detail("team")
+        .unwrap()
+        .applied_agents
+        .is_empty());
+    for skill in skills {
+        assert!(!agent.join(skill).exists());
+        assert!(svc
+            .center_path()
+            .unwrap()
+            .join(skill)
+            .join("SKILL.md")
+            .is_file());
+    }
+}
+
+#[test]
 fn apply_pack_is_idempotent() {
     let (_home, svc, _lock) = fresh_service("idempotent");
     let src = write_skill(&svc.home.join("s"), "auth", "skill-authoring", Some("v1"));

@@ -2934,7 +2934,13 @@ impl Service {
                 .optional()
                 .map_err(|e| e.to_string())?;
             if let Some((agent_id, target_path)) = target {
-                self.remove_target_with_claims(tx, target_id, &agent_id, &target_path)?;
+                self.remove_target_with_claims(
+                    tx,
+                    target_id,
+                    &agent_id,
+                    &target_path,
+                    fsutil::remove_path,
+                )?;
             }
             Ok(())
         })
@@ -2946,6 +2952,7 @@ impl Service {
         target_id: &str,
         agent_id: &str,
         target_path: &str,
+        remove_files: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<(), String> {
         let path = Path::new(target_path);
         if agent_id == SHARED_SKILLS_AGENT_ID
@@ -2963,7 +2970,7 @@ impl Service {
         .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM skill_targets WHERE id = ?1", [target_id])
             .map_err(|e| e.to_string())?;
-        fsutil::remove_path(path)
+        remove_files(path)
     }
 
     // ── Distribution (link/copy) ──────────────────────────────────
@@ -5930,7 +5937,7 @@ impl Service {
                     tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [claim_id])
                         .map_err(|error| error.to_string())?;
                 } else {
-                    self.remove_target_with_claims(tx, &target_id, agent_id, &target_path)?;
+                    self.remove_target_with_claims(tx, &target_id, agent_id, &target_path, fsutil::remove_path)?;
                 }
             }
             Self::write_pack_agent_status(tx, pack_id, agent_id, revision, "synced", None)
@@ -6104,56 +6111,73 @@ impl Service {
         pack_id: &str,
         agent_id: &str,
     ) -> Result<RevokeResult, String> {
-        let claims = self.db.with_conn(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT c.id, c.target_id FROM skill_target_claims c
-                     JOIN skill_targets t ON t.id = c.target_id
-                     WHERE c.pack_id = ?1 AND t.agent_id = ?2",
+        let owner = agent_meta::skill_target_owner(agent_id);
+        let result = self.db.with_conn(|conn| {
+            fsutil::with_staged_skill_removals(|stage| {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|error| error.to_string())?;
+                let claims = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT c.id, t.id, t.target_path, EXISTS (
+                            SELECT 1 FROM skill_target_claims other
+                            WHERE other.target_id = t.id AND other.id <> c.id
+                         )
+                         FROM skill_target_claims c JOIN skill_targets t ON t.id = c.target_id
+                         WHERE c.pack_id = ?1 AND t.agent_id = ?2
+                         ORDER BY t.target_path",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    let rows = stmt
+                        .query_map(params![pack_id, owner], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, bool>(3)?,
+                            ))
+                        })
+                        .map_err(|error| error.to_string())?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|error| error.to_string())?
+                };
+                let mut removed_targets = 0;
+                for (claim_id, target_id, target_path, has_other_claims) in &claims {
+                    if *has_other_claims {
+                        tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [claim_id])
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        self.remove_target_with_claims(
+                            &tx,
+                            target_id,
+                            owner,
+                            target_path,
+                            &mut *stage,
+                        )?;
+                        removed_targets += 1;
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM skill_pack_agent_syncs WHERE pack_id = ?1 AND agent_id = ?2",
+                    params![pack_id, owner],
                 )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(
-                    params![pack_id, agent_meta::skill_target_owner(agent_id)],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .map_err(|e| e.to_string())?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r.map_err(|e| e.to_string())?);
-            }
-            Ok(v)
+                .map_err(|error| error.to_string())?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(RevokeResult {
+                    pack_id: pack_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    removed_claims: claims.len(),
+                    removed_targets,
+                    preserved_targets: claims.len() - removed_targets,
+                })
+            })
         })?;
-
-        let mut removed_claims = 0usize;
-        let mut removed_targets = 0usize;
-        let mut preserved_targets = 0usize;
-        for (claim_id, target_id) in &claims {
-            self.db.with_conn(|c| {
-                c.execute(
-                    "DELETE FROM skill_target_claims WHERE id = ?1",
-                    params![claim_id],
-                )
-                .map_err(|e| e.to_string())
-            })?;
-            removed_claims += 1;
-            let remaining = self.count_claims(target_id)?;
-            if remaining == 0 {
-                self.remove_target_completely(target_id)?;
-                removed_targets += 1;
-            } else {
-                preserved_targets += 1;
-            }
+        if let Err(error) = self.scan_one_agent_into_db(agent_id) {
+            log::warn!("Could not refresh Agent '{agent_id}' after Skill Pack revocation: {error}");
         }
-        self.scan_one_agent_into_db(agent_id)?;
         self.refresh_snapshot_best_effort();
-        Ok(RevokeResult {
-            pack_id: pack_id.to_string(),
-            agent_id: agent_id.to_string(),
-            removed_claims,
-            removed_targets,
-            preserved_targets,
-        })
+        Ok(result)
     }
 
     pub fn remove_skill_from_pack(
