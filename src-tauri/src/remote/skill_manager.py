@@ -4471,6 +4471,37 @@ def global_npm_installation(binary, package):
     return None
 
 
+def agent_skill_cleanup_directories(agent_id):
+    path = shared_skills_path() if agent_id == SHARED_SKILLS_AGENT_ID else agent_skills_path(agent_id)
+    try:
+        resolved = path.resolve(strict=True) if path.is_dir() else None
+    except (OSError, RuntimeError):
+        resolved = None
+    return [{"path": str(path), "resolvedPath": str(resolved) if resolved else None}]
+
+
+SKILL_CLEANUP_DIRECTORY_CHANGED = "SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED"
+
+
+def verify_agent_skill_cleanup(review):
+    agent_id = review["agentId"]
+    current = agent_skill_cleanup_directories(agent_id)
+    if current != review["directories"]:
+        raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
+    ids = [SHARED_SKILLS_AGENT_ID] + [spec["id"] for spec in management_agent_specs()]
+    for other_id in ids:
+        if other_id == agent_id:
+            continue
+        for root in current:
+            for other in agent_skill_cleanup_directories(other_id):
+                if root["resolvedPath"] and other["resolvedPath"]:
+                    shared = root["resolvedPath"] == other["resolvedPath"]
+                else:
+                    shared = root["path"] == other["path"]
+                if shared:
+                    raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
+
+
 def agent_programs():
     result = []
     for spec in AGENTS:
@@ -4529,6 +4560,7 @@ def agent_programs():
             ),
             "hooksInstalled": hooks_installed,
             "skillsDir": str(agent_skills_path(spec["id"])),
+            "skillDirectories": agent_skill_cleanup_directories(spec["id"]),
             "isCustom": False,
         })
     for agent_id, record in STATE["customAgents"].items():
@@ -4538,6 +4570,7 @@ def agent_programs():
                        if key not in ("category", "settingsFile", "mcpConfig", "pluginDir")}
             program["configDir"] = str(spec["configDir"])
             program["skillsDir"] = str(spec["skills"])
+            program["skillDirectories"] = agent_skill_cleanup_directories(agent_id)
             program["status"] = "installed" if agent_installed(spec) else "notInstalled"
             result.append(program)
     return result
@@ -4858,6 +4891,11 @@ def dispatch():
             item["id"]: item
             for item in inventory()[2]
         }
+        review = args.get("cleanupReview")
+        if review is not None:
+            if review["agentId"] != requested_agent_id:
+                raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
+            verify_agent_skill_cleanup(review)
         failures = []
         deleted = 0
         for unmanaged_id in ids:
@@ -4933,6 +4971,12 @@ def dispatch():
             else args.get("targetIds", [])
         )
         _, _, _, targets = inventory()
+        review = args.get("cleanupReview")
+        if review is not None:
+            verify_agent_skill_cleanup(review)
+            if any(targets[target_id]["agentId"] != review["agentId"]
+                   for target_id in ids if target_id in targets):
+                raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
         failures = []
         deleted = 0
         claims_changed = False

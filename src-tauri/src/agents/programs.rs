@@ -1,6 +1,10 @@
 use crate::agents::{executable, AdapterStatus, AgentAdapter};
 use crate::commands::AppState;
 use crate::platform::process::background_tokio_command;
+use crate::skills::v2::{
+    agent_meta::{owned_skill_directories, AgentSkillDirectory},
+    fsutil,
+};
 use crate::skills::{agent_paths, registry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -89,6 +93,7 @@ pub struct AgentProgramInfo {
     pub uninstall_command: Option<String>,
     pub hooks_installed: bool,
     pub skills_dir: Option<String>,
+    pub skill_directories: Vec<AgentSkillDirectory>,
     pub is_custom: bool,
 }
 
@@ -616,6 +621,7 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
     let paths = agent_paths::paths_for_agent(&id);
     let skill_path = paths.skill_dirs.first().map(PathBuf::as_path);
     let skills_dir = skill_path.map(|path| path.display().to_string());
+    let skill_directories = owned_skill_directories(&fsutil::home(), &id);
     let (installed_version, latest_version) = if let Some(launcher) = desktop_codex {
         (desktop_codex_version(launcher).await, None)
     } else if let Some(launcher) = native_claude {
@@ -686,6 +692,7 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
             .or_else(|| meta.uninstall_command.map(ToString::to_string)),
         hooks_installed: seed.hooks_installed,
         skills_dir,
+        skill_directories,
         is_custom: false,
     }
 }
@@ -965,6 +972,7 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
         .config_dir
         .clone()
         .unwrap_or_else(|| agent.global_skills_dir.clone());
+    let skill_directories = owned_skill_directories(&fsutil::home(), &agent.id);
     AgentProgramInfo {
         id: agent.id,
         display_name: agent.display_name,
@@ -990,6 +998,7 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
         uninstall_command: None,
         hooks_installed,
         skills_dir: Some(agent.global_skills_dir),
+        skill_directories,
         is_custom: true,
     }
 }
@@ -2887,6 +2896,65 @@ mod tests {
             assert!(candidates.iter().any(|candidate| candidate == path));
             assert!(agent_paths::known_agent_ids().contains(&id));
         }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn skill_cleanup_rejects_a_new_shared_alias_or_a_retargeted_directory() {
+        use crate::skills::v2::agent_meta::{verify_skill_cleanup_review, AgentSkillCleanupReview};
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = fixture.path();
+        let primary = home.join(".claude").join("skills");
+        let alias = home.join(".codex").join("skills");
+        let alternate = home.join("Different Skills 技能");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        let review = AgentSkillCleanupReview {
+            agent_id: "claude-code".to_string(),
+            directories: owned_skill_directories(home, "claude-code"),
+        };
+        verify_skill_cleanup_review(home, &review).unwrap();
+
+        link_cleanup_test_directory(&primary, &alias);
+        assert_eq!(
+            review.directories[0].resolved_path,
+            owned_skill_directories(home, "codex")[0].resolved_path,
+        );
+        assert!(verify_skill_cleanup_review(home, &review).is_err());
+
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir(&primary).unwrap();
+        link_cleanup_test_directory(&alternate, &primary);
+        assert!(verify_skill_cleanup_review(home, &review).is_err());
+    }
+
+    #[cfg(unix)]
+    fn link_cleanup_test_directory(target: &Path, alias: &Path) {
+        std::os::unix::fs::symlink(target, alias).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn link_cleanup_test_directory(target: &Path, alias: &Path) {
+        let command = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let output = std::process::Command::new(command)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(alias)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn custom_claude_entry(config_root: String) -> registry::CustomAgentEntry {
