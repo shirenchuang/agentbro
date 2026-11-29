@@ -8608,6 +8608,159 @@ fn installs_center_skill_to_project_and_rescans() {
             .any(|skill| skill.id == "center-alpha" && skill.status == "centerSynced")));
 }
 
+#[cfg(any(unix, windows))]
+fn link_project_skill_directory(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let result = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:AGENTBRO_TEST_PROJECT_LINK -Target $env:AGENTBRO_TEST_PROJECT_TARGET -ErrorAction Stop | Out-Null",
+            ])
+            .env("AGENTBRO_TEST_PROJECT_LINK", link)
+            .env("AGENTBRO_TEST_PROJECT_TARGET", target)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    assert_eq!(link.canonicalize().unwrap(), target.canonicalize().unwrap());
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn project_skill_install_rejects_directory_links_outside_the_project() {
+    let (_home, svc, _lock) = fresh_service("project-install-outside");
+    add_center_test_skill(&svc, "source", "review");
+    let workspace = svc.home.join("workspace");
+    for (name, link, misplaced_dir) in [
+        ("config-link", ".agents", "skills"),
+        ("skills-link", ".agents/skills", "review"),
+    ] {
+        let root = workspace.join(name);
+        let outside = workspace.join(format!("{name} 项目"));
+        let link = root.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "existing project data").unwrap();
+        let project = svc.add_project(root.display().to_string()).unwrap();
+        link_project_skill_directory(&outside, &link);
+
+        let result = svc.install_center_skills_to_project(
+            &project.summary.id,
+            &project.summary.root_path,
+            "codex",
+            vec!["review".to_string()],
+            "copy".to_string(),
+        );
+
+        assert!(!outside.join(misplaced_dir).exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "existing project data"
+        );
+        assert!(result.unwrap_err().contains("outside the project"));
+    }
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn project_skill_install_keeps_internal_directory_links_and_existing_contents() {
+    let (_home, svc, _lock) = fresh_service("project-install-inside");
+    add_center_test_skill(&svc, "source", "review");
+    let root = svc.home.join("workspace/repo");
+    let config = root.join("shared config");
+    let skills = root.join("shared skills");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&skills).unwrap();
+    link_project_skill_directory(&config, &root.join(".agents"));
+    link_project_skill_directory(&skills, &config.join("skills"));
+    let project = svc.add_project(root.display().to_string()).unwrap();
+    let install = |mode: &str| {
+        svc.install_center_skills_to_project(
+            &project.summary.id,
+            &project.summary.root_path,
+            "codex",
+            vec!["review".to_string()],
+            mode.to_string(),
+        )
+    };
+
+    install("link").unwrap();
+    let target = skills.join("review");
+    assert!(target.join("SKILL.md").is_file());
+    #[cfg(unix)]
+    assert!(target.is_symlink());
+    #[cfg(windows)]
+    assert!(!target.is_symlink());
+    install("copy").unwrap();
+    fsutil::remove_path(&target).unwrap();
+    install("copy").unwrap();
+    fs::write(target.join("reference.md"), "local edits").unwrap();
+
+    assert!(install("copy")
+        .unwrap_err()
+        .contains("already exists and differs"));
+    assert_eq!(
+        fs::read_to_string(target.join("reference.md")).unwrap(),
+        "local edits"
+    );
+    assert_eq!(fs::read_dir(&skills).unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn project_skill_install_cleans_up_after_copy_failure() {
+    let (_home, svc, _lock) = fresh_service("project-install-copy-failure");
+    let center = add_center_test_skill(&svc, "source", "review");
+    let reference = center.join("reference.md");
+    let root = svc.home.join("workspace/repo");
+    fs::create_dir_all(&root).unwrap();
+    let project = svc.add_project(root.display().to_string()).unwrap();
+    let install = || {
+        svc.install_center_skills_to_project(
+            &project.summary.id,
+            &project.summary.root_path,
+            "codex",
+            vec!["review".to_string()],
+            "copy".to_string(),
+        )
+    };
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&reference).unwrap().permissions();
+        fs::set_permissions(&reference, fs::Permissions::from_mode(0)).unwrap();
+        let result = install();
+        fs::set_permissions(&reference, permissions).unwrap();
+        result
+    };
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _exclusive = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&reference)
+            .unwrap();
+        install()
+    };
+
+    assert!(result.is_err());
+    let skills = root.join(".agents/skills");
+    assert_eq!(fs::read_dir(&skills).unwrap().count(), 0);
+    install().unwrap();
+    assert!(skills.join("review/SKILL.md").is_file());
+}
+
 // ── Settings ─────────────────────────────────────────────────────
 
 #[test]
