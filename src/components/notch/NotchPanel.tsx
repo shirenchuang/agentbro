@@ -5,8 +5,7 @@ import { AnimatePresence, motion, useIsPresent } from 'framer-motion'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, useSessionStore, selectActiveSession, selectSessionList, selectPanelState, selectRateLimits, selectUsageSnapshots, selectActiveOverlay, type PlanIdentity, type QuestionIdentity } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
 import { useUpdateStore } from '../../stores/updateStore'
-import { sendMessage, jumpToTerminal, resizeNotch, setNotchOpacity, getChatHistoryTail, performHaptic, setNotchFocusable, setNotchIgnoreCursorEvents, openSettingsWindow, startNotchDrag, endNotchDrag, isCursorOverNotch, isTerminalFocused, isTauri } from '../../services/tauriApi'
-import { mapParsedMessages } from '../../hooks/useTauri'
+import { sendMessage, jumpToTerminal, resizeNotch, setNotchOpacity, performHaptic, setNotchFocusable, setNotchIgnoreCursorEvents, openSettingsWindow, startNotchDrag, endNotchDrag, isCursorOverNotch, isTerminalFocused, isTauri } from '../../services/tauriApi'
 import { computePriority } from '../../types/priority'
 import type { OverlayItem, PanelState, PermissionRequest, SubagentInfo } from '../../types/agent'
 import { deriveIslandInteraction, getFollowFocusVisibleSessions, isBlockingOverlay, isNonBlockingOverlay, sessionHasVisibleActivity, sessionNeedsAttention } from '../../utils/islandInteraction'
@@ -1322,20 +1321,6 @@ export function NotchPanel() {
       useSessionStore.getState().setActiveSession(sessionId)
       setPanelState('expanded')
     }, 0)
-
-    getChatHistoryTail(sessionId, { limit: 50, minConversationMessages: 10 })
-      .then((slice) => {
-        if (slice.messages.length > 0) {
-          const messages = mapParsedMessages(slice.messages)
-          useSessionStore.getState().setChatHistory(sessionId, messages, {
-            hasMore: slice.hasMore,
-            firstMessageId: slice.firstMessageId ?? undefined,
-            totalCount: slice.totalCount,
-            transcriptPath: slice.transcriptPath ?? undefined,
-          })
-        }
-      })
-      .catch((e) => console.warn('[notch] getChatHistoryTail:', e))
   }
 
   const handleSubagentClick = (sessionId: string, subagent: SubagentInfo) => {
