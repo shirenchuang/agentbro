@@ -9418,13 +9418,19 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(screen.queryByRole('dialog', { name: '导入技能包' })).not.toBeInTheDocument()
   })
 
-  it.each([LOCAL_RUNTIME_ENVIRONMENT_ID, 'pack-ssh-host'])('keeps both conflicting pinned Skills on %s and updates the Pack order', async (environmentId) => {
+  it.each([
+    { environmentId: LOCAL_RUNTIME_ENVIRONMENT_ID, caseConflict: false },
+    { environmentId: LOCAL_RUNTIME_ENVIRONMENT_ID, caseConflict: true },
+    { environmentId: 'pack-ssh-host', caseConflict: false },
+    { environmentId: 'pack-ssh-host', caseConflict: true },
+  ])('keeps both conflicting pinned Skills on $environmentId (case conflict $caseConflict) and updates Pack order', async ({ environmentId, caseConflict }) => {
     const { pack, skill } = await renderPackPage()
+    const localId = caseConflict ? skill.id.toUpperCase() : skill.id
     act(() => {
       useRuntimeEnvironmentStore.getState().selectEnvironment(environmentId)
       useSkillStoreV2.setState({
         runtimeEnvironmentId: environmentId,
-        skills: [skill, makeSkill({ id: `${skill.id}-restored`.toUpperCase() })],
+        skills: [{ ...skill, id: localId }, makeSkill({ id: `${skill.id}-restored`.toUpperCase() })],
       })
     })
     const hash = 'a'.repeat(64)
@@ -9440,7 +9446,12 @@ describe('Skill detail slider + agent page render without crashing', () => {
       ...manifest, skillIds: ['first', alias, 'last'],
       skillFingerprints: { first: hash, [alias]: hash, last: hash }, skillSources: { [alias]: source },
     }
-    const current = manifest.skillIds.map((skillId) => ({ skillId, missing: false, fingerprint: skillId === skill.id ? 'c'.repeat(64) : hash }))
+    const current = manifest.skillIds.map((skillId) => {
+      if (skillId !== skill.id) return { skillId, missing: false, fingerprint: hash }
+      return caseConflict
+        ? { skillId, missing: false, fingerprint: null, occupiedBy: localId }
+        : { skillId, missing: false, fingerprint: 'c'.repeat(64) }
+    })
     const reviewed = replacement.skillIds.map((skillId) => ({ skillId, missing: false, fingerprint: hash }))
     vi.mocked(openDialog).mockResolvedValueOnce('/Team/pinned.json')
     vi.spyOn(skillApiV2, 'readPackManifest').mockResolvedValue(manifest)
@@ -9455,6 +9466,10 @@ describe('Skill detail slider + agent page render without crashing', () => {
     fireEvent.click(screen.getByRole('button', { name: '导入技能包' }))
     const dialog = within(await screen.findByRole('dialog', { name: '导入技能包' }))
     const confirm = dialog.getByRole('button', { name: '创建技能包' })
+    if (caseConflict) {
+      expect(dialog.getByText(`ID 已被 ${localId} 占用`)).toBeInTheDocument()
+      expect(dialog.queryByRole('button', { name: `恢复 ${skill.id}` })).not.toBeInTheDocument()
+    }
     fireEvent.click(dialog.getByRole('button', { name: `将 ${skill.id} 恢复为副本` }))
     const input = dialog.getByLabelText('新技能 ID')
     const copy = dialog.getByRole('button', { name: '恢复副本' })

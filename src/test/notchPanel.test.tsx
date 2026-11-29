@@ -1136,7 +1136,7 @@ describe('NotchPanel island shell', () => {
     mountIsland()
 
     fireEvent.click(screen.getByText('agentbro · Port dynamic island'))
-    await waitFor(() => expect(useSessionStore.getState().panelState).toBe('expanded'))
+    await screen.findByRole('button', { name: 'notch.back' })
 
     fireEvent.keyDown(document.body, { key: 'Escape' })
 

@@ -2,7 +2,7 @@
 
 Use **Export with Skill files (ZIP)** to move a local Skill Pack between macOS and Windows. The ZIP contains the Pack's ordered definition, the Skill files in the center library, their fingerprints, and any recommended built-in Agents. Choose **Import Skill Pack** in the destination's local library, open the ZIP, and restore missing members from the preview. For a same-ID Skill with different content, **Restore as a copy** preserves both copies and uses the new ID in the imported Pack.
 
-If a local ID differs from an archived ID only by case, the preview identifies the occupied ID and offers **Restore as a copy**.
+If the destination has an ID or folder that differs only by case, ZIP, JSON, and GitHub link previews identify the occupied spelling. ZIP members and JSON members with a pinned source can use **Restore as a copy**.
 
 On macOS, the preview also compares executable permissions for ZIP imports. If the files match but the permissions differ, you can restore the archived copy under a new ID or explicitly keep the library’s copy. AgentBro rechecks the permissions before creating the Pack.
 

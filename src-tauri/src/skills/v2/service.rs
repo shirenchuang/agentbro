@@ -5223,13 +5223,7 @@ impl Service {
                 .center_import_lock
                 .lock()
                 .map_err(|error| error.to_string())?;
-            let current = self.read_skill_pack_fingerprints(skill_ids, include_sources, false)?;
-            if current.iter().any(|member| member.missing) {
-                self.scan_center_into_db()?;
-                self.read_skill_pack_fingerprints(skill_ids, include_sources, false)?
-            } else {
-                current
-            }
+            self.read_current_pack_fingerprints(skill_ids, include_sources, false)?
         };
         if include_sources {
             super::pack_manifest::verify_export_sources(&mut current, fetch);
@@ -5319,23 +5313,33 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        self.read_archive_skill_pack_fingerprints(skill_ids)
+        self.read_current_pack_fingerprints(skill_ids, false, true)
     }
 
-    fn read_archive_skill_pack_fingerprints(
+    fn read_current_pack_fingerprints(
         &self,
         skill_ids: &[String],
+        include_sources: bool,
+        archive_review: bool,
     ) -> Result<Vec<SkillPackFingerprint>, String> {
-        let mut current = self.read_skill_pack_fingerprints(skill_ids, false, true)?;
+        let mut current =
+            self.read_skill_pack_fingerprints(skill_ids, include_sources, archive_review)?;
         let mut live_ids = BTreeMap::new();
         if current.iter().any(|member| member.missing) {
             for id in self.scan_center_into_db()? {
                 live_ids.insert(id.to_lowercase(), id);
             }
-            current = self.read_skill_pack_fingerprints(skill_ids, false, true)?;
+            current =
+                self.read_skill_pack_fingerprints(skill_ids, include_sources, archive_review)?;
         }
-        let names = archive_destination_names(&self.center_path()?)?;
-        for member in &mut current {
+        if !archive_review && !current.iter().any(|member| member.missing) {
+            return Ok(current);
+        }
+        let names = pack_destination_names(&self.center_path()?)?;
+        for member in current
+            .iter_mut()
+            .filter(|member| archive_review || member.missing)
+        {
             let id = &member.skill_id;
             let key = id.to_lowercase();
             let occupied = names
@@ -5369,11 +5373,8 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        let current = if archive_review {
-            self.read_archive_skill_pack_fingerprints(&manifest.skill_ids)?
-        } else {
-            self.read_skill_pack_fingerprints(&manifest.skill_ids, false, false)?
-        };
+        let current =
+            self.read_current_pack_fingerprints(&manifest.skill_ids, false, archive_review)?;
         super::pack_manifest::validate_review(
             &manifest,
             reviewed,
@@ -5453,7 +5454,7 @@ impl Service {
             .collect::<BTreeMap<_, _>>();
         let center = self.center_path()?;
         std::fs::create_dir_all(&center).map_err(|error| error.to_string())?;
-        let names = archive_destination_names(&center)?;
+        let names = pack_destination_names(&center)?;
         let mut errors = BTreeMap::new();
         for member in members {
             let result = (|| {
@@ -5520,10 +5521,7 @@ impl Service {
             .ok_or("The Skill has no pinned GitHub source.")?;
         let expected = &manifest.skill_fingerprints[skill_id];
         let skill_ids = [skill_id.to_string()];
-        let missing = |members: &[SkillPackFingerprint]| members.iter().all(|item| item.missing);
-        if !missing(&self.skill_pack_fingerprints(&skill_ids, false)?) {
-            return Err("The Skill already exists in the selected library.".to_string());
-        }
+        ensure_pack_restore_destinations(&self.skill_pack_fingerprints(&skill_ids, false)?)?;
 
         let (checkout, _checkout_directory) = fetch(&source.git_url(), &source.commit)?;
         let repository = super::pack_manifest::verified_checkout(&checkout, &source.commit)?;
@@ -5532,10 +5530,9 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        self.scan_center_into_db()?;
-        if !missing(&self.read_skill_pack_fingerprints(&skill_ids, false, false)?) {
-            return Err("The Skill already exists in the selected library.".to_string());
-        }
+        ensure_pack_restore_destinations(
+            &self.read_current_pack_fingerprints(&skill_ids, false, false)?,
+        )?;
         let center = self.center_path()?;
         std::fs::create_dir_all(&center).map_err(|error| error.to_string())?;
         let staging = TempInstallDir::create_hidden_in(&center)?;
@@ -7021,7 +7018,22 @@ fn read_relative_file(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>, String
         .map_err(|e| format!("read {}: {}", path.display(), e))
 }
 
-fn archive_destination_names(center: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+fn ensure_pack_restore_destinations(members: &[SkillPackFingerprint]) -> Result<(), String> {
+    for member in members {
+        if let Some(occupied) = &member.occupied_by {
+            return Err(format!(
+                "The destination for '{}' is occupied by '{occupied}'.",
+                member.skill_id
+            ));
+        }
+        if !member.missing {
+            return Err("The Skill already exists in the selected library.".into());
+        }
+    }
+    Ok(())
+}
+
+fn pack_destination_names(center: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let entries = match std::fs::read_dir(center) {
         Ok(entries) => entries,

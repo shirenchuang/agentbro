@@ -397,7 +397,8 @@ fn offline_skill_pack_protects_case_collisions_before_and_after_review() {
     let (_home, target, _lock) = fresh_service("portable-case-target");
     let local = add_center_test_skill(&target, "portable-local", local_id);
     let center = target.center_path().unwrap();
-    assert!(target.skill_pack_fingerprints(&archive_ids, false).unwrap()[0].missing);
+    let json_review = target.skill_pack_fingerprints(&archive_ids, false).unwrap();
+    assert_eq!(json_review[0].occupied_by.as_deref(), Some(local_id));
     let preview = target
         .archive_skill_pack_fingerprints(&archive_ids)
         .unwrap();
@@ -535,11 +536,12 @@ fn pack_manifest_verifies_live_skill_files_before_import() {
     assert_eq!(fs::read(docs.join("notes.txt")).unwrap(), text);
 
     fs::remove_file(directory.join("SKILL.md")).unwrap();
-    let missing = svc
+    let occupied = svc
         .skill_pack_fingerprints(&["review".to_string()], false)
         .unwrap();
-    assert!(missing[0].missing);
-    assert_eq!(missing[0].fingerprint, None);
+    assert!(!occupied[0].missing);
+    assert_eq!(occupied[0].occupied_by.as_deref(), Some("review"));
+    assert_eq!(occupied[0].fingerprint, None);
 }
 
 #[test]
@@ -725,6 +727,48 @@ fn pack_restore_checks_the_pinned_git_content_before_installing() {
     assert_eq!(
         fs::read_to_string(destination.join("reference.md")).unwrap(),
         "edited after restore"
+    );
+
+    let manifest_for = |id: &str| SkillPackManifest {
+        skill_ids: vec![id.into()],
+        skill_fingerprints: [(id.into(), expected.clone())].into(),
+        skill_sources: [(id.into(), pin.clone())].into(),
+        ..pair.clone()
+    };
+    let occupied_id = "TEAM-REVIEW";
+    let conflict = svc
+        .skill_pack_fingerprints(&[occupied_id.into()], false)
+        .unwrap()
+        .remove(0);
+    assert_eq!(conflict.occupied_by.as_deref(), Some(skill_id.as_str()));
+    assert!(!conflict.missing && conflict.fingerprint.is_none());
+    let error = svc
+        .restore_pack_skill_with(&manifest_for(occupied_id), occupied_id, |_, _| {
+            panic!("would fetch a Skill whose destination is occupied")
+        })
+        .unwrap_err();
+    assert!(error.contains("occupied by 'team-review'"), "{error}");
+
+    let center = svc.center_path().unwrap();
+    let late_id = "Fresh-Review";
+    let error = svc
+        .restore_pack_skill_with(&manifest_for(late_id), late_id, |url, revision| {
+            let checkout = fetch(url, revision)?;
+            write_skill(&center, "fresh-review", "fresh-review", Some("local"));
+            Ok(checkout)
+        })
+        .unwrap_err();
+    assert!(error.contains("occupied by 'fresh-review'"), "{error}");
+    let renamed = "team-review-copy";
+    svc.restore_pack_skill_with(&manifest_for(renamed), renamed, fetch)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(center.join(renamed).join("reference.md")).unwrap(),
+        "recorded"
+    );
+    assert_eq!(
+        fs::read_to_string(center.join("fresh-review/reference.md")).unwrap(),
+        "local"
     );
 }
 
