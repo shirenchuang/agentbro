@@ -791,11 +791,11 @@ describe('ProjectManagementPage', () => {
         projectRoot: '/Users/me/agentbro',
         targetDirectory: '/projects/target',
         conversations: [
-          { ...sessions[0], readIssue: null, git: null, messages: [
+          { ...sessions[0], readIssue: null, git: { worktree: sessions[0].cwd, commonDirectory: '/repo/.git', branch: 'main', commit: null }, messages: [
             { id: 'q', role: 'user', timestamp: null, text: 'Apply the confirmed fix.' },
             { id: 'a', role: 'assistant', timestamp: null, text: 'The change is ready to test.' },
           ] },
-          { ...sessions[1], readIssue: 'empty', git: null, messages: [] },
+          { ...sessions[1], readIssue: 'empty', git: { worktree: sessions[1].cwd, commonDirectory: '/repo/.git', branch: null, commit: 'a'.repeat(40) }, messages: [] },
         ],
       },
     })
@@ -816,6 +816,8 @@ describe('ProjectManagementPage', () => {
     expect(within(dialog).getByText('Apply the confirmed fix.')).toBeInTheDocument()
     expect(within(dialog).getByText('The change is ready to test.')).toBeInTheDocument()
     expect(within(dialog).getByText('No readable messages for this conversation.')).toBeInTheDocument()
+    expect(within(dialog).getByText('main')).toHaveTextContent(/^main$/)
+    expect(within(dialog).getByText('a'.repeat(40))).toBeInTheDocument()
     expect(migrate).not.toHaveBeenCalled()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save handoff' }))
     await screen.findByText('Handoff saved.')

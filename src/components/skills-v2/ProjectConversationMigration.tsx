@@ -225,7 +225,13 @@ function ConversationSelection({ direction, projectId, rootPath }: {
             <details className="sm2-conversation-migration__preview" key={row.id}>
               <summary>{title(row)} · {t('skills.conversationMigration.messageCount', { count: row.messages.length })}</summary>
               <code>{row.cwd}</code>
-              {row.git?.branch && <p>{row.git.branch} · <code>{row.git.commit}</code></p>}
+              {(row.git?.branch || row.git?.commit) && (
+                <p>
+                  {row.git.branch}
+                  {row.git.branch && row.git.commit && ' · '}
+                  {row.git.commit && <code>{row.git.commit}</code>}
+                </p>
+              )}
               {row.readIssue && <p>{text(row.messages.length ? 'partiallyReadable' : 'unreadable')}</p>}
               {row.returnContext && <p>{t('skills.conversationMigration.returnedHistory', { agent: agents[row.returnContext.originalAgent], id: row.returnContext.originalSessionId, count: row.returnContext.matchingMessages })}</p>}
               {row.messages.map((message, index) => (

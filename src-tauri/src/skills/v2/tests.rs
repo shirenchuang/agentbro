@@ -7697,6 +7697,146 @@ fn writes_refresh_snapshot_best_effort() {
 // ── Project inventory ────────────────────────────────────────────
 
 #[test]
+fn windows_skill_paths_use_the_selected_git_worktree() {
+    use super::session_migration::project_activity;
+    use crate::platform::process::background_command;
+    use crate::skills::installer::TempInstallDir;
+
+    const TEST: &str = "skills::v2::tests::windows_skill_paths_use_the_selected_git_worktree";
+    const LINKED_FIXTURE: &str = "AGENTBRO_TEST_PROJECT_LINKED_WORKTREE";
+
+    fn inspect(service: &Service, root: &Path) -> serde_json::Value {
+        let project = service
+            .add_project(root.to_str().unwrap().to_owned())
+            .unwrap();
+        serde_json::to_value(
+            project_activity::recent(service, &project.summary.id)
+                .unwrap()
+                .git,
+        )
+        .unwrap()
+    }
+
+    if let Some(linked) = std::env::var_os(LINKED_FIXTURE).map(PathBuf::from) {
+        let scratch = linked.parent().unwrap();
+        let service =
+            Service::new(&scratch.join("child.sqlite"), scratch.join("child-home")).unwrap();
+        let context = inspect(&service, &linked.join("subfolder"));
+        assert_eq!(context["branch"], "topic");
+        assert_eq!(
+            Path::new(context["worktree"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            linked.canonicalize().unwrap()
+        );
+        return;
+    }
+
+    let scratch = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+    let main = scratch.path().join("Main 项目");
+    #[cfg(unix)]
+    let linked = scratch.path().join("Linked\n工作区");
+    #[cfg(not(unix))]
+    let linked = scratch.path().join("Linked 工作区");
+    fs::create_dir(&main).unwrap();
+    let git = crate::agents::executable::command_path("git");
+    let run = |directory: &Path, args: &[&str]| {
+        let output = background_command(&git)
+            .current_dir(directory)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .args(["-c", "core.hooksPath=.git/agentbro-test-hooks"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&main, &["init", "--quiet", "--initial-branch=main"]);
+    let service = Service::new(
+        &scratch.path().join("project.sqlite"),
+        scratch.path().join("home"),
+    )
+    .unwrap();
+    let initial = inspect(&service, &main);
+    assert_eq!(initial["branch"], "main");
+    assert!(initial["commit"].is_null());
+    assert_eq!(
+        Path::new(initial["commonDirectory"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        main.join(".git").canonicalize().unwrap()
+    );
+
+    run(
+        &main,
+        &[
+            "-c",
+            "user.name=AgentBro Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Project context fixture",
+        ],
+    );
+    run(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "topic",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let child = linked.join("subfolder");
+    fs::create_dir(&child).unwrap();
+    let primary = inspect(&service, &main);
+    let secondary = inspect(&service, &child);
+    assert_eq!(secondary["branch"], "topic");
+    assert_eq!(secondary["commit"], primary["commit"]);
+    assert_eq!(secondary["commonDirectory"], primary["commonDirectory"]);
+    assert_eq!(
+        Path::new(secondary["worktree"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        linked.canonicalize().unwrap()
+    );
+
+    let output = background_command(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(LINKED_FIXTURE, &linked)
+        .env("GIT_DIR", main.join(".git"))
+        .env("GIT_WORK_TREE", &main)
+        .env("GIT_COMMON_DIR", main.join(".git"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    run(&linked, &["checkout", "--quiet", "--detach"]);
+    let detached = inspect(&service, &child);
+    assert!(detached["branch"].is_null());
+    assert!(detached["commit"]
+        .as_str()
+        .is_some_and(|value| value.len() >= 40));
+    assert_eq!(detached["commit"], primary["commit"]);
+}
+
+#[test]
 fn project_inventory_scans_codex_and_claude_resources() {
     let (_home, svc, _lock) = fresh_service("project-inventory");
     let root = svc.home.join("workspace/repo");
