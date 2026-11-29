@@ -6,7 +6,7 @@ import i18n from 'i18next'
 import { isTauri, getSessionSnapshot, getUsageRateLimits, getUsageSnapshots, getConfig, listThemes, setSoundEventRule, getActiveThemeBundle, setLanguage, getAppStateFlags } from '../services/tauriApi'
 import { usePetStore } from '../stores/petStore'
 import { useMarketStore } from '../stores/marketStore'
-import type { BackendSession, BackendSessionSnapshot, BackendConfig, BackendConfigSnapshot, ParsedMessage, ParsedMessageBlock } from '../services/tauriApi'
+import type { BackendSession, BackendSessionSnapshot, BackendConfig, BackendConfigSnapshot, ChatHistorySlice, ParsedMessage, ParsedMessageBlock } from '../services/tauriApi'
 import { useSessionStore } from '../stores/sessionStore'
 import { useConfigStore } from '../stores/configStore'
 import { useThemeStore } from '../stores/themeStore'
@@ -890,49 +890,19 @@ export function useConversationUpdates(enabled = true) {
     let unlisten: (() => void) | undefined
     let cancelled = false
 
-    listenForTauriEvent<{
-        sessionId: string
-        result: {
-          allMessages: ParsedMessage[]
-          newMessages: ParsedMessage[]
-          clearDetected: boolean
-          truncated?: boolean
-          totalCount?: number
-        }
-      }>(
+    listenForTauriEvent<{ sessionId: string; history: ChatHistorySlice }>(
       'conversation-update',
       (event) => {
-          const { sessionId, result } = event.payload
-          const store = useSessionStore.getState()
-
-          if (!store.sessions[sessionId]) return
-
-          if (result.clearDetected) {
-            store.setChatHistory(sessionId, mapParsedMessages(result.allMessages))
-            return
-          }
-
-          // Truncated payload: backend trimmed older messages from the
-          // streaming buffer, so allMessages is just the tail. Replacing the
-          // store with the tail can erase local messages that arrived between
-          // the initial tail load and the watcher update, causing a flash.
-          // Append only the genuinely-newer delta instead, keyed off the
-          // existing tail timestamp to avoid duplicating the initial-load
-          // window when the watcher fires for the first time.
-          if (result.truncated && result.newMessages.length > 0) {
-            const session = store.sessions[sessionId]
-            const lastTs = session.chatHistory.length > 0
-              ? session.chatHistory[session.chatHistory.length - 1].timestamp
-              : 0
-            const newChat = mapParsedMessages(result.newMessages)
-              .filter((m) => m.timestamp > lastTs)
-            if (newChat.length === 0) return
-            store.setChatHistory(sessionId, [...session.chatHistory, ...newChat])
-            return
-          }
-
-          // Non-truncated: allMessages is authoritative for the whole session.
-          store.setChatHistory(sessionId, mapParsedMessages(result.allMessages))
+        if (cancelled) return
+        const { sessionId, history } = event.payload
+        const store = useSessionStore.getState()
+        if (!store.sessions[sessionId]) return
+        store.setChatHistory(sessionId, mapParsedMessages(history.messages), {
+          hasMore: history.hasMore,
+          firstMessageId: history.firstMessageId ?? undefined,
+          totalCount: history.totalCount,
+          transcriptPath: history.transcriptPath ?? undefined,
+        })
       },
       (fn) => { unlisten = fn },
       () => cancelled,

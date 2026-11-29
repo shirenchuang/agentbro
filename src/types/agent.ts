@@ -265,7 +265,7 @@ export interface ChatToolCall {
 
 // Chat message types for conversation view
 export type ChatMessage =
-  | { role: 'user'; content: string; timestamp: number; images?: string[] }
+  | { role: 'user'; content: string; timestamp: number; images?: string[]; optimistic?: true }
   | {
       role: 'assistant'
       content: string

@@ -323,7 +323,7 @@ function mergeLocalUserMessages(remoteMessages: ChatMessage[], localMessages: Ch
   const latestRemoteTimestamp = remoteMessages.reduce((latest, message) => Math.max(latest, message.timestamp || 0), 0)
 
   for (const message of localMessages) {
-    if (message.role !== 'user') continue
+    if (message.role !== 'user' || !message.optimistic) continue
     const key = normalizedPromptText(message.content)
     if (!key || remoteUserKeys.has(key)) continue
     if (latestRemoteTimestamp > 0 && message.timestamp < latestRemoteTimestamp) continue
@@ -663,7 +663,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         case 'user_message': {
           const session = sessions[event.sessionId]
           if (session) {
-            const msg: ChatMessage = { role: 'user', content: event.content, timestamp: Date.now() }
+            const msg: ChatMessage = { role: 'user', content: event.content, timestamp: Date.now(), optimistic: true }
             sessions[event.sessionId] = {
               ...clearBlockingState(session),
               phase: 'processing',

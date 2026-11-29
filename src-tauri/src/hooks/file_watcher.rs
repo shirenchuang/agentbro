@@ -11,7 +11,8 @@ use notify::{Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 
 use super::conversation_parser::{
-    claude_projects_dir, projects_dirs_from_roots, ConversationParser, IncrementalParseResult,
+    claude_projects_dir, projects_dirs_from_roots, ChatHistorySlice, ConversationParser,
+    IncrementalParseResult,
 };
 
 /// Tauri event name emitted when new conversation messages are parsed.
@@ -23,8 +24,7 @@ pub const CONVERSATION_UPDATE_EVENT: &str = "conversation-update";
 pub struct ConversationUpdatePayload {
     /// The session ID extracted from the JSONL filename.
     pub session_id: String,
-    /// Incremental parse result with new + all messages.
-    pub result: IncrementalParseResult,
+    pub history: ChatHistorySlice,
 }
 
 /// Manages file watching for JSONL conversation files.
@@ -151,7 +151,7 @@ impl ConversationWatcher {
                     if !result.new_messages.is_empty() || result.clear_detected {
                         let payload = ConversationUpdatePayload {
                             session_id: session_id.clone(),
-                            result,
+                            history: result.into_island_history(path),
                         };
 
                         if let Err(e) = handle_clone.emit(CONVERSATION_UPDATE_EVENT, &payload) {
