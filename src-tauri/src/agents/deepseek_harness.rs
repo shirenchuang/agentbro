@@ -98,18 +98,33 @@ impl DeepSeekHarnessAdapter {
         Ok(package)
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn windows_desktop_cli(app: &Path) -> Option<PathBuf> {
+        if !app
+            .file_name()?
+            .eq_ignore_ascii_case("DeepSeek Harness.exe")
+            || !app.is_file()
+        {
+            return None;
+        }
+        let command = app.parent()?.join("resources/runtime/cli/bin/dsh.cmd");
+        command.is_file().then_some(command)
+    }
+
     fn command() -> Option<PathBuf> {
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
             return None;
         }
         let app = super::programs::installed_app_path_for_agent(ID)?;
         let app = Path::new(&app);
-        let command = if cfg!(target_os = "windows") {
-            app.parent()?.join("resources/runtime/cli/bin/dsh.cmd")
-        } else {
-            app.join("Contents/Resources/runtime/cli/bin/dsh")
-        };
-        command.is_file().then_some(command)
+        #[cfg(target_os = "windows")]
+        return Self::windows_desktop_cli(app);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let command = app.join("Contents/Resources/runtime/cli/bin/dsh");
+            command.is_file().then_some(command)
+        }
     }
 
     fn plugin_command(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
@@ -243,6 +258,30 @@ impl AgentAdapter for DeepSeekHarnessAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_windows_desktop_requires_the_packaged_cli() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let desktop = fixture.path().join("DeepSeek Harness.exe");
+        std::fs::write(&desktop, b"").unwrap();
+        assert_eq!(DeepSeekHarnessAdapter::windows_desktop_cli(&desktop), None);
+
+        let cli = fixture.path().join("resources/runtime/cli/bin/dsh.cmd");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, b"").unwrap();
+        assert_eq!(
+            DeepSeekHarnessAdapter::windows_desktop_cli(&desktop),
+            Some(cli)
+        );
+
+        let standalone = fixture.path().join("dsh.exe");
+        std::fs::rename(desktop, &standalone).unwrap();
+        assert_eq!(
+            DeepSeekHarnessAdapter::windows_desktop_cli(&standalone),
+            None
+        );
+    }
 
     #[test]
     fn harness_hook_reinstall_prepares_a_new_package_without_changing_the_old_one() {

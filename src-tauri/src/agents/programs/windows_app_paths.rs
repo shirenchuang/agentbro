@@ -108,10 +108,33 @@ fn app_search_path(executable: &Path, registered_names: &[String]) -> Option<Str
 }
 
 pub(super) fn gemini_install_location() -> Option<String> {
-    let key: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Gemini"
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    registered_install_location(
+        &[r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Gemini"],
+        "Gemini.exe",
+        |launcher| super::super::gemini_desktop::windows_release(launcher).is_some(),
+    )
+}
+
+pub(super) fn harness_install_location() -> Option<String> {
+    // The official NSIS installer derives its GUID from the com.deepseek.dsh app ID.
+    registered_install_location(
+        &[
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\1bf39983-50d0-5fe0-9ef4-cece76f67c5e",
+            r"Software\1bf39983-50d0-5fe0-9ef4-cece76f67c5e",
+        ],
+        "DeepSeek Harness.exe",
+        |launcher| {
+            super::super::deepseek_harness::DeepSeekHarnessAdapter::windows_desktop_cli(launcher)
+                .is_some()
+        },
+    )
+}
+
+fn registered_install_location(
+    keys: &[&str],
+    executable: &str,
+    matches_agent: impl Fn(&Path) -> bool,
+) -> Option<String> {
     let name: Vec<_> = "InstallLocation".encode_utf16().chain([0]).collect();
     [
         (HKEY_CURRENT_USER, 0),
@@ -120,13 +143,19 @@ pub(super) fn gemini_install_location() -> Option<String> {
     ]
     .into_iter()
     .find_map(|(hive, view)| {
-        let root = PathBuf::from(read_registered_path(hive, view, &key, Some(&name))?);
-        if !root.is_absolute() {
-            return None;
-        }
-        let launcher = root.join("Gemini.exe");
-        super::super::gemini_desktop::windows_release(&launcher)?;
-        launcher.into_os_string().into_string().ok()
+        keys.iter().find_map(|key| {
+            let key: Vec<_> = key.encode_utf16().chain([0]).collect();
+            let root = PathBuf::from(read_registered_path(hive, view, &key, Some(&name))?);
+            if !root.is_absolute() {
+                return None;
+            }
+            let launcher = root.join(executable);
+            if matches_agent(&launcher) {
+                launcher.into_os_string().into_string().ok()
+            } else {
+                None
+            }
+        })
     })
 }
 
@@ -237,6 +266,67 @@ mod tests {
                 .args(["delete", &self.key, "/f"])
                 .output();
         }
+    }
+
+    #[test]
+    fn harness_windows_reads_a_custom_registered_installation() {
+        use super::super::super::deepseek_harness::DeepSeekHarnessAdapter;
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&env::temp_dir()).unwrap();
+        let install_dir = fixture.path().join("Custom 安装目录");
+        let incomplete_dir = fixture.path().join("Incomplete install");
+        let executable = "DeepSeek Harness.exe";
+        for dir in [&install_dir, &incomplete_dir] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join(executable), b"").unwrap();
+        }
+        let cli = install_dir.join("resources/runtime/cli/bin/dsh.cmd");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, b"").unwrap();
+
+        let reg = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/reg.exe");
+        let key = format!(r"Software\AgentBro-Test-{}", uuid::Uuid::new_v4());
+        let stale_key = format!(r"{key}-stale");
+        let registration = TestRegistration {
+            reg: reg.clone(),
+            key: format!(r"HKCU\{key}"),
+        };
+        let stale = TestRegistration {
+            reg,
+            key: format!(r"HKCU\{stale_key}"),
+        };
+        stale.set(
+            &["/v", "InstallLocation"],
+            "REG_SZ",
+            incomplete_dir.to_str().unwrap(),
+        );
+        let expanded = format!(
+            r#""%TEMP%\{}\Custom 安装目录""#,
+            fixture.path().file_name().unwrap().to_str().unwrap()
+        );
+        registration.set(&["/v", "InstallLocation"], "REG_EXPAND_SZ", &expanded);
+
+        let resolve = || {
+            registered_install_location(&[&stale_key, &key], executable, |launcher| {
+                DeepSeekHarnessAdapter::windows_desktop_cli(launcher).is_some()
+            })
+        };
+        let found = resolve().map(PathBuf::from).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            install_dir.join(executable).canonicalize().unwrap()
+        );
+        assert_eq!(
+            DeepSeekHarnessAdapter::windows_desktop_cli(&found)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            cli.canonicalize().unwrap()
+        );
+
+        std::fs::remove_file(install_dir.join(executable)).unwrap();
+        assert_eq!(resolve(), None);
     }
 
     #[test]
