@@ -2390,6 +2390,65 @@ write_json_atomically = _agentbro_fail_revoke_save
     }
 
     #[test]
+    fn remote_pack_cleanup_restores_member_installations_when_saving_fails() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("isolated remote home");
+        let home = fixture.path();
+        let center = home.join(".agentbro/skills/demo");
+        write_remote_skill(&center, "demo", "center\n");
+        run_script(
+            home,
+            "execute_upsert_skill_pack",
+            serde_json::json!({
+                "pack": {"id": "team", "skillIds": ["demo"]},
+            }),
+        );
+        run_script(
+            home,
+            "execute_apply_skill_pack",
+            serde_json::json!({
+                "packId": "team", "targetAgents": ["codex", "claude-code"], "requestedMode": "copy",
+            }),
+        );
+        let args =
+            serde_json::json!({"packId": "team", "skillId": "demo", "alsoRemoveTargets": true});
+        let before = run_script(home, "preview_remove_skill_from_pack", args.clone());
+        assert_eq!(before["affectedTargets"].as_array().unwrap().len(), 2);
+        let mut reviewed = args.clone();
+        reviewed["reviewedPreview"] = before.clone();
+        let error = run_script_error_with_prelude(
+            home,
+            "execute_remove_skill_from_pack",
+            reviewed.clone(),
+            r#"
+def _agentbro_fail_member_save(path, value):
+    raise OSError("injected member removal failure")
+write_json_atomically = _agentbro_fail_member_save
+"#,
+        );
+        assert!(error.contains("injected member removal failure"), "{error}");
+        assert_eq!(
+            run_script(home, "preview_remove_skill_from_pack", args),
+            before
+        );
+        let targets: Vec<_> = before["affectedTargets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|target| Path::new(target["targetPath"].as_str().unwrap()).join("SKILL.md"))
+            .collect();
+        for target in &targets {
+            assert_eq!(
+                std::fs::read(target).unwrap(),
+                std::fs::read(center.join("SKILL.md")).unwrap()
+            );
+        }
+        run_script(home, "execute_remove_skill_from_pack", reviewed);
+        assert!(targets.iter().all(|target| !target.exists()));
+        assert!(center.join("SKILL.md").is_file());
+    }
+
+    #[test]
     fn remote_claude_program_status_reads_hook_commands_in_the_active_profile() {
         let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
             .expect("temporary remote home");

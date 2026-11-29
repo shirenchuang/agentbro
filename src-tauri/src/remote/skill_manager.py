@@ -5353,26 +5353,27 @@ def dispatch():
         pack = STATE["packs"].get(pack_id)
         if not pack:
             raise ValueError("Skill Pack not found")
-        if args.get("alsoRemoveTargets"):
-            _, agents, _, targets = inventory()
-            member_targets = [
-                target for target in targets_claimed_by_pack(pack_id, targets)
-                if target["skillId"] == skill_id
+        with staged_skill_removals() as stage:
+            if args.get("alsoRemoveTargets"):
+                _, agents, _, targets = inventory()
+                member_targets = [
+                    target for target in targets_claimed_by_pack(pack_id, targets)
+                    if target["skillId"] == skill_id
+                ]
+                validate_removal_review(
+                    args.get("reviewedPreview"), packId=pack_id, skillId=skill_id,
+                    affectedTargets=[affected_target(target, agents) for target in member_targets],
+                )
+                for target in member_targets:
+                    if len(target["claims"]) == 1:
+                        remove_target_distribution(target, stage)
+            filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[2] != skill_id)
+            pack["skillIds"] = [
+                item for item in pack.get("skillIds", [])
+                if item != skill_id
             ]
-            validate_removal_review(
-                args.get("reviewedPreview"), packId=pack_id, skillId=skill_id,
-                affectedTargets=[affected_target(target, agents) for target in member_targets],
-            )
-            for target in member_targets:
-                if len(target["claims"]) == 1:
-                    remove_target_distribution(target)
-        filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[2] != skill_id)
-        pack["skillIds"] = [
-            item for item in pack.get("skillIds", [])
-            if item != skill_id
-        ]
-        pack["revision"] = int(pack.get("revision", 1)) + 1
-        save_state()
+            pack["revision"] = int(pack.get("revision", 1)) + 1
+            save_state()
         return None
     if command == "list_managed_agents_v2":
         return overview()["agents"]

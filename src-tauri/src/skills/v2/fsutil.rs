@@ -613,8 +613,10 @@ pub(crate) fn replace_skill_directory_checked<P, T>(
     result
 }
 
+pub(crate) type StageSkillRemoval<'a> = dyn FnMut(&Path) -> Result<(), String> + 'a;
+
 pub(crate) fn with_staged_skill_removals<T>(
-    operation: impl FnOnce(&mut dyn FnMut(&Path) -> Result<(), String>) -> Result<T, String>,
+    operation: impl FnOnce(&mut StageSkillRemoval<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     use crate::data_dir::rename_path_if_absent;
 

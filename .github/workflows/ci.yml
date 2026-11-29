@@ -145,6 +145,8 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact skills::v2::tests::windows_skill_paths_adoption_restores_existing_skills_after_registration_fails'
       - name: Test Skill Pack revocation rollback
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact skills::v2::tests::windows_skill_paths_pack_revocation_restores_files_and_claims_on_commit_failure'
+      - name: Test Skill Pack membership cleanup rollback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::windows_skill_paths_pack_cleanup_'
       - name: Test Skill Manager recovery snapshots
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::snapshot_'
       - name: Test Skill Manager diagnosis repairs
