@@ -118,7 +118,7 @@ function ProjectHistoryDialog({ projectId, session, onClose }: { projectId: stri
     >
       <code>{session.cwd}</code>
       {!session.directoryExists && <p>{t('skills.conversationMigration.missingFolder')}</p>}
-      {copied && <p role="status">{t('skills.conversationMigration.claudeResumeCwd', { directory: session.cwd })}</p>}
+      {copied && <p role="status">{t('skills.conversationMigration.resumeCwd', { directory: session.cwd })}</p>}
       {!history && !error && <p role="status">{t('skills.conversationMigration.loading')}</p>}
       {error && <p className="sm2__error" role="alert">{error}</p>}
       {history?.readIssue && <p>{t(history.messages.length ? 'skills.conversationMigration.partiallyReadable' : 'skills.conversationMigration.unreadable')}</p>}

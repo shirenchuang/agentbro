@@ -94,6 +94,10 @@ export type ConversationMigrationDirection =
   | 'antigravityToCodex' | 'codexToAntigravity'
   | 'antigravityToClaudeCode' | 'claudeCodeToAntigravity'
   | 'antigravityToZcode' | 'zcodeToAntigravity'
+  | 'opencodeToCodex' | 'codexToOpencode'
+  | 'opencodeToClaudeCode' | 'claudeCodeToOpencode'
+  | 'opencodeToZcode' | 'zcodeToOpencode'
+  | 'opencodeToAntigravity' | 'antigravityToOpencode'
 
 export interface ConversationMigrationPreview {
   revision: string

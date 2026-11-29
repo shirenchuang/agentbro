@@ -1,6 +1,6 @@
 use super::{
-    codex, in_project_scope, project_path, ConversationAgent, HandoffBundle, MigratedConversation,
-    PortableMessage, PortableSession, ReturnContext, SessionSummary,
+    codex, in_project_scope, native_directory, project_path, ConversationAgent, HandoffBundle,
+    MigratedConversation, PortableMessage, PortableSession, ReturnContext, SessionSummary,
 };
 use crate::agents::{claude_code::configured_config_root, executable};
 use crate::hooks::conversation_parser::ChatRole;
@@ -457,19 +457,6 @@ fn import_at(projects: &Path, bundle: &HandoffBundle) -> Result<Vec<MigratedConv
         });
     }
     Ok(result)
-}
-
-fn native_directory(target: &Path) -> Result<String, String> {
-    let name = target
-        .to_str()
-        .ok_or("The Claude Code target folder is not valid UTF-8.")?;
-    if cfg!(windows) {
-        if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
-            return Ok(format!(r"\\{unc}"));
-        }
-        return Ok(name.strip_prefix(r"\\?\").unwrap_or(name).to_owned());
-    }
-    Ok(name.to_owned())
 }
 
 fn project_slug(directory: &str) -> String {

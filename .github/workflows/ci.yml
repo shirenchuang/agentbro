@@ -54,6 +54,8 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Test migration with native OpenCode 1.x and 2.x
+        run: node scripts/test-opencode-conversation-migration.mjs
 
   windows-check:
     name: Windows (Rust check)
@@ -119,6 +121,8 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::zcode_history::tests'
       - name: Test project conversation migration
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::session_migration::'
+      - name: Test migration with native OpenCode 1.x and 2.x
+        run: node scripts/test-opencode-conversation-migration.mjs
       - name: Test concurrent Island preference saves
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE config::tests::island_preferences_

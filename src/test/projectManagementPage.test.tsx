@@ -891,10 +891,13 @@ describe('ProjectManagementPage', () => {
     expect(migrate).toHaveBeenCalledExactlyOnceWith(selection, 'reverse-preview')
   })
 
-  it('copies the native Claude Code resume command for the mapped project', async () => {
+  it.each([
+    { target: 'Claude Code', direction: 'codexToClaudeCode', resume: 'claude --resume', id: '1dee7df9-9ae0-408c-a410-c1a5e1e0b754' },
+    { target: 'OpenCode', direction: 'codexToOpencode', resume: 'opencode --session', id: 'ses_agentbro_migration_fixture' },
+  ])('copies the native $target resume command for the mapped project', async ({ target, direction, resume, id }) => {
     await i18n.changeLanguage('en')
     vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
-    const directory = '/projects/Claude workspace'
+    const directory = '/projects/迁移 Workspace'
     vi.mocked(openDialog).mockResolvedValue(directory)
     const session = { id: 'codex-source', title: 'Review the build', cwd: '/Users/me/agentbro', archived: false, updatedAt: null, directoryExists: true }
     vi.spyOn(skillApiV2, 'listProjectConversations').mockResolvedValue([session])
@@ -907,7 +910,6 @@ describe('ProjectManagementPage', () => {
         ] }],
       },
     })
-    const id = '1dee7df9-9ae0-408c-a410-c1a5e1e0b754'
     const migrate = vi.spyOn(skillApiV2, 'migrateProjectConversations').mockResolvedValue([{ sourceId: session.id, targetId: id, reused: false }])
     const writeText = vi.fn().mockResolvedValue(undefined)
     const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
@@ -915,16 +917,16 @@ describe('ProjectManagementPage', () => {
     try {
       render(<ProjectManagementPage />)
       fireEvent.click(await screen.findByRole('button', { name: 'Conversations' }))
-      fireEvent.change(screen.getByRole('combobox', { name: 'Migration direction' }), { target: { value: 'codexToClaudeCode' } })
+      fireEvent.change(screen.getByRole('combobox', { name: 'Migration direction' }), { target: { value: direction } })
       fireEvent.click(await screen.findByRole('checkbox', { name: /Review the build/ }))
       fireEvent.click(screen.getByRole('button', { name: 'Choose folder' }))
       await screen.findByText(directory)
       fireEvent.click(screen.getByRole('button', { name: 'Preview migration' }))
       const dialog = await screen.findByRole('dialog', { name: 'Preview migration' })
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Migrate to Claude Code' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Migrate to ' + target }))
       fireEvent.click(await screen.findByRole('button', { name: 'Copy resume command' }))
-      expect(migrate).toHaveBeenCalledExactlyOnceWith({ projectId: 'project-1', direction: 'codexToClaudeCode', sessionIds: [session.id], targetDirectory: directory }, 'claude-preview')
-      expect(writeText).toHaveBeenCalledExactlyOnceWith(`claude --resume ${id}`)
+      expect(migrate).toHaveBeenCalledExactlyOnceWith({ projectId: 'project-1', direction, sessionIds: [session.id], targetDirectory: directory }, 'claude-preview')
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(`${resume} ${id}`)
       expect(await screen.findByText('Resume command copied.')).toBeInTheDocument()
 
       const pending = deferred<void>()
@@ -934,7 +936,7 @@ describe('ProjectManagementPage', () => {
       expect(button).toBeDisabled()
       expect(screen.queryByText('Resume command copied.')).not.toBeInTheDocument()
       fireEvent.click(button)
-      expect(copy).toHaveBeenCalledExactlyOnceWith(`claude --resume ${id}`)
+      expect(copy).toHaveBeenCalledExactlyOnceWith(`${resume} ${id}`)
 
       await act(async () => { pending.reject(new Error('Clipboard unavailable')) })
       expect(screen.getByRole('alert')).toHaveTextContent('Clipboard unavailable')

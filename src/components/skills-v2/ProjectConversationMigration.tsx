@@ -9,7 +9,7 @@ import { PreviewDialog } from './PreviewDialog'
 import { writeClipboardText } from './clipboard'
 import './ProjectConversationMigration.css'
 
-const agents = { codex: 'Codex', zcode: 'ZCode', 'claude-code': 'Claude Code', antigravity: 'Antigravity' }
+const agents = { codex: 'Codex', zcode: 'ZCode', 'claude-code': 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode' }
 
 const directions = [
   { id: 'zcodeToCodex', source: 'zcode', target: 'codex' },
@@ -24,6 +24,14 @@ const directions = [
   { id: 'claudeCodeToAntigravity', source: 'claude-code', target: 'antigravity' },
   { id: 'antigravityToZcode', source: 'antigravity', target: 'zcode' },
   { id: 'zcodeToAntigravity', source: 'zcode', target: 'antigravity' },
+  { id: 'opencodeToCodex', source: 'opencode', target: 'codex' },
+  { id: 'codexToOpencode', source: 'codex', target: 'opencode' },
+  { id: 'opencodeToClaudeCode', source: 'opencode', target: 'claude-code' },
+  { id: 'claudeCodeToOpencode', source: 'claude-code', target: 'opencode' },
+  { id: 'opencodeToZcode', source: 'opencode', target: 'zcode' },
+  { id: 'zcodeToOpencode', source: 'zcode', target: 'opencode' },
+  { id: 'opencodeToAntigravity', source: 'opencode', target: 'antigravity' },
+  { id: 'antigravityToOpencode', source: 'antigravity', target: 'opencode' },
 ] as const
 
 export function ProjectConversationMigration({ projectId, rootPath }: { projectId: string; rootPath: string }) {
@@ -147,8 +155,8 @@ function ConversationSelection({ direction, projectId, rootPath }: {
     try {
       if (target === 'codex') await skillApiV2.openMigratedCodexThread(id)
       else if (target === 'zcode') await agentApi.openApp('zcode')
-      else if (target === 'claude-code') {
-        await writeClipboardText(`claude --resume ${id}`)
+      else if (target === 'claude-code' || target === 'opencode') {
+        await writeClipboardText(target === 'opencode' ? `opencode --session ${id}` : `claude --resume ${id}`)
         if (view.isSelected()) setCopiedResume(true)
       }
     } catch (cause) {
@@ -158,8 +166,8 @@ function ConversationSelection({ direction, projectId, rootPath }: {
       if (view.isSelected()) setBusy(false)
     }
   }
-  const openLabel = target === 'antigravity' ? null : { codex: 'openCodex', zcode: 'openZcode', 'claude-code': 'copyResume' }[target]
-  const migrateLabel = { codex: 'migrate', zcode: 'migrateZcode', 'claude-code': 'migrateClaude', antigravity: 'saveMarkdown' }[target]
+  const openLabel = target === 'antigravity' ? null : { codex: 'openCodex', zcode: 'openZcode', 'claude-code': 'copyResume', opencode: 'copyResume' }[target]
+  const migrateLabel = { codex: 'migrate', zcode: 'migrateZcode', 'claude-code': 'migrateClaude', antigravity: 'saveMarkdown', opencode: 'migrateOpencode' }[target]
   const confirmAction = handoffOnly ? 'markdown' : 'migrate'
 
   return (
@@ -200,7 +208,7 @@ function ConversationSelection({ direction, projectId, rootPath }: {
       {saved && <p role="status">{text('saved')}</p>}
       {result && result.conversations.length > 0 && (
         <>
-          {target === 'claude-code' && <p>{t('skills.conversationMigration.claudeResumeCwd', { directory: result.directory })}</p>}
+          {(target === 'claude-code' || target === 'opencode') && <p>{t('skills.conversationMigration.resumeCwd', { directory: result.directory })}</p>}
           {copiedResume && <p role="status">{text('resumeCopied')}</p>}
           {targetError && <p className="sm2__error" role="alert">{targetError}</p>}
           <ul className="sm2-conversation-migration__results" aria-label={text('results')}>
