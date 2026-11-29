@@ -1686,10 +1686,12 @@ pub(crate) fn installed_app_path_for_agent(agent_id: &str) -> Option<String> {
 
 fn installed_app_path(agent_id: &str, meta: &ProgramMetadata) -> Option<String> {
     #[cfg(target_os = "windows")]
-    if agent_id == super::gemini_desktop::ID {
-        if let Some(path) = windows_app_paths::gemini_install_location() {
-            return Some(path);
-        }
+    if let Some(path) = match agent_id {
+        super::gemini_desktop::ID => windows_app_paths::gemini_install_location(),
+        "deepseek-harness" => windows_app_paths::harness_install_location(),
+        _ => None,
+    } {
+        return Some(path);
     }
     let existing = app_path_candidates(agent_id, meta)
         .into_iter()
@@ -1738,6 +1740,11 @@ fn macos_agent_bundle_ids(agent_id: &str) -> &[&str] {
 }
 
 fn app_path_matches_agent(agent_id: &str, path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    if agent_id == "deepseek-harness" {
+        return super::deepseek_harness::DeepSeekHarnessAdapter::windows_desktop_cli(path)
+            .is_some();
+    }
     if agent_id == super::gemini_desktop::ID {
         #[cfg(target_os = "macos")]
         return super::gemini_desktop::is_macos_bundle(path);
@@ -1969,6 +1976,7 @@ fn windows_registration_names(agent_id: &str, meta: &ProgramMetadata) -> Vec<Str
         .into_iter()
         .filter(|name| !name.eq_ignore_ascii_case("Launcher.exe"))
         .filter(|name| match agent_id {
+            "deepseek-harness" => name.eq_ignore_ascii_case("DeepSeek Harness.exe"),
             "codebuddycn" | "codybuddycn" => !name.eq_ignore_ascii_case("CodeBuddy.exe"),
             "easyclaw-v2" => !name.eq_ignore_ascii_case("EasyClaw.exe"),
             "antigravity" => !name.eq_ignore_ascii_case("agy.exe"),
@@ -3496,6 +3504,7 @@ esac
         assert!(names("cline").is_empty());
         assert!(names("qwenwork-cn").contains(&"QwenWorkCN.exe".to_string()));
         assert!(!names("qwenwork-cn").contains(&"Launcher.exe".to_string()));
+        assert_eq!(names("deepseek-harness"), ["DeepSeek Harness.exe"]);
         assert_eq!(names("easyclaw-v2"), ["EasyClaw V2.exe"]);
         assert!(!names("codebuddycn")
             .iter()
