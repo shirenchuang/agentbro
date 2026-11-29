@@ -133,8 +133,16 @@ describe('settings island menu', () => {
     })
     render(<SettingsApp onClose={vi.fn()} />)
 
+    expect(screen.getByRole('dialog', { name: 'settings.welcomeTitle' })).toHaveAttribute('open')
+    const island = screen.getByRole('radio', { name: /settings.surfaceIsland/ })
+    const start = screen.getByRole('button', { name: 'settings.welcomeContinue' })
+    expect(island).toHaveFocus()
+    fireEvent.keyDown(island, { key: 'Tab', shiftKey: true })
+    expect(start).toHaveFocus()
+    fireEvent.keyDown(start, { key: 'Tab' })
+    expect(island).toHaveFocus()
     fireEvent.click(screen.getByRole('radio', { name: /settings.surfacePet/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'settings.welcomeContinue' }))
+    fireEvent.click(start)
 
     await waitFor(() => expect(useConfigStore.getState().analyticsConsentPromptCompleted).toBe(true))
     expect(useConfigStore.getState().analyticsEnabled).toBe(true)
