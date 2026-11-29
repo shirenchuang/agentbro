@@ -62,13 +62,36 @@ fn find_registration(
 
 pub(super) fn launch_command(executable: &Path, registered_names: &[String]) -> Command {
     let mut command = Command::new(executable);
-    if let Some(path) = app_search_path(executable, registered_names) {
+    let mut directories: Vec<_> = app_search_path(executable, registered_names)
+        .iter()
+        .flat_map(env::split_paths)
+        .filter(|directory| directory.is_absolute())
+        .collect();
+    let mut changed = !directories.is_empty();
+    if let Some(inherited) = env::var_os("PATH") {
+        directories.extend(env::split_paths(&inherited));
+    }
+    if let Some(saved) = crate::platform::windows_environment::saved_path() {
+        for directory in env::split_paths(&saved).filter(|directory| directory.is_absolute()) {
+            if !directories.contains(&directory) {
+                directories.push(directory);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return command;
+    }
+    if let Ok(path) = env::join_paths(directories) {
         command.env("PATH", path);
     }
     command
 }
 
-fn app_search_path(executable: &Path, registered_names: &[String]) -> Option<std::ffi::OsString> {
+fn app_search_path(executable: &Path, registered_names: &[String]) -> Option<String> {
+    if registered_names.is_empty() {
+        return None;
+    }
     let selected = executable.canonicalize().ok()?;
     let registration = find_registration(registered_names, |path| {
         Path::new(path)
@@ -76,22 +99,12 @@ fn app_search_path(executable: &Path, registered_names: &[String]) -> Option<std
             .is_ok_and(|registered| registered == selected)
     })?;
     let name: Vec<_> = "Path".encode_utf16().chain([0]).collect();
-    let prefix = read_registered_text(
+    read_registered_text(
         registration.hive,
         registration.view,
         &registration.key,
         Some(&name),
-    )?;
-    let mut paths: Vec<_> = env::split_paths(&prefix)
-        .filter(|directory| directory.is_absolute())
-        .collect();
-    if paths.is_empty() {
-        return None;
-    }
-    if let Some(inherited) = env::var_os("PATH") {
-        paths.extend(env::split_paths(&inherited));
-    }
-    env::join_paths(paths).ok()
+    )
 }
 
 pub(super) fn gemini_install_location() -> Option<String> {
@@ -241,11 +254,6 @@ mod tests {
             find_registered(&names, |_| true).as_deref(),
             executable.to_str()
         );
-        assert!(launch_command(&executable, &names)
-            .get_envs()
-            .next()
-            .is_none());
-
         let fixture =
             crate::skills::installer::TempInstallDir::create_in(&env::temp_dir()).unwrap();
         let lib = fixture.path().join("Shared helpers 路径");
@@ -271,7 +279,7 @@ mod tests {
                 .status
                 .success()
         };
-        assert!(!dependency_is_found(Command::new(&executable)));
+        assert!(!dependency_is_found(launch_command(&executable, &[])));
 
         let command = launch_command(&executable, &names);
         let (_, value) = command.get_envs().next().unwrap();
@@ -283,18 +291,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             [lib.canonicalize().unwrap(), extra.canonicalize().unwrap()]
         );
-        assert_eq!(
-            &directories[2..],
-            inherited
-                .as_ref()
-                .map(|path| env::split_paths(path).collect::<Vec<_>>())
-                .unwrap_or_default()
-        );
+        let inherited_directories: Vec<_> = inherited.iter().flat_map(env::split_paths).collect();
+        assert!(directories[2..].starts_with(&inherited_directories));
         assert!(dependency_is_found(command));
         assert!(env::var_os("PATH") == inherited);
 
         let other = fixture.path().join("where.exe");
         std::fs::copy(&executable, &other).unwrap();
-        assert!(launch_command(&other, &names).get_envs().next().is_none());
+        assert!(!dependency_is_found(launch_command(&other, &names)));
     }
 }
