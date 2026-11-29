@@ -1326,10 +1326,7 @@ pub fn install_health(profile: &AgentIntegrationProfile, path: &Path) -> HookIns
         InstallationKind::ExecutableHookFiles => executable_hook_files_health(profile, path),
         InstallationKind::PluginFile => plugin_file_health(profile, path),
         InstallationKind::PluginDirectory => plugin_directory_health(profile, path),
-        InstallationKind::DeepSeekHarnessPlugin if is_installed_at(profile, path) => {
-            HookInstallHealth::Installed
-        }
-        InstallationKind::DeepSeekHarnessPlugin => HookInstallHealth::NotInstalled,
+        InstallationKind::DeepSeekHarnessPlugin => DeepSeekHarnessAdapter::plugin_health(path),
     }
 }
 
@@ -3671,6 +3668,40 @@ export default server;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_hook_health_detects_an_outdated_installed_bridge() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let manifest = fixture.path().join("package.json");
+        let profile = deepseek_harness_profile();
+        let bridge = fixture
+            .path()
+            .join("node_modules/agentbro-bridge-deepseek-harness/index.js");
+        std::fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            r#"{"dsh":{"profile":{"bundles":["agentbro-bridge-deepseek-harness"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NotInstalled
+        );
+
+        std::fs::write(&bridge, b"export function apply() {}").unwrap();
+        assert!(is_installed_at(&profile, &manifest));
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NeedsReinstall
+        );
+
+        std::fs::write(bridge, include_bytes!("deepseek_harness_bridge.js")).unwrap();
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::Installed
+        );
+    }
 
     #[test]
     fn json_hook_install_preserves_malformed_settings() {

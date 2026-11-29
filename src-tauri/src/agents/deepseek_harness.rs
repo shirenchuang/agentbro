@@ -1,9 +1,10 @@
-use super::{AdapterStatus, AgentAdapter, AgentEvent};
+use super::{profiles::HookInstallHealth, AdapterStatus, AgentAdapter, AgentEvent};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const ID: &str = "deepseek-harness";
 const PLUGIN: &str = "agentbro-bridge-deepseek-harness";
+const BRIDGE: &[u8] = include_bytes!("deepseek_harness_bridge.js");
 
 pub struct DeepSeekHarnessAdapter;
 
@@ -18,22 +19,32 @@ impl DeepSeekHarnessAdapter {
     }
 
     pub(super) fn plugin_enabled(manifest_path: &Path) -> bool {
-        let manifest: Option<Value> = std::fs::read(manifest_path)
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok());
-        manifest.is_some_and(|manifest| {
-            manifest
-                .pointer("/dsh/profile/bundles")
-                .and_then(Value::as_array)
-                .is_some_and(|bundles| bundles.iter().any(|bundle| bundle == PLUGIN))
-                && manifest_path.parent().is_some_and(|profile| {
-                    profile
-                        .join("node_modules")
-                        .join(PLUGIN)
-                        .join("index.js")
-                        .is_file()
-                })
-        })
+        Self::installed_plugin_entry(manifest_path).is_some()
+    }
+
+    fn installed_plugin_entry(manifest_path: &Path) -> Option<PathBuf> {
+        let manifest: Value = serde_json::from_slice(&std::fs::read(manifest_path).ok()?).ok()?;
+        let bundles = manifest.pointer("/dsh/profile/bundles")?.as_array()?;
+        if !bundles.iter().any(|bundle| bundle == PLUGIN) {
+            return None;
+        }
+        let path = manifest_path
+            .parent()?
+            .join("node_modules")
+            .join(PLUGIN)
+            .join("index.js");
+        path.is_file().then_some(path)
+    }
+
+    pub(super) fn plugin_health(manifest_path: &Path) -> HookInstallHealth {
+        let Some(path) = Self::installed_plugin_entry(manifest_path) else {
+            return HookInstallHealth::NotInstalled;
+        };
+        if std::fs::read(path).is_ok_and(|code| code == BRIDGE) {
+            HookInstallHealth::Installed
+        } else {
+            HookInstallHealth::NeedsReinstall
+        }
     }
 
     fn command() -> Option<PathBuf> {
@@ -108,10 +119,7 @@ impl AgentAdapter for DeepSeekHarnessAdapter {
             package.join("bundle.yml"),
             format!("- insert:\n    - id: {PLUGIN}\n      name: {PLUGIN}\n"),
         )?;
-        std::fs::write(
-            package.join("index.js"),
-            include_bytes!("deepseek_harness_bridge.js"),
-        )?;
+        std::fs::write(package.join("index.js"), BRIDGE)?;
         Self::plugin_command(&[
             "add",
             &format!("file:{}", package.display()),
