@@ -1568,7 +1568,7 @@ fn command_output_with_timeout(
     command_output_with_timeout_named(command, timeout, cancel, "GitHub clone attempt")
 }
 
-fn command_output_with_timeout_named(
+pub(crate) fn command_output_with_timeout_named(
     command: &mut Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
@@ -1583,7 +1583,7 @@ fn command_output_with_timeout_named(
             Ok(Some(_)) => {
                 return child
                     .wait_with_output()
-                    .map_err(|e| format!("Failed to read git clone result: {e}"));
+                    .map_err(|e| format!("Failed to read {operation} result: {e}"));
             }
             Ok(None) if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) => {
                 terminate_child_process_group(&mut child);

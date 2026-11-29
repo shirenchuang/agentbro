@@ -2,6 +2,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod codex_source;
+mod opencode;
 pub(super) mod project_activity;
 pub(super) mod project_discovery;
 mod zcode;
@@ -24,6 +25,7 @@ pub enum ConversationAgent {
     Zcode,
     ClaudeCode,
     Antigravity,
+    Opencode,
 }
 
 impl ConversationAgent {
@@ -40,6 +42,7 @@ impl ConversationAgent {
             Self::Zcode => "zcode",
             Self::ClaudeCode => "claude-code",
             Self::Antigravity => "antigravity",
+            Self::Opencode => "opencode",
         }
     }
 
@@ -49,6 +52,7 @@ impl ConversationAgent {
             Self::Zcode => "ZCode",
             Self::ClaudeCode => "Claude Code",
             Self::Antigravity => "Antigravity",
+            Self::Opencode => "OpenCode",
         }
     }
 }
@@ -69,6 +73,14 @@ pub enum MigrationDirection {
     ClaudeCodeToAntigravity,
     AntigravityToZcode,
     ZcodeToAntigravity,
+    OpencodeToCodex,
+    CodexToOpencode,
+    OpencodeToClaudeCode,
+    ClaudeCodeToOpencode,
+    OpencodeToZcode,
+    ZcodeToOpencode,
+    OpencodeToAntigravity,
+    AntigravityToOpencode,
 }
 
 impl MigrationDirection {
@@ -92,6 +104,22 @@ impl MigrationDirection {
             ),
             Self::AntigravityToZcode => (ConversationAgent::Antigravity, ConversationAgent::Zcode),
             Self::ZcodeToAntigravity => (ConversationAgent::Zcode, ConversationAgent::Antigravity),
+            Self::OpencodeToCodex => (ConversationAgent::Opencode, ConversationAgent::Codex),
+            Self::CodexToOpencode => (ConversationAgent::Codex, ConversationAgent::Opencode),
+            Self::OpencodeToClaudeCode => {
+                (ConversationAgent::Opencode, ConversationAgent::ClaudeCode)
+            }
+            Self::ClaudeCodeToOpencode => {
+                (ConversationAgent::ClaudeCode, ConversationAgent::Opencode)
+            }
+            Self::OpencodeToZcode => (ConversationAgent::Opencode, ConversationAgent::Zcode),
+            Self::ZcodeToOpencode => (ConversationAgent::Zcode, ConversationAgent::Opencode),
+            Self::OpencodeToAntigravity => {
+                (ConversationAgent::Opencode, ConversationAgent::Antigravity)
+            }
+            Self::AntigravityToOpencode => {
+                (ConversationAgent::Antigravity, ConversationAgent::Opencode)
+            }
         }
     }
 }
@@ -218,6 +246,10 @@ fn source_summaries(
             .into_iter()
             .map(|row| row.summary)
             .collect()),
+        ConversationAgent::Opencode => match scope {
+            Some(roots) => opencode::Client::discover()?.catalog(roots),
+            None => Ok(Vec::new()),
+        },
     }
 }
 
@@ -423,6 +455,21 @@ fn read_conversations(
                 }
             }
         }
+        ConversationAgent::Opencode => {
+            let cli = opencode::Client::discover()?;
+            for summary in cli.catalog(scope)? {
+                if selected.remove(&summary.id) {
+                    let (summary, messages, issue) = cli.read(summary, scope);
+                    conversations.push(portable_session(
+                        summary,
+                        messages,
+                        issue,
+                        None,
+                        &mut git_by_directory,
+                    ));
+                }
+            }
+        }
     }
     if !selected.is_empty() {
         return Err(
@@ -502,6 +549,19 @@ fn existing_directory(path: &Path) -> Result<PathBuf, String> {
         return Err("Choose an existing local target directory.".to_string());
     }
     path.canonicalize().map_err(|err| err.to_string())
+}
+
+fn native_directory(target: &Path) -> Result<String, String> {
+    let name = target
+        .to_str()
+        .ok_or("The target folder is not valid UTF-8.")?;
+    if cfg!(windows) {
+        if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!(r"\\{unc}"));
+        }
+        return Ok(name.strip_prefix(r"\\?\").unwrap_or(name).to_owned());
+    }
+    Ok(name.to_owned())
 }
 
 fn project_path(path: &Path) -> Option<PathBuf> {
@@ -695,6 +755,11 @@ pub async fn migrate(
         }
         ConversationAgent::Antigravity => {
             Err("Save a handoff to continue the conversation in Antigravity.".to_string())
+        }
+        ConversationAgent::Opencode => {
+            tokio::task::spawn_blocking(move || opencode::import(&bundle))
+                .await
+                .map_err(|err| err.to_string())?
         }
     }
 }
