@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { join } from '@tauri-apps/api/path'
@@ -57,9 +57,10 @@ function ConversationSelection({ direction, projectId, rootPath }: {
   const [selected, setSelected] = useState<string[]>([])
   const [targetDirectory, setTargetDirectory] = useState(rootPath)
   const [preview, setPreview] = useState<{ selection: ConversationMigrationSelection; value: ConversationMigrationPreview } | null>(null)
-  const [result, setResult] = useState<MigratedConversation[]>([])
-  const [resultDirectory, setResultDirectory] = useState('')
+  const [result, setResult] = useState<{ conversations: MigratedConversation[]; directory: string } | null>(null)
   const [copiedResume, setCopiedResume] = useState(false)
+  const [targetError, setTargetError] = useState<string | null>(null)
+  const targetActionPending = useRef(false)
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -90,8 +91,6 @@ function ConversationSelection({ direction, projectId, rootPath }: {
     setBusy(true)
     setError(null)
     setSaved(false)
-    setCopiedResume(false)
-    setResult([])
     try {
       const value = await skillApiV2.previewProjectConversationMigration(selection)
       if (view.isSelected()) setPreview({ selection, value })
@@ -123,8 +122,9 @@ function ConversationSelection({ direction, projectId, rootPath }: {
       } else {
         const migrated = await skillApiV2.migrateProjectConversations(selection, value.revision)
         if (view.isSelected()) {
-          setResult(migrated)
-          setResultDirectory(value.bundle.targetDirectory)
+          setResult({ conversations: migrated, directory: value.bundle.targetDirectory })
+          setCopiedResume(false)
+          setTargetError(null)
         }
       }
       if (view.isSelected()) setPreview(null)
@@ -138,11 +138,24 @@ function ConversationSelection({ direction, projectId, rootPath }: {
   const title = (row: ProjectConversationSummary) => row.title || row.id
   const text = (key: string) => t('skills.conversationMigration.' + key)
   const openTarget = async (id: string) => {
-    if (target === 'codex') await skillApiV2.openMigratedCodexThread(id)
-    else if (target === 'zcode') await agentApi.openApp('zcode')
-    else if (target === 'claude-code') {
-      await writeClipboardText(`claude --resume ${id}`)
-      setCopiedResume(true)
+    const view = captureProjectView(projectId)
+    if (busy || targetActionPending.current || !view.isSelected()) return
+    targetActionPending.current = true
+    setBusy(true)
+    setTargetError(null)
+    setCopiedResume(false)
+    try {
+      if (target === 'codex') await skillApiV2.openMigratedCodexThread(id)
+      else if (target === 'zcode') await agentApi.openApp('zcode')
+      else if (target === 'claude-code') {
+        await writeClipboardText(`claude --resume ${id}`)
+        if (view.isSelected()) setCopiedResume(true)
+      }
+    } catch (cause) {
+      if (view.isSelected()) setTargetError(String(cause))
+    } finally {
+      targetActionPending.current = false
+      if (view.isSelected()) setBusy(false)
     }
   }
   const openLabel = target === 'antigravity' ? null : { codex: 'openCodex', zcode: 'openZcode', 'claude-code': 'copyResume' }[target]
@@ -185,21 +198,22 @@ function ConversationSelection({ direction, projectId, rootPath }: {
         </>
       )}
       {saved && <p role="status">{text('saved')}</p>}
-      {result.length > 0 && target === 'claude-code' && (
-        <p>{t('skills.conversationMigration.claudeResumeCwd', { directory: resultDirectory })}</p>
-      )}
-      {copiedResume && <p role="status">{text('resumeCopied')}</p>}
-      {result.length > 0 && (
-        <ul className="sm2-conversation-migration__results" aria-label={text('results')}>
-          {result.map((row) => (
-            <li key={row.sourceId}>
-              <span>{sessions?.find((session) => session.id === row.sourceId)?.title || row.sourceId}</span>
-              <span>{row.reused ? text('alreadyImported') : text('imported')}</span>
-              <code>{row.targetId}</code>
-              {openLabel && <button className="sm2__btn" onClick={() => void openTarget(row.targetId).catch((cause: unknown) => setError(String(cause)))}>{text(openLabel)}</button>}
-            </li>
-          ))}
-        </ul>
+      {result && result.conversations.length > 0 && (
+        <>
+          {target === 'claude-code' && <p>{t('skills.conversationMigration.claudeResumeCwd', { directory: result.directory })}</p>}
+          {copiedResume && <p role="status">{text('resumeCopied')}</p>}
+          {targetError && <p className="sm2__error" role="alert">{targetError}</p>}
+          <ul className="sm2-conversation-migration__results" aria-label={text('results')}>
+            {result.conversations.map((row) => (
+              <li key={row.sourceId}>
+                <span>{sessions?.find((session) => session.id === row.sourceId)?.title || row.sourceId}</span>
+                <span>{row.reused ? text('alreadyImported') : text('imported')}</span>
+                <code>{row.targetId}</code>
+                {openLabel && <button type="button" className="sm2__btn" disabled={busy} onClick={() => void openTarget(row.targetId)}>{text(openLabel)}</button>}
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       {preview && (
         <PreviewDialog

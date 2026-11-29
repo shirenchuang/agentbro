@@ -774,7 +774,7 @@ describe('ProjectManagementPage', () => {
     })
   })
 
-  it('reviews selected ZCode transcripts and maps the same preview to export and Codex import', async () => {
+  it('keeps completed Codex migration shortcuts through another review, cancellation, and export', async () => {
     await i18n.changeLanguage('en')
     vi.spyOn(tauriApi, 'isTauri').mockReturnValue(true)
     vi.mocked(openDialog).mockResolvedValue('/projects/target')
@@ -819,17 +819,36 @@ describe('ProjectManagementPage', () => {
     expect(within(dialog).getByText('main')).toHaveTextContent(/^main$/)
     expect(within(dialog).getByText('a'.repeat(40))).toBeInTheDocument()
     expect(migrate).not.toHaveBeenCalled()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save handoff' }))
-    await screen.findByText('Handoff saved.')
-    expect(save).toHaveBeenCalledWith(selection, 'verified-content', '/exports/handoff.zip')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Preview migration' }))
-    const nextDialog = await screen.findByRole('dialog', { name: 'Preview migration' })
-    fireEvent.click(within(nextDialog).getByRole('button', { name: 'Migrate to Codex' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Migrate to Codex' }))
     expect(await screen.findByText('Already migrated')).toBeInTheDocument()
     expect(migrate).toHaveBeenCalledExactlyOnceWith(selection, 'verified-content')
-    fireEvent.click(screen.getByRole('button', { name: 'Open in Codex' }))
+
+    review.mockRejectedValueOnce(new Error('Could not read the new selection'))
+    const previewButton = screen.getByRole('button', { name: 'Preview migration' })
+    fireEvent.click(previewButton)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not read the new selection')
+    const openButton = screen.getByRole('button', { name: 'Open in Codex' })
+
+    fireEvent.click(previewButton)
+    const nextDialog = await screen.findByRole('dialog', { name: 'Preview migration' })
+    fireEvent.click(within(nextDialog).getByRole('button', { name: 'Cancel' }))
+    expect(openButton).toBeInTheDocument()
+
+    fireEvent.click(previewButton)
+    const exportDialog = await screen.findByRole('dialog', { name: 'Preview migration' })
+    fireEvent.click(within(exportDialog).getByRole('button', { name: 'Save handoff' }))
+    await screen.findByText('Handoff saved.')
+    expect(save).toHaveBeenCalledExactlyOnceWith(selection, 'verified-content', '/exports/handoff.zip')
+    fireEvent.click(openButton)
     expect(open).toHaveBeenCalledExactlyOnceWith('codex-fork')
+    await waitFor(() => expect(openButton).toBeEnabled())
+
+    migrate.mockResolvedValueOnce([{ sourceId: 'saved', targetId: 'codex-next', reused: false }])
+    fireEvent.click(previewButton)
+    const replacement = await screen.findByRole('dialog', { name: 'Preview migration' })
+    fireEvent.click(within(replacement).getByRole('button', { name: 'Migrate to Codex' }))
+    expect(await screen.findByText('codex-next')).toBeInTheDocument()
+    expect(screen.queryByText('codex-fork')).not.toBeInTheDocument()
   })
 
   it('switches to Codex source and distinguishes continued messages in the ZCode review', async () => {
@@ -907,6 +926,31 @@ describe('ProjectManagementPage', () => {
       expect(migrate).toHaveBeenCalledExactlyOnceWith({ projectId: 'project-1', direction: 'codexToClaudeCode', sessionIds: [session.id], targetDirectory: directory }, 'claude-preview')
       expect(writeText).toHaveBeenCalledExactlyOnceWith(`claude --resume ${id}`)
       expect(await screen.findByText('Resume command copied.')).toBeInTheDocument()
+
+      const pending = deferred<void>()
+      const copy = vi.spyOn(clipboard, 'writeClipboardText').mockReturnValueOnce(pending.promise)
+      const button = screen.getByRole('button', { name: 'Copy resume command' })
+      fireEvent.click(button)
+      expect(button).toBeDisabled()
+      expect(screen.queryByText('Resume command copied.')).not.toBeInTheDocument()
+      fireEvent.click(button)
+      expect(copy).toHaveBeenCalledExactlyOnceWith(`claude --resume ${id}`)
+
+      await act(async () => { pending.reject(new Error('Clipboard unavailable')) })
+      expect(screen.getByRole('alert')).toHaveTextContent('Clipboard unavailable')
+      expect(button).toBeEnabled()
+      fireEvent.click(button)
+      expect(await screen.findByText('Resume command copied.')).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(writeText).toHaveBeenCalledTimes(2)
+
+      const previousDirection = deferred<void>()
+      copy.mockReturnValueOnce(previousDirection.promise)
+      fireEvent.click(button)
+      fireEvent.change(screen.getByRole('combobox', { name: 'Migration direction' }), { target: { value: 'codexToZcode' } })
+      await screen.findByRole('checkbox', { name: /Review the build/ })
+      await act(async () => { previousDirection.reject(new Error('Delayed previous-direction failure')) })
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     } finally {
       if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
       else Reflect.deleteProperty(navigator, 'clipboard')
