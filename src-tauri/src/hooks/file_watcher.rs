@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use notify::event::{MetadataKind, ModifyKind};
 use notify::{Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 
@@ -17,6 +18,15 @@ use super::conversation_parser::{
 
 /// Tauri event name emitted when new conversation messages are parsed.
 pub const CONVERSATION_UPDATE_EVENT: &str = "conversation-update";
+
+fn is_transcript_write(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any)
+            | EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime))
+            | EventKind::Create(_)
+    )
+}
 
 /// Payload emitted to the frontend when conversation messages change.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -84,13 +94,7 @@ impl ConversationWatcher {
                     }
                 };
 
-                // Only care about data modifications (writes)
-                if !matches!(
-                    event.kind,
-                    EventKind::Modify(notify::event::ModifyKind::Data(_))
-                        | EventKind::Modify(notify::event::ModifyKind::Any)
-                        | EventKind::Create(_)
-                ) {
+                if !is_transcript_write(event.kind) {
                     return;
                 }
 
@@ -238,6 +242,42 @@ impl ConversationWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_transcripts_accept_poll_watcher_write_time_events() {
+        use std::io::Write;
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("transcript.jsonl");
+        std::fs::write(&path, "initial\n").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut watcher =
+            PollWatcher::new(sender, Config::default().with_manual_polling()).unwrap();
+        watcher.watch(&path, RecursiveMode::NonRecursive).unwrap();
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "appended").unwrap();
+        file.set_modified(modified + Duration::from_secs(2))
+            .unwrap();
+        drop(file);
+        watcher.poll().unwrap();
+
+        let event = receiver
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.paths, [path]);
+        assert_eq!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime))
+        );
+        assert!(is_transcript_write(event.kind));
+    }
 
     #[test]
     fn opening_a_session_follows_its_current_transcript_path() {

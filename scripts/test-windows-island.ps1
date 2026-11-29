@@ -788,6 +788,7 @@ function Test-InstalledLiveTranscript([Windows.Automation.AutomationElement]$Isl
             & $message 'user' 'next-prompt' 'A follow-up from the transcript'
             & $message 'assistant' 'next-reply' 'Fresh reply at the same timestamp'
         )
+        Start-Sleep -Milliseconds 1100
         [IO.File]::AppendAllLines($path, [string[]]$next, $encoding)
         $null = Wait-IslandValue 'the appended same-time reply in the visible Island' {
             Test-IslandVisibleText $Island 'Fresh reply at the same timestamp'
