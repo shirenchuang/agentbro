@@ -134,10 +134,14 @@ public static class AgentBroSmokeInput {
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
+    public static IntPtr WindowAtPoint(int x, int y) {
+        return GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2);
+    }
+
     public static IntPtr WindowAtCursor() {
         Point point;
         if (!GetCursorPos(out point)) return IntPtr.Zero;
-        return GetAncestor(WindowFromPoint(point), 2);
+        return WindowAtPoint(point.X, point.Y);
     }
 
     public static uint ProcessAtCursor() {

@@ -184,6 +184,7 @@ function Open-InstalledAgentSkills([Windows.Automation.AutomationElement]$Island
     }
     $welcome = Find-PackControl $settings 'Start AgentBro'
     if ($welcome) {
+        Write-FirstRunHitTargets $settings
         Click-IslandElement $null 'Start AgentBro' -FindElement {
             Find-PackControl $settings 'Start AgentBro' ([Windows.Automation.ControlType]::Button)
         } | Out-Host
@@ -204,6 +205,28 @@ function Open-InstalledAgentSkills([Windows.Automation.AutomationElement]$Island
         }
     } | Out-Host
     $settings
+}
+
+function Write-FirstRunHitTargets([Windows.Automation.AutomationElement]$Settings) {
+    $handle = [IntPtr]$Settings.Current.NativeWindowHandle
+    $titleId = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'first-run-title')
+    foreach ($element in @(
+        $Settings.FindFirst([Windows.Automation.TreeScope]::Descendants, $titleId),
+        (Find-PackControl $Settings 'Island' ([Windows.Automation.ControlType]::RadioButton)),
+        (Find-PackControl $Settings 'Start AgentBro' ([Windows.Automation.ControlType]::Button))
+    )) {
+        if (-not $element) { continue }
+        $bounds = $element.Current.BoundingRectangle
+        if ($bounds.IsEmpty) { continue }
+        $x = [int]($bounds.Left + $bounds.Width / 2)
+        $y = [int]($bounds.Top + $bounds.Height / 2)
+        $owner = [AgentBroSmokeInput]::WindowAtPoint($x, $y)
+        $hit = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x, $y))
+        $clickable = [Windows.Point]::new(0, 0)
+        $hasClickable = $element.TryGetClickablePoint([ref]$clickable)
+        Write-Host "First-run hit at $([DateTimeOffset]::UtcNow.ToString('O')) for '$($element.Current.Name)' at ($x, $y). Settings HWND: $handle. Native root: $owner. UI Automation: '$($hit.Current.Name)' ($($hit.Current.ClassName)). Clickable: $hasClickable ($($clickable.X), $($clickable.Y))."
+    }
 }
 
 function Test-InstalledPackManifest(
