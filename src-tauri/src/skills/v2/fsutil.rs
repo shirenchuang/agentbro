@@ -541,6 +541,18 @@ pub(crate) fn replace_skill_directory<T>(
     prepare: impl FnOnce(&Path) -> Result<(), String>,
     commit: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    replace_skill_directory_checked(destination, prepare, |_| Ok(()), |_| commit())
+}
+
+pub(crate) fn replace_skill_directory_checked<P, T>(
+    destination: &Path,
+    prepare: impl FnOnce(&Path) -> Result<P, String>,
+    check_previous: impl Fn(&Path) -> Result<(), String>,
+    commit: impl FnOnce(P) -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::data_dir::rename_path_if_absent;
+
+    check_previous(destination)?;
     let parent = destination
         .parent()
         .ok_or_else(|| format!("Skill path '{}' has no parent.", destination.display()))?;
@@ -554,14 +566,14 @@ pub(crate) fn replace_skill_directory<T>(
     let mut activated = false;
 
     let result = (|| {
-        prepare(&pending)?;
+        let prepared = prepare(&pending)?;
         if !is_skill_dir(&pending) {
             return Err(format!(
                 "Replacement Skill '{}' is missing SKILL.md.",
                 destination.display()
             ));
         }
-        match fs::rename(destination, &backup) {
+        match rename_path_if_absent(destination, &backup) {
             Ok(()) => saved_previous = true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -571,29 +583,20 @@ pub(crate) fn replace_skill_directory<T>(
                 ));
             }
         }
-        fs::rename(&pending, destination)
+        check_previous(&backup)?;
+        rename_path_if_absent(&pending, destination)
             .map_err(|error| format!("Activate Skill '{}': {error}", destination.display()))?;
         activated = true;
-        commit()
+        commit(prepared)
     })();
 
     if let Err(error) = &result {
         let restore = (|| {
             if activated {
-                fs::rename(destination, &pending)?;
+                rename_path_if_absent(destination, &pending)?;
             }
             if saved_previous {
-                match destination.symlink_metadata() {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            "The replacement path is occupied",
-                        ))
-                    }
-                }
-                fs::rename(&backup, destination)?;
+                rename_path_if_absent(&backup, destination)?;
             }
             Ok::<(), std::io::Error>(())
         })();

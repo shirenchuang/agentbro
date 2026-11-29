@@ -33,6 +33,11 @@ pub struct Service {
     pub(super) snapshot_write_lock: Mutex<()>,
 }
 
+struct DistributionReplacement<'a> {
+    fingerprint: Option<&'a str>,
+    managed_target_id: Option<&'a str>,
+}
+
 struct PreparedCenterSkillImport {
     preview: AddCenterSkillPreview,
     source_ref: Option<String>,
@@ -3206,48 +3211,36 @@ impl Service {
                             &blocker.agent_id,
                             path,
                         )?;
-                        ensure_reviewed_distribution_target(
-                            path,
-                            blocker.target_fingerprint.as_deref(),
-                        )?;
-                        let actual =
+                        let actual_mode =
                             self.resolve_actual_mode(&preview.requested_mode, &blocker.agent_id)?;
-                        if let Some((target_id, existing_skill_id, _)) =
-                            self.find_target_by_path(&blocker.agent_id, path)?
-                        {
-                            if existing_skill_id != blocker.skill_id {
+                        let existing = self.find_target_by_path(&blocker.agent_id, path)?;
+                        if let Some((target_id, existing_skill_id, _)) = &existing {
+                            if existing_skill_id != &blocker.skill_id {
                                 return Err(format!(
                                     "Target {} belongs to skill '{}', not '{}'.",
                                     existing_path, existing_skill_id, blocker.skill_id
                                 ));
                             }
                             if action == "agent_over_center" {
-                                self.execute_sync_copy_target(&target_id, "agent_over_center")?;
+                                ensure_reviewed_distribution_target(
+                                    path,
+                                    blocker.target_fingerprint.as_deref(),
+                                )?;
+                                self.execute_sync_copy_target(target_id, "agent_over_center")?;
                             }
-                            self.convert_target(
-                                &target_id,
-                                &blocker.skill_id,
-                                &blocker.agent_id,
-                                existing_path,
-                                &preview.requested_mode,
-                                &actual,
-                            )?;
-                            self.append_claim(
-                                existing_path,
-                                &blocker.agent_id,
-                                claim_origin.clone(),
-                            )?;
-                        } else {
-                            fsutil::remove_path(path)?;
-                            self.create_target(
-                                &blocker.skill_id,
-                                &blocker.agent_id,
-                                existing_path,
-                                &preview.requested_mode,
-                                &actual,
-                                claim_origin.clone(),
-                            )?;
                         }
+                        let actual = self.install_distribution_target(
+                            &blocker.skill_id,
+                            &blocker.agent_id,
+                            existing_path,
+                            &preview.requested_mode,
+                            &actual_mode,
+                            &claim_origin,
+                            Some(DistributionReplacement {
+                                fingerprint: blocker.target_fingerprint.as_deref(),
+                                managed_target_id: existing.as_ref().map(|(id, _, _)| id.as_str()),
+                            }),
+                        )?;
                         result.changes.push(DistributionChange {
                             skill_id: blocker.skill_id.clone(),
                             agent_id: blocker.agent_id.clone(),
@@ -3256,7 +3249,7 @@ impl Service {
                             } else {
                                 "overwrite".to_string()
                             },
-                            actual_mode: Some(actual),
+                            actual_mode: Some(actual.into()),
                             reason: Some(if action == "agent_over_center" {
                                 "Used the agent copy as source, then converted by user decision."
                                     .to_string()
@@ -3283,30 +3276,14 @@ impl Service {
             }
             result.blockers.clear();
         }
-        for change in &preview.changes {
-            match change.action.as_str() {
-                "create" => {
-                    let actual = change
-                        .actual_mode
-                        .clone()
-                        .unwrap_or_else(|| preview.requested_mode.clone());
-                    self.create_target(
-                        &change.skill_id,
-                        &change.agent_id,
-                        &change.target_path,
-                        &preview.requested_mode,
-                        &actual,
-                        claim_origin.clone(),
-                    )?;
-                }
+        for change in &mut result.changes[..preview.changes.len()] {
+            let replacement = match change.action.as_str() {
+                "create" => None,
                 "reuse" => {
                     self.append_claim(&change.target_path, &change.agent_id, claim_origin.clone())?;
+                    continue;
                 }
                 "convert" | "reinstall" => {
-                    let actual = change
-                        .actual_mode
-                        .clone()
-                        .unwrap_or_else(|| preview.requested_mode.clone());
                     let target = Path::new(&change.target_path);
                     self.ensure_distribution_target_path(
                         &change.skill_id,
@@ -3322,22 +3299,28 @@ impl Service {
                             change.target_path, existing_skill_id, change.skill_id
                         ));
                     }
-                    ensure_reviewed_distribution_target(
-                        target,
-                        change.target_fingerprint.as_deref(),
-                    )?;
-                    self.convert_target(
-                        &target_id,
-                        &change.skill_id,
-                        &change.agent_id,
-                        &change.target_path,
-                        &preview.requested_mode,
-                        &actual,
-                    )?;
-                    self.append_claim(&change.target_path, &change.agent_id, claim_origin.clone())?;
+                    Some(target_id)
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let actual = self.install_distribution_target(
+                &change.skill_id,
+                &change.agent_id,
+                &change.target_path,
+                &preview.requested_mode,
+                change
+                    .actual_mode
+                    .as_deref()
+                    .unwrap_or(&preview.requested_mode),
+                &claim_origin,
+                replacement
+                    .as_deref()
+                    .map(|target_id| DistributionReplacement {
+                        fingerprint: change.target_fingerprint.as_deref(),
+                        managed_target_id: Some(target_id),
+                    }),
+            )?;
+            change.actual_mode = Some(actual.into());
         }
         if refresh_after {
             self.scan_all_agents_into_db()?;
@@ -3346,15 +3329,16 @@ impl Service {
         Ok(result)
     }
 
-    fn create_target(
+    fn install_distribution_target(
         &self,
         skill_id: &str,
         agent_id: &str,
         target_path: &str,
         requested_mode: &str,
         actual_mode: &str,
-        origin: ClaimOrigin,
-    ) -> Result<(), String> {
+        origin: &ClaimOrigin,
+        replacement: Option<DistributionReplacement<'_>>,
+    ) -> Result<&'static str, String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
         let row = self
             .skill_row(skill_id)?
@@ -3362,159 +3346,91 @@ impl Service {
         let center = Path::new(&row.center_path);
         let target = Path::new(target_path);
         self.ensure_distribution_target_path(skill_id, agent_id, target)?;
-        match target.symlink_metadata() {
-            Ok(_) => {
-                return Err(format!(
-                    "Skill target '{}' already exists. Preview distribution again.",
-                    target.display()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "Inspect Skill target '{}': {error}",
-                    target.display()
-                ))
-            }
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-        }
-        let actual = match actual_mode {
-            "link" if fsutil::try_symlink(center, target)? => "link",
-            "link" if self.effective_link_fail_policy()? == "copy" => "copy",
-            "link" => {
-                return Err(format!(
-                    "Could not create symlink at {}. Preview distribution again or choose copy.",
-                    target.display()
-                ))
-            }
-            "copy" => "copy",
-            other => return Err(format!("Unknown mode: {other}")),
-        };
-        if actual == "copy" {
-            std::fs::create_dir(target).map_err(|error| {
-                format!(
-                    "Create Skill target '{}': {error}. Preview distribution again.",
-                    target.display()
-                )
-            })?;
-        }
-        let install = (|| {
-            let current_hash = if actual == "copy" {
-                fsutil::copy_dir_recursive(center, target)?;
-                Some(fsutil::hash_dir(target))
-            } else {
-                None
-            };
-            let source_hash = fsutil::hash_dir(center);
-            let now = db::now_iso();
-            let target_id = format!("tgt-{}", uuid_short());
-            let (claim_type, pack_id) = match origin {
-                ClaimOrigin::Direct => ("direct", None),
-                ClaimOrigin::Pack(id) => ("pack", Some(id)),
-            };
-            self.db.transaction(|tx| {
-                tx.execute(
-                    "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode,
-                     actual_mode, source_hash, current_hash, status, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)",
-                    params![
-                        target_id,
-                        skill_id,
-                        agent_id,
-                        target_path,
-                        requested_mode,
-                        actual,
-                        source_hash,
-                        current_hash,
-                        now
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO skill_target_claims
-                     (id, target_id, claim_type, pack_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        format!("clm-{}", uuid_short()),
-                        target_id,
-                        claim_type,
-                        pack_id,
-                        now
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-        })();
-        if let Err(error) = &install {
-            if let Err(cleanup_error) = fsutil::remove_path(target) {
-                return Err(format!(
-                    "{error}. Could not remove incomplete Skill target: {cleanup_error}"
-                ));
-            }
-        }
-        install
-    }
 
-    fn convert_target(
-        &self,
-        target_id: &str,
-        skill_id: &str,
-        agent_id: &str,
-        target_path: &str,
-        requested_mode: &str,
-        actual_mode: &str,
-    ) -> Result<(), String> {
-        let row = self
-            .skill_row(skill_id)?
-            .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
-        let center = Path::new(&row.center_path);
-        let target = Path::new(target_path);
-        self.ensure_distribution_target_path(skill_id, agent_id, target)?;
-        fsutil::remove_path(target)?;
-        let actual = match actual_mode {
-            "link" => {
-                let linked = fsutil::try_symlink(center, target)?;
-                if linked {
-                    "link".to_string()
+        fsutil::replace_skill_directory_checked(
+            target,
+            |pending| {
+                if !fsutil::is_skill_dir(center) {
+                    return Err(format!(
+                        "Center Skill '{}' is unavailable.",
+                        center.display()
+                    ));
+                }
+                let source_hash = fsutil::hash_dir(center);
+                let actual = match actual_mode {
+                    "link" if fsutil::try_symlink(center, pending)? => "link",
+                    "link" if self.effective_link_fail_policy()? == "copy" => "copy",
+                    "link" => return Err(format!(
+                        "Could not create symlink at {}. Preview distribution again or choose copy.",
+                        target.display()
+                    )),
+                    "copy" => "copy",
+                    other => return Err(format!("Unknown mode: {other}")),
+                };
+                if actual == "copy" {
+                    fsutil::copy_dir_recursive(center, pending)?;
+                }
+                Ok((actual, source_hash))
+            },
+            |previous| {
+                if let Some(replacement) = &replacement {
+                    check_distribution_target(previous, target, replacement.fingerprint)
                 } else {
-                    let policy = self.effective_link_fail_policy()?;
-                    if policy == "copy" {
-                        fsutil::copy_dir_recursive(center, target)?;
-                        "copy".to_string()
-                    } else {
-                        return Err(format!(
-                            "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
+                    match previous.symlink_metadata() {
+                        Ok(_) => Err(format!(
+                            "Skill target '{}' already exists. Preview distribution again.",
                             target.display()
-                        ));
+                        )),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(format!(
+                            "Inspect Skill target '{}': {error}",
+                            target.display()
+                        )),
                     }
                 }
-            }
-            "copy" => {
-                fsutil::copy_dir_recursive(center, target)?;
-                "copy".to_string()
-            }
-            other => return Err(format!("Unknown mode: {other}")),
-        };
-        let source_hash = fsutil::hash_dir(center);
-        let current_hash = if actual == "copy" {
-            Some(fsutil::hash_dir(target))
-        } else {
-            None
-        };
-        let now = db::now_iso();
-        self.db.with_conn(|c| {
-            c.execute(
-                "UPDATE skill_targets
-                 SET install_mode = ?1, actual_mode = ?2, source_hash = ?3, current_hash = ?4, status = 'ok', updated_at = ?5
-                 WHERE id = ?6",
-                params![requested_mode, actual, source_hash, current_hash, now, target_id],
-            )
-            .map_err(|e| e.to_string())
-        })?;
-        Ok(())
+            },
+            |(actual, source_hash)| {
+                if !fsutil::is_skill_dir(target) {
+                    return Err(format!(
+                        "Replacement Skill '{}' is unavailable.",
+                        target.display()
+                    ));
+                }
+                let current_hash = (actual == "copy").then(|| fsutil::hash_dir(target));
+                let now = db::now_iso();
+                self.db.transaction(|tx| {
+                    let target_id = if let Some(target_id) = replacement.as_ref()
+                        .and_then(|replacement| replacement.managed_target_id)
+                    {
+                        let updated = tx.execute(
+                            "UPDATE skill_targets
+                             SET install_mode = ?1, actual_mode = ?2, source_hash = ?3,
+                                 current_hash = ?4, status = 'ok', updated_at = ?5
+                             WHERE id = ?6 AND skill_id = ?7 AND agent_id = ?8 AND target_path = ?9",
+                            params![requested_mode, actual, source_hash, current_hash, now, target_id, skill_id, agent_id, target_path],
+                        ).map_err(|error| error.to_string())?;
+                        if updated != 1 {
+                            return Err(format!(
+                                "Managed Skill target '{}' changed. Preview distribution again.",
+                                target.display()
+                            ));
+                        }
+                        target_id.to_string()
+                    } else {
+                        let target_id = format!("tgt-{}", uuid_short());
+                        tx.execute(
+                            "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode,
+                             actual_mode, source_hash, current_hash, status, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)",
+                            params![target_id, skill_id, agent_id, target_path, requested_mode, actual, source_hash, current_hash, now],
+                        ).map_err(|error| error.to_string())?;
+                        target_id
+                    };
+                    insert_target_claim(tx, &target_id, origin, &now)
+                })?;
+                Ok(actual)
+            },
+        )
     }
 
     fn ensure_distribution_target_path(
@@ -3556,50 +3472,18 @@ impl Service {
         origin: ClaimOrigin,
     ) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        let (target_id, skill_id) = self
-            .db
-            .with_conn(|c| {
-                c.query_row(
-                "SELECT id, skill_id FROM skill_targets WHERE target_path = ?1 AND agent_id = ?2",
-                params![target_path, agent_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())
-            })?
-            .ok_or_else(|| format!("Target not found: {target_path}"))?;
-        let now = db::now_iso();
-        let (claim_type, pack_id) = match &origin {
-            ClaimOrigin::Direct => ("direct".to_string(), None),
-            ClaimOrigin::Pack(id) => ("pack".to_string(), Some(id.clone())),
-        };
-        self.db.with_conn(|c| {
-            // Direct claims are unique per target: SQLite treats NULL pack_id as
-            // distinct in the UNIQUE index, so guard explicitly to avoid dupes.
-            if claim_type == "direct" {
-                let exists: bool = c
-                    .query_row(
-                        "SELECT 1 FROM skill_target_claims WHERE target_id = ?1 AND claim_type = 'direct'",
-                        params![target_id],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?
-                    .is_some();
-                if exists {
-                    return Ok(());
-                }
-            }
-            c.execute(
-                "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![format!("clm-{}", uuid_short()), target_id, claim_type, pack_id, now],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })?;
-        let _ = skill_id;
-        Ok(())
+        self.db.with_conn(|conn| {
+            let target_id = conn
+                .query_row(
+                    "SELECT id FROM skill_targets WHERE target_path = ?1 AND agent_id = ?2",
+                    params![target_path, agent_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Target not found: {target_path}"))?;
+            insert_target_claim(conn, &target_id, &origin, &db::now_iso())
+        })
     }
 
     // ── Adopt unmanaged agent skill ───────────────────────────────
@@ -7205,6 +7089,28 @@ fn migrate_center_skills_best_effort(source: &Path, target: &Path) {
     }
 }
 
+fn insert_target_claim(
+    connection: &rusqlite::Connection,
+    target_id: &str,
+    origin: &ClaimOrigin,
+    now: &str,
+) -> Result<(), String> {
+    let (claim_type, pack_id) = match origin {
+        ClaimOrigin::Direct => ("direct", None),
+        ClaimOrigin::Pack(id) => ("pack", Some(id)),
+    };
+    connection.execute(
+        "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM skill_target_claims
+             WHERE target_id = ?2 AND claim_type = ?3 AND pack_id IS ?4
+         )",
+        params![format!("clm-{}", uuid_short()), target_id, claim_type, pack_id, now],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn distribution_target_fingerprint(path: &Path) -> Result<String, String> {
     let inspect_error = |error| format!("Inspect Skill target '{}': {error}", path.display());
     let file_type = match path.symlink_metadata() {
@@ -7234,12 +7140,20 @@ fn distribution_target_fingerprint(path: &Path) -> Result<String, String> {
 }
 
 fn ensure_reviewed_distribution_target(path: &Path, expected: Option<&str>) -> Result<(), String> {
-    if expected == Some(distribution_target_fingerprint(path)?.as_str()) {
+    check_distribution_target(path, path, expected)
+}
+
+fn check_distribution_target(
+    current: &Path,
+    target: &Path,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    if expected == Some(distribution_target_fingerprint(current)?.as_str()) {
         return Ok(());
     }
     Err(format!(
         "Skill target '{}' changed. Preview distribution again.",
-        path.display()
+        target.display()
     ))
 }
 
