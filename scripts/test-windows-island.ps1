@@ -757,10 +757,17 @@ function Test-InstalledLiveTranscript([Windows.Automation.AutomationElement]$Isl
         & $hook 'UserPromptSubmit'
         $back = Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
         if ($back) { Click-IslandElement $back 'return to the Island session list' }
+        $desktop = [Windows.Automation.AutomationElement]::RootElement.Current.BoundingRectangle
+        if (-not [AgentBroSmokeInput]::SetCursorPos([int]$desktop.Left + 24, [int]$desktop.Bottom - 48)) {
+            throw 'Could not move the cursor away from the Island before opening the transcript'
+        }
+        Start-Sleep -Milliseconds 350
         Move-ToIslandHoverPoint $Handle $Island
-        Click-IslandElement $null 'open the live transcript session' -FindElement {
-            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($project) }
-            Find-IslandSessionOpener $group
+        Click-IslandElement $null 'open the live transcript session' -CenterAfterLayout -FindElement {
+            $visible = Find-VisibleIsland
+            if ($visible) {
+                Find-IslandSessionOpener (Find-IslandSessionGroup $visible.Element { param($Name) $Name.Contains($project) })
+            }
         }
         $null = Wait-IslandValue 'the open live transcript detail' {
             Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
