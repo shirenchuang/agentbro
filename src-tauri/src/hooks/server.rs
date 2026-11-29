@@ -1929,10 +1929,13 @@ impl HookServer {
                             || session.last_user_message
                                 != Self::extract_user_prompt_preview(_raw, 100)
                     });
+                let opencode_turn = event_name == "TaskStart"
+                    && _raw.get("agent").and_then(|value| value.as_str()) == Some("opencode");
                 if event_name == "UserPromptSubmit"
                     || event_name == "BeforeAgent"
                     || harness_turn
                     || gemini_turn
+                    || opencode_turn
                 {
                     if let Some(prompt) = Self::extract_user_prompt_preview(_raw, 100) {
                         store.set_last_user_message(session_id, Some(prompt));
@@ -1960,6 +1963,12 @@ impl HookServer {
                     }
                 }
                 store.update_session(session_id, |s| {
+                    if let Some(cwd) =
+                        optional_nonempty_string(_raw, "cwd").filter(|_| opencode_turn)
+                    {
+                        s.project = crate::agents::project_name_from_path(cwd);
+                        s.cwd = cwd.to_string();
+                    }
                     s.phase = SessionPhase::Processing;
                     s.description = Some(description.clone());
                 });
@@ -4039,6 +4048,42 @@ mod tests {
             assert_eq!(session.phase, SessionPhase::Ready);
             assert_eq!(session.last_response.as_deref(), Some("Recovered"));
         }
+    }
+
+    #[tokio::test]
+    async fn opencode_task_start_updates_the_existing_session_after_a_move() {
+        let store = Arc::new(SessionStore::new());
+        let id = "opencode-fixture";
+        store.get_or_create_session(id, "opencode", "previous", "/tmp/previous", "");
+        store.update_session(id, |session| {
+            session.phase = SessionPhase::Done;
+            session.last_response = Some("Old reply".into());
+        });
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::opencode::OpenCodeAdapter::new(),
+            )]),
+        );
+        let (mut client, connection) = tokio::io::duplex(4096);
+        let event = serde_json::json!({
+            "agent": "opencode",
+            "event": "TaskStart",
+            "session_id": id,
+            "cwd": "/tmp/current",
+        });
+        client
+            .write_all(format!("{event}\n").as_bytes())
+            .await
+            .unwrap();
+        HookServer::handle_connection(connection, server.connection_context())
+            .await
+            .unwrap();
+        let session = store.get_session(id).unwrap();
+        assert_eq!(session.phase, SessionPhase::Processing);
+        assert_eq!(session.cwd, "/tmp/current");
+        assert_eq!(session.project, "current");
+        assert!(session.last_response.is_none());
     }
 
     #[tokio::test]

@@ -744,7 +744,7 @@ async fn uninstall_agent_hook(
             .ok_or_else(|| format!("Unknown hook profile: {}", entry.profile_id))?;
         let base_dir = std::path::PathBuf::from(expand_tilde_target(&entry.install_directory));
         let target = agents::profiles::custom_installation_path(&profile, &base_dir);
-        if target.exists() {
+        if target.exists() || profile.id == "opencode" {
             agents::profiles::uninstall_at(&profile, &target).map_err(|e| e.to_string())?;
         }
         cfg.custom_hook_installs.remove(idx);
@@ -1116,7 +1116,7 @@ async fn uninstall_all_hooks(
         };
         let base_dir = std::path::PathBuf::from(expand_tilde_target(&entry.install_directory));
         let target = agents::profiles::custom_installation_path(&profile, &base_dir);
-        if target.exists() {
+        if target.exists() || profile.id == "opencode" {
             let result =
                 agents::profiles::uninstall_at(&profile, &target).map_err(|e| e.to_string());
             if let Err(e) = result {
