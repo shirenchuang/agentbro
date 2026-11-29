@@ -1042,9 +1042,28 @@ def independent_center_skill_hash(path):
         return None
 
 
+def publish_new_skill(staged, destination):
+    if staged.is_symlink():
+        destination.symlink_to(readlink(staged), target_is_directory=True)
+        return
+    # Reserve the name exclusively so an empty directory created after preview
+    # also blocks publication.
+    destination.mkdir()
+    reservation = destination.lstat()
+    try:
+        os.replace(staged, destination)
+    except OSError:
+        try:
+            if os.path.samestat(destination.lstat(), reservation):
+                destination.rmdir()
+        except OSError:
+            pass
+        raise
+
+
 def atomic_replace_skill_directory(
     source, destination, after_replace=None, preserve_symlinks=False, link=False,
-    before_replace=None,
+    before_replace=None, create_only=False,
 ):
     source = pathlib.Path(source)
     destination = pathlib.Path(destination)
@@ -1057,6 +1076,9 @@ def atomic_replace_skill_directory(
         raise ValueError("Center Skill overlaps the Agent copy")
     if preserve_symlinks and not destination.is_symlink() and paths_overlap(source, destination):
         raise ValueError("Source Skill overlaps its destination")
+    had_destination = path_present(destination)
+    if create_only and had_destination:
+        raise FileExistsError(f"Skill path '{destination}' already exists. Preview distribution again.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     recovery_root = pathlib.Path(tempfile.mkdtemp(
         prefix=".shared-skill-replace-",
@@ -1066,7 +1088,6 @@ def atomic_replace_skill_directory(
     backup = recovery_root / "backup"
     failed_replacement = recovery_root / "failed-replacement"
     keep_recovery = False
-    had_destination = path_present(destination)
     try:
         if link:
             staged.symlink_to(source, target_is_directory=True)
@@ -1083,7 +1104,10 @@ def atomic_replace_skill_directory(
             os.replace(str(destination), str(backup))
         activated = False
         try:
-            os.replace(str(staged), str(destination))
+            if create_only:
+                publish_new_skill(staged, destination)
+            else:
+                os.replace(str(staged), str(destination))
             activated = True
             if verified_skill_hash(destination, "Replaced Skill") != expected_hash:
                 raise ValueError("Replaced Skill failed final verification")
@@ -1106,7 +1130,7 @@ def atomic_replace_skill_directory(
                         rollback_errors.append("old destination could not be restored: " + str(error))
                 else:
                     rollback_errors.append("old destination backup is missing")
-            elif path_present(destination):
+            elif (activated or not create_only) and path_present(destination):
                 rollback_errors.append("new destination could not be rolled back")
             source_restored = False
             try:
@@ -1984,8 +2008,11 @@ def execute_distribution(preview, skills, confirmed_decisions):
             )
             completed.append({**change, "action": "overwrite"})
         elif action == "create":
-            actual_mode = copy_or_link(source, target, mode)
-            completed.append({**change, "action": "create", "actualMode": actual_mode})
+            atomic_replace_skill_directory(
+                source, target, preserve_symlinks=True, link=mode == "link",
+                before_replace=verify_paths, create_only=True,
+            )
+            completed.append({**change, "action": "create", "actualMode": mode})
         else:
             completed.append(change)
     return {
@@ -3080,13 +3107,27 @@ def install_to_project(project_id, expected_root_path, agent_id, skill_ids, mode
         raise ValueError("The Skill directory is outside the registered project")
     for skill_id in skill_ids:
         skill_id = safe_id(skill_id)
+        if skill_id in (".", ".."):
+            raise ValueError("Invalid Skill identifier")
         source = center_path() / skill_id
         if not source.is_dir():
             raise ValueError("Skill not found: " + skill_id)
         target = target_root / skill_id
-        if target.exists() or target.is_symlink():
-            remove_path(target)
-        copy_or_link(source, target, mode)
+        link = mode == "link"
+        if link and target.is_symlink() and target.resolve() == source.resolve():
+            continue
+        create_only = not path_present(target)
+        fingerprint = distribution_fingerprint(target)
+
+        def verify_target():
+            if project_root_path(registered_root) != root or target_root.resolve() != target_root:
+                raise ValueError("The project Skills directory changed. Reload the project before installing Skills.")
+            ensure_reviewed_distribution_path(target, fingerprint)
+
+        atomic_replace_skill_directory(
+            source, target, preserve_symlinks=True, link=link,
+            before_replace=verify_target, create_only=create_only,
+        )
     return record_project_scan(project)
 
 
