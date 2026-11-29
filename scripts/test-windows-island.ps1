@@ -1445,12 +1445,13 @@ function Test-InstalledQwenWork([Windows.Automation.AutomationElement]$Island) {
         $flashTask = { param($Name) $Name.Contains($labels.flashTitle) }
         $null = Wait-IslandValue 'the idle QwenWork Flash task beyond the activity timeout' {
             $group = Find-IslandSessionGroup $Island $flashTask
-            if ($group -and -not (Test-IslandVisibleText $group $labels.running)) { $group }
+            if ($group -and ($group.Current.ClassName -split '\s+') -contains 'hover-list__card--passive') { $group }
         }
         & python $fixture $root progress-flash
         if ($LASTEXITCODE -ne 0) { throw 'Could not refresh the QwenWork Flash activity timestamp' }
         $null = Wait-IslandValue 'the running QwenWork Flash task with recent messages and stale session metadata' {
-            Find-IslandSessionGroup $Island $flashTask $labels.running
+            $group = Find-IslandSessionGroup $Island $flashTask $labels.running
+            if ($group -and ($group.Current.ClassName -split '\s+') -notcontains 'hover-list__card--passive') { $group }
         }
         Write-Output 'The installed Island kept the waiting desktop task visible and resumed the idle Flash task after a timestamp-only change.'
 
