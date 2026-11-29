@@ -1,11 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { Profiler } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NotchPanel } from '../components/notch/NotchPanel'
 import { OverlayCard } from '../components/overlay/OverlayCard'
 import { useConfigStore } from '../stores/configStore'
-import { useSessionStore } from '../stores/sessionStore'
+import { answerDisplayedPermission, useSessionStore } from '../stores/sessionStore'
 import { useThemeStore } from '../stores/themeStore'
+import type { ChatHistorySlice } from '../services/tauriApi'
 import type { OverlayItem, SessionState } from '../types/agent'
 import { MATCH_NOTCH_HEIGHT } from '../utils/islandLayout'
 import { isApplePlatform } from '../utils/platform'
@@ -13,7 +15,7 @@ import { isApplePlatform } from '../utils/platform'
 const tauriMocks = vi.hoisted(() => ({
   listen: vi.fn<typeof import('@tauri-apps/api/event').listen>(() => Promise.resolve(() => {})),
   getChatHistory: vi.fn(() => Promise.resolve([])),
-  getChatHistoryTail: vi.fn(() => Promise.resolve({ messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null })),
+  getChatHistoryTail: vi.fn<typeof import('../services/tauriApi').getChatHistoryTail>(),
   isTerminalFocused: vi.fn((sessionId?: string) => Promise.resolve(Boolean(sessionId && false))),
   jumpToTerminal: vi.fn(() => Promise.resolve()),
   respondPermission: vi.fn(() => Promise.resolve()),
@@ -25,7 +27,7 @@ const tauriMocks = vi.hoisted(() => ({
     void ignore
     return Promise.resolve()
   }),
-  isCursorOverNotch: vi.fn(() => Promise.resolve(false)),
+  isCursorOverNotch: vi.fn<typeof import('../services/tauriApi').isCursorOverNotch>(() => Promise.resolve(false)),
   isTauri: vi.fn(() => false),
   resizeNotch: vi.fn<typeof import('../services/tauriApi').resizeNotch>(() => Promise.resolve({ anchorOffsetX: 0 })),
   startNotchDrag: vi.fn<typeof import('../services/tauriApi').startNotchDrag>(() => Promise.resolve(0)),
@@ -34,6 +36,11 @@ const tauriMocks = vi.hoisted(() => ({
 
 function primaryModifierKeyEvent() {
   return isApplePlatform() ? { metaKey: true } : { ctrlKey: true }
+}
+
+function mockIslandTimeouts() {
+  // Restoring faked intervals can strand jsdom's pending animation frames.
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
 }
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -64,8 +71,9 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, fallback?: string | { defaultValue?: string }) => {
+    t: (key: string, fallback?: string | { defaultValue?: string; tool?: string }) => {
       if (typeof fallback === 'string') return fallback
+      if (key === 'notch.needsApprovalTool') return `Needs approval: ${fallback?.tool}`
       return fallback?.defaultValue ?? key
     },
   }),
@@ -100,6 +108,9 @@ function mountIsland(activeOverlay: OverlayItem | null = null, sessionOverrides:
     panelState: 'hover',
     activeOverlay,
     overlayQueue: activeOverlay ? [activeOverlay] : [],
+    permissionReplies: new Map(),
+    questionReplies: new Map(),
+    planReplies: new Map(),
     rateLimits: undefined,
     hookNotification: null,
     wakeSilencedUntil: 0,
@@ -127,6 +138,13 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
+function assistantHistory(text: string): ChatHistorySlice {
+  return {
+    messages: [{ id: 'reply', role: 'assistant', timestamp: '2026-11-01T00:00:00Z', blocks: [{ type: 'text', text }] }],
+    hasMore: false, firstMessageId: 'reply', totalCount: 1, transcriptPath: null,
+  }
+}
+
 it('opens the notification session list once per keyboard or pointer activation', async () => {
   const onShowSessions = vi.fn()
   render(
@@ -147,7 +165,11 @@ it('opens the notification session list once per keyboard or pointer activation'
 describe('NotchPanel island shell', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    useSessionStore.setState({ acknowledgedInteractionIds: new Map() })
     tauriMocks.getChatHistory.mockResolvedValue([])
+    tauriMocks.getChatHistoryTail.mockReset().mockResolvedValue({
+      messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null,
+    })
     tauriMocks.isTerminalFocused.mockResolvedValue(false)
     tauriMocks.jumpToTerminal.mockResolvedValue(undefined)
     tauriMocks.respondPermission.mockResolvedValue(undefined)
@@ -178,6 +200,7 @@ describe('NotchPanel island shell', () => {
       islandAnimationScale: 1,
       islandSurfaceMode: 'island',
       maxPanelHeight: 600,
+      maxVisibleSessions: useConfigStore.getInitialState().maxVisibleSessions,
       collapsedWidthScale: 100,
       compactPillWidth: useConfigStore.getInitialState().compactPillWidth,
       customNotchHeight: useConfigStore.getInitialState().customNotchHeight,
@@ -278,7 +301,7 @@ describe('NotchPanel island shell', () => {
   })
 
   it('opens the collapsed island immediately on pointer down even when hover is delayed', async () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       useConfigStore.setState({ hoverExpandDelay: 1000 })
       const currentSession = session({ phase: 'idle' })
@@ -344,8 +367,33 @@ describe('NotchPanel island shell', () => {
     }
   })
 
+  it.each(['Win32', 'MacIntel'])('reapplies the fixed Island frame on %s when the display changes during a resize', async (nativePlatform) => {
+    const platform = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue(nativePlatform)
+    try {
+      const originalResize = deferred<{ anchorOffsetX: number }>()
+      tauriMocks.isTauri.mockReturnValue(true)
+      tauriMocks.resizeNotch.mockImplementationOnce(() => originalResize.promise)
+      useConfigStore.setState({ displayMonitor: 'primary', allowHorizontalDrag: true, panelHorizontalOffset: 36 })
+      mountIsland()
+      await waitFor(() => expect(tauriMocks.listen).toHaveBeenCalledWith('display-changed', expect.any(Function)))
+      const onDisplayChange = tauriMocks.listen.mock.calls.find(([event]) => event === 'display-changed')![1]
+      const frame = tauriMocks.resizeNotch.mock.calls[0]
+      expect(frame?.slice(2)).toEqual([36, 'primary'])
+
+      await act(async () => {
+        onDisplayChange({ event: 'display-changed', id: 1, payload: null })
+      })
+      expect(tauriMocks.resizeNotch.mock.calls).toEqual([frame, frame])
+
+      await act(async () => { originalResize.resolve({ anchorOffsetX: 0 }) })
+      expect(tauriMocks.resizeNotch.mock.calls).toEqual([frame, frame, frame])
+    } finally {
+      platform.mockRestore()
+    }
+  })
+
   it('keeps a stable native host canvas while collapsed, then sizes to hitbox on hover', () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       tauriMocks.resizeNotch.mockImplementation(() => new Promise(() => {}))
       const currentSession = session({ phase: 'idle' })
@@ -386,7 +434,7 @@ describe('NotchPanel island shell', () => {
   })
 
   it('keeps a stable native host canvas while returning to micro', () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       tauriMocks.resizeNotch.mockImplementation(() => new Promise(() => {}))
       useConfigStore.setState({ autoCollapse: true, collapseDelay: 1 })
@@ -477,6 +525,50 @@ describe('NotchPanel island shell', () => {
     expect(list).toBeInTheDocument()
     expect(list).toHaveAttribute('inert')
     expect(list).toHaveAttribute('aria-hidden', 'true')
+  })
+
+  it.each(['into the list', 'away from both'])('keeps the Windows question list available until the pointer moves %s', async (movement) => {
+    const platform = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('Win32')
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      tauriMocks.isTauri.mockReturnValue(true)
+      let cursorY = 0
+      tauriMocks.isCursorOverNotch.mockImplementation((_width, height) => Promise.resolve(cursorY <= (height ?? 0)))
+      useConfigStore.setState({ autoCollapse: true, collapseDelay: 50, islandAnimationScale: 0.1 })
+      const question = { toolUseId: 'question-footer', question: 'Can the Island return this answer?', options: ['Return answer'] }
+      mountIsland({
+        id: 'question-footer', sessionId: 's1', type: 'question', data: question, createdAt: now,
+      }, { phase: 'waiting_input', pendingQuestion: question })
+
+      const panel = screen.getByRole('region', { name: 'AgentBro' })
+      const container = panel.closest<HTMLElement>('.notch-container')!
+      const hitboxHeight = () => parseFloat(container.style.getPropertyValue('--notch-hitbox-height'))
+      const footerY = hitboxHeight() - 24
+      cursorY = footerY
+      await waitFor(() => expect(tauriMocks.isCursorOverNotch).toHaveBeenCalledWith(expect.any(Number), hitboxHeight(), 0))
+      clock.mockReturnValue(now + 1201)
+      fireEvent.mouseDown(screen.getByRole('button', { name: 'notch.showAllSessions' }))
+
+      await waitFor(() => expect(tauriMocks.setNotchIgnoreCursorEvents).toHaveBeenLastCalledWith(true))
+      expect(hitboxHeight()).toBeLessThan(footerY)
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 150)) })
+      expect(useSessionStore.getState().panelState).toBe('hover')
+      await waitFor(() => expect(screen.getByRole('button', { name: /Return answer/ })).toBeVisible())
+
+      if (movement === 'into the list') {
+        cursorY = 10
+        await waitFor(() => expect(tauriMocks.setNotchIgnoreCursorEvents).toHaveBeenLastCalledWith(false))
+        cursorY = footerY
+      } else {
+        cursorY = Number.POSITIVE_INFINITY
+      }
+      await waitFor(() => expect(useSessionStore.getState().panelState).toBe('collapsed'))
+      expect(useSessionStore.getState().sessions.s1.pendingQuestion).toEqual(question)
+    } finally {
+      platform.mockRestore()
+      clock.mockRestore()
+    }
   })
 
   it('keeps the Windows viewport steady when opening and resolving a permission', async () => {
@@ -1050,7 +1142,119 @@ describe('NotchPanel island shell', () => {
 
     expect(useSessionStore.getState().panelState).toBe('hover')
     expect(useSessionStore.getState().wakeSilencedUntil).toBe(0)
-    expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'agentbro · Port dynamic island' })).toHaveFocus()
+  })
+
+  it('reads the detail once on open and keeps a newer transcript when the first read finishes late', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail
+      .mockReturnValueOnce(firstRead.promise)
+      .mockResolvedValueOnce(assistantHistory('Current reply from the transcript'))
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledExactlyOnceWith('s1', { limit: 50, minConversationMessages: 10 })
+
+    act(() => {
+      const current = { ...useSessionStore.getState().sessions.s1, lastActivityAt: Date.now() }
+      useSessionStore.setState({ sessions: { s1: current }, sessionList: [current] })
+    })
+    expect(await screen.findByText('Current reply from the transcript')).toBeInTheDocument()
+
+    await act(async () => { firstRead.resolve(assistantHistory('Earlier transcript reply')) })
+    expect(screen.queryByText('Earlier transcript reply')).not.toBeInTheDocument()
+    expect(screen.getByText('Current reply from the transcript')).toBeInTheDocument()
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a transcript pushed by the file watcher while a detail read is pending', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(firstRead.promise)
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    act(() => useSessionStore.getState().setChatHistory('s1', [
+      { role: 'assistant', content: 'Reply from the live watcher', timestamp: Date.now() },
+    ]))
+
+    await act(async () => { firstRead.resolve(assistantHistory('Older disk snapshot')) })
+    expect(screen.getByText('Reply from the live watcher')).toBeInTheDocument()
+    expect(screen.queryByText('Older disk snapshot')).not.toBeInTheDocument()
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards a late detail read after Escape or a keyboard session switch', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    const nextRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(firstRead.promise).mockReturnValueOnce(nextRead.promise)
+    useConfigStore.setState({
+      shortcuts: [{ action: 'next-session', label: 'Next Session', keys: 'CommandOrControl+]' }],
+    })
+    mountIsland()
+    const second = session({ id: 's2', sessionTitle: 'Second workspace' })
+    act(() => {
+      const first = useSessionStore.getState().sessions.s1
+      useSessionStore.setState({ sessions: { s1: first, s2: second }, sessionList: [first, second] })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    fireEvent.keyDown(back, { key: ']', ...primaryModifierKeyEvent() })
+    await waitFor(() => expect(tauriMocks.getChatHistoryTail).toHaveBeenLastCalledWith(
+      's2', { limit: 50, minConversationMessages: 10 },
+    ))
+    await act(async () => { firstRead.resolve(assistantHistory('Late first session reply')) })
+    expect(useSessionStore.getState().sessions.s1.chatHistory).toEqual([])
+
+    fireEvent.keyDown(back, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+    await act(async () => { nextRead.resolve(assistantHistory('Late closed session reply')) })
+    expect(useSessionStore.getState().sessions.s2.chatHistory).toEqual([])
+  })
+
+  it.each(['Escape', 'Back'])('restores the original session title after a keyboard %s and list reordering', async (exit) => {
+    const keyboard = userEvent.setup()
+    useConfigStore.setState({ maxVisibleSessions: 1 })
+    mountIsland(null, { sessionTitle: 'Keyboard workspace' })
+    const title = 'agentbro · Keyboard workspace'
+    screen.getByRole('button', { name: title }).focus()
+    await keyboard.keyboard('{Enter}')
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    expect(back).toHaveFocus()
+    expect(fireEvent.keyDown(back, { key: 'Enter', repeat: true })).toBe(false)
+
+    const current = useSessionStore.getState().sessions.s1
+    const next = session({
+      id: 's2', sessionTitle: 'New approval', phase: 'waiting_approval',
+      pendingPermission: { toolName: 'Read', toolUseId: 'reorder-test', toolInput: '{}' },
+    })
+    act(() => useSessionStore.setState({ sessions: { s1: current, s2: next }, sessionList: [next, current] }))
+    expect(back).toHaveFocus()
+    tauriMocks.setNotchFocusable.mockClear()
+    await keyboard.keyboard(exit === 'Escape' ? '{Escape}' : '[Space]')
+
+    expect(await screen.findByRole('button', { name: title })).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'agentbro · New approval' })).toBeInTheDocument()
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(tauriMocks.setNotchFocusable).not.toHaveBeenCalledWith(false)
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+  })
+
+  it('moves focus to a remaining session when the open detail disappears', async () => {
+    mountIsland(null, { sessionTitle: 'Closing session' })
+    const keyboard = userEvent.setup()
+    screen.getByRole('button', { name: 'agentbro · Closing session' }).focus()
+    await keyboard.keyboard('{Enter}')
+    expect(await screen.findByRole('button', { name: 'notch.back' })).toHaveFocus()
+
+    const remaining = session({ id: 's2', sessionTitle: 'Remaining session' })
+    act(() => useSessionStore.setState({
+      sessions: { s2: remaining }, sessionList: [remaining], activeSessionId: null,
+    }))
+    expect(await screen.findByRole('button', { name: 'agentbro · Remaining session' })).toHaveFocus()
   })
 
   it('renders task-completion feedback as an AgentBro-style panel', () => {
@@ -1218,7 +1422,7 @@ describe('NotchPanel island shell', () => {
   })
 
   it('keeps the feedback countdown running while hovered and collapses as soon as hover leaves after expiry', () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       useConfigStore.setState({ autoCollapse: true, taskCompleteDwellSeconds: 3 })
       const activeOverlay: OverlayItem = {
@@ -1313,10 +1517,11 @@ describe('NotchPanel island shell', () => {
     await waitFor(() => expect(tauriMocks.sendMessage).toHaveBeenCalledWith('s1', 'continue please'))
   })
 
-  it('routes detail question input through the hook question responder', async () => {
+  it('keeps a failed detail reply and its draft available for retry', async () => {
+    tauriMocks.respondQuestion.mockRejectedValueOnce(new Error('Hook disconnected'))
     mountIsland(null, {
       phase: 'waiting_input',
-      pendingQuestion: { question: 'Need confirmation', options: [] },
+      pendingQuestion: { toolUseId: 'detail-question', question: 'Need confirmation', options: [] },
     })
 
     fireEvent.click(screen.getByText('agentbro · Port dynamic island'))
@@ -1326,15 +1531,33 @@ describe('NotchPanel island shell', () => {
     fireEvent.change(input, { target: { value: 'ok' } })
     fireEvent.keyDown(input, { key: 'Enter' })
 
-    await waitFor(() => expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'ok'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Hook disconnected')
+    expect(input).toHaveValue('ok')
+    expect(useSessionStore.getState().sessions.s1.pendingQuestion?.toolUseId).toBe('detail-question')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(tauriMocks.respondQuestion).toHaveBeenNthCalledWith(2, 's1', 'ok', 'detail-question')
     expect(tauriMocks.sendMessage).not.toHaveBeenCalledWith('s1', 'ok')
-    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes detail approval bar actions on mouse down', async () => {
+  it('shows the pending tool and routes detail approval actions on mouse down', async () => {
+    const toolInput = '{"command":"pnpm test"}'
     mountIsland(null, {
       phase: 'waiting_approval',
-      pendingPermission: { toolName: 'Bash', toolInput: '{"command":"pnpm test"}' },
+      pendingPermission: { toolUseId: 'pending-bash', toolName: 'Bash', toolInput },
+      chatHistory: [
+        { role: 'permission', toolName: 'Bash', toolInput, timestamp: 1 },
+        { role: 'tool_use', toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running', timestamp: 2 },
+        {
+          role: 'assistant', content: '', trailingContent: 'Waiting for confirmation', timestamp: 3,
+          toolCalls: [{ toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running' }],
+        },
+      ],
+      activeTools: [
+        { toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running', startedAt: 2 },
+        { toolUseId: 'other-bash', toolName: 'Bash', toolInput: 'echo background', status: 'running', startedAt: 3 },
+      ],
     })
 
     act(() => {
@@ -1342,11 +1565,21 @@ describe('NotchPanel island shell', () => {
     })
     await waitFor(() => expect(document.querySelector('.chat-view')).toBeInTheDocument())
 
+    expect(document.querySelector('.approval-bar__warning-text')).toHaveTextContent('notch.needsApproval')
+    expect(document.querySelector('.approval-bar__tool-name')).toHaveTextContent('Bash')
+    expect(document.querySelector('.approval-bar__tool-input')).toHaveTextContent('pnpm test')
+    expect(document.querySelector('.msg__perm-header')).toHaveTextContent('notch.permissionRequest')
+    expect(screen.getByText('Waiting for confirmation')).toBeInTheDocument()
+    expect(document.querySelector('.msg__process')).not.toBeInTheDocument()
+    const runningTools = document.querySelectorAll('.msg--tool')
+    expect(runningTools).toHaveLength(1)
+    fireEvent.click(runningTools[0])
+    expect(runningTools[0]).toHaveTextContent('echo background')
     const allowButton = document.querySelector('.approval-bar__btn--allow') as HTMLElement
     expect(allowButton).toBeInTheDocument()
     fireEvent.mouseDown(allowButton)
 
-    expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, false, undefined)
+    expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, false, 'pending-bash')
     await waitFor(() => {
       expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
     })
@@ -1372,6 +1605,125 @@ describe('NotchPanel island shell', () => {
     await waitFor(() => {
       expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
     })
+  })
+
+  it.each(['Enter', 'Escape'])('leaves composing %s with the input method while writing denial feedback', async (key) => {
+    const permission = { toolUseId: 'permission-ime', toolName: 'Bash', toolInput: 'pnpm test' }
+    mountIsland({
+      id: 'permission-s1-ime',
+      sessionId: 's1',
+      type: 'permission',
+      data: permission,
+      createdAt: Date.now(),
+    }, { phase: 'waiting_approval', pendingPermission: permission })
+
+    fireEvent.click(screen.getByRole('button', { name: 'notch.deny' }))
+    const input = screen.getByPlaceholderText('Tell Claude why (optional)...')
+    fireEvent.change(input, { target: { value: '先确认改动' } })
+    const panelState = useSessionStore.getState().panelState
+
+    expect(fireEvent.keyDown(input, { key, isComposing: true })).toBe(true)
+    expect(fireEvent.keyDown(input, { key, keyCode: 229 })).toBe(true)
+    expect(screen.getByPlaceholderText('Tell Claude why (optional)...')).toHaveValue('先确认改动')
+    expect(useSessionStore.getState().activeOverlay?.id).toBe('permission-s1-ime')
+    expect(useSessionStore.getState().panelState).toBe(panelState)
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(permission)
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(tauriMocks.respondPermission).toHaveBeenCalledExactlyOnceWith('s1', false, undefined, 'permission-ime')
+    await waitFor(() => expect(tauriMocks.sendMessage).toHaveBeenCalledExactlyOnceWith('s1', '先确认改动'))
+  })
+
+  it('retains denial feedback on delivery failure and sends it after the retry is confirmed', async () => {
+    const failure = deferred()
+    const retry = deferred()
+    tauriMocks.respondPermission.mockReturnValueOnce(failure.promise).mockReturnValueOnce(retry.promise)
+    const permission = { toolUseId: 'hook-permission', toolName: 'Bash', toolInput: 'pnpm test' }
+    mountIsland({
+      id: 'permission-s1-retry',
+      sessionId: 's1',
+      type: 'permission',
+      data: permission,
+      createdAt: Date.now(),
+    }, { phase: 'waiting_approval', pendingPermission: permission })
+
+    fireEvent.click(screen.getByRole('button', { name: 'notch.deny' }))
+    const feedback = screen.getByPlaceholderText('Tell Claude why (optional)...')
+    fireEvent.change(feedback, { target: { value: 'Use the targeted test instead' } })
+    fireEvent.keyDown(feedback, { key: 'Enter' })
+    fireEvent.keyDown(feedback, { key: 'Enter' })
+    expect(tauriMocks.respondPermission).toHaveBeenCalledExactlyOnceWith('s1', false, undefined, 'hook-permission')
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+
+    await act(async () => failure.reject(new Error('Hook disconnected')))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Hook disconnected')
+    expect(feedback).toHaveValue('Use the targeted test instead')
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(permission)
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(feedback, { key: 'Enter' })
+    expect(tauriMocks.respondPermission).toHaveBeenCalledTimes(2)
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+    await act(async () => retry.resolve())
+    expect(tauriMocks.sendMessage).toHaveBeenCalledExactlyOnceWith('s1', 'Use the targeted test instead')
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
+  })
+
+  it('retries the same Qoder Desktop denial if the Hook reply fails', async () => {
+    tauriMocks.respondPermission.mockRejectedValueOnce(new Error('Hook disconnected'))
+    const permission = { toolUseId: 'qoder-permission', toolName: 'Bash', toolInput: '{"command":"pwd"}' }
+    mountIsland({
+      id: 'qoder-permission-overlay',
+      sessionId: 's1',
+      type: 'permission',
+      data: permission,
+      createdAt: Date.now(),
+    }, { agentType: 'qoder-desktop', phase: 'waiting_approval', pendingPermission: permission })
+
+    fireEvent.click(screen.getByRole('button', { name: 'notch.deny' }))
+    expect(tauriMocks.respondPermission).toHaveBeenCalledExactlyOnceWith('s1', false, undefined, 'qoder-permission')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Hook disconnected')
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(permission)
+
+    fireEvent.click(screen.getByRole('button', { name: 'notch.deny' }))
+    expect(tauriMocks.respondPermission).toHaveBeenCalledTimes(2)
+    expect(tauriMocks.respondPermission).toHaveBeenLastCalledWith('s1', false, undefined, 'qoder-permission')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined())
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['hover', '.hover-list__inline-btn--deny'],
+    ['expanded', '.approval-bar__btn--deny'],
+  ] as const)('shows a failed permission decision in the %s view and permits a retry', async (panel, selector) => {
+    tauriMocks.respondPermission.mockRejectedValueOnce('Hook disconnected')
+    const permission = { toolUseId: 'hook-permission', toolName: 'Bash', toolInput: 'pnpm test' }
+    mountIsland(null, { phase: 'waiting_approval', pendingPermission: permission })
+    act(() => useSessionStore.getState().setPanelState(panel))
+
+    const deny = await waitFor(() => {
+      const button = document.querySelector(selector)
+      expect(button).toBeInTheDocument()
+      return button!
+    })
+    fireEvent.click(deny)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Hook disconnected')
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(permission)
+
+    fireEvent.click(deny)
+    expect(tauriMocks.respondPermission).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined())
+  })
+
+  it('ignores a stale approval action for a different request without a tool-use ID', async () => {
+    const first = { toolName: 'Bash', toolInput: 'pnpm test' }
+    const next = { ...first, toolInput: 'pnpm build' }
+    mountIsland(null, { phase: 'waiting_approval', pendingPermission: next })
+
+    expect(await answerDisplayedPermission('s1', first, true)).toBe(false)
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(next)
   })
 
   it('keeps a second permission open when the first response arrives late', async () => {
@@ -1498,7 +1850,7 @@ describe('NotchPanel island shell', () => {
     expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeDefined()
   })
 
-  it('routes numbered question shortcuts through respondQuestion', () => {
+  it('routes numbered question shortcuts through respondQuestion', async () => {
     mountIsland(null, {
       phase: 'waiting_input',
       pendingQuestion: { question: 'Pick one', options: ['Overlay', 'Detail', 'Compact'] },
@@ -1508,7 +1860,7 @@ describe('NotchPanel island shell', () => {
 
     expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'Detail')
     expect(tauriMocks.sendMessage).not.toHaveBeenCalledWith('s1', 'Detail')
-    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
   it('does not collapse multi-select questions through numbered shortcuts', () => {
@@ -1523,7 +1875,30 @@ describe('NotchPanel island shell', () => {
     expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeDefined()
   })
 
-  it('routes configured approval shortcuts to plan modes when a plan is pending', () => {
+  it('uses the visible question card for numbered shortcuts when another session is selected', async () => {
+    const visibleQuestion = { toolUseId: 'visible', question: 'Pick a view', options: ['Overlay', 'Detail'] }
+    const otherQuestion = { toolUseId: 'other', question: 'Pick a target', options: ['Local', 'Remote'] }
+    mountIsland({
+      id: 'visible-question',
+      sessionId: 's1',
+      type: 'question',
+      data: visibleQuestion,
+      createdAt: Date.now(),
+    }, { phase: 'waiting_input', pendingQuestion: visibleQuestion })
+    act(() => {
+      const s1 = useSessionStore.getState().sessions.s1
+      const s2 = session({ id: 's2', phase: 'waiting_input', pendingQuestion: otherQuestion })
+      useSessionStore.setState({ sessions: { s1, s2 }, sessionList: [s1, s2], activeSessionId: 's2' })
+    })
+
+    fireEvent.keyDown(window, { key: '2', ...primaryModifierKeyEvent() })
+
+    expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'Detail', 'visible')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
+    expect(useSessionStore.getState().sessions.s2.pendingQuestion).toEqual(otherQuestion)
+  })
+
+  it('routes configured approval shortcuts to plan modes when a plan is pending', async () => {
     useConfigStore.setState({
       shortcuts: [
         { action: 'approve-action', label: 'Approve Action', keys: '⌘+a' },
@@ -1538,8 +1913,9 @@ describe('NotchPanel island shell', () => {
 
     fireEvent.keyDown(window, { key: 'a', metaKey: true })
 
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'acceptEdits')
+    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'acceptEdits', undefined, undefined)
     expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.planTitle).toBeUndefined())
 
     cleanup()
     tauriMocks.respondPlan.mockClear()
@@ -1551,8 +1927,9 @@ describe('NotchPanel island shell', () => {
 
     fireEvent.keyDown(window, { key: 'd', metaKey: true })
 
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'manual')
+    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'manual', undefined, undefined)
     expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.planTitle).toBeUndefined())
   })
 
   it('routes recorded symbol shortcuts to permission actions', () => {
@@ -1576,6 +1953,123 @@ describe('NotchPanel island shell', () => {
     fireEvent.keyDown(window, { key: 'a', metaKey: true, shiftKey: true })
 
     expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, undefined, undefined)
+  })
+
+  it.each([['a', true], ['d', false]] as const)('uses the displayed request for the %s shortcut with two pending permissions', async (key, allowed) => {
+    useConfigStore.setState({ shortcuts: [
+      { action: 'approve-action', label: 'Approve Action', keys: 'CommandOrControl+Shift+A' },
+      { action: 'reject-action', label: 'Reject Action', keys: 'CommandOrControl+Shift+D' },
+    ] })
+    const displayed = { toolUseId: 'visible', toolName: 'Bash', toolInput: 'echo visible' }
+    const other = { toolUseId: 'other', toolName: 'Bash', toolInput: 'echo other' }
+    const displayedOverlay: OverlayItem = {
+      id: 'visible-permission',
+      sessionId: 's1',
+      type: 'permission',
+      data: displayed,
+      createdAt: Date.now(),
+    }
+    mountIsland(displayedOverlay, { phase: 'waiting_approval', pendingPermission: displayed })
+    act(() => {
+      const s1 = useSessionStore.getState().sessions.s1
+      const s2 = session({ id: 's2', phase: 'waiting_approval', pendingPermission: other })
+      useSessionStore.setState({
+        sessions: { s1, s2 },
+        sessionList: [s1, s2],
+        activeSessionId: 's2',
+        overlayQueue: [displayedOverlay, { ...displayedOverlay, id: 'next-permission', sessionId: 's2', data: other }],
+      })
+    })
+
+    const stroke = { key, shiftKey: true, ...primaryModifierKeyEvent() }
+    fireEvent.keyDown(window, stroke)
+
+    expect(tauriMocks.respondPermission).toHaveBeenCalledExactlyOnceWith('s1', allowed, undefined, 'visible')
+    await waitFor(() => expect(document.querySelector('[data-blocking-overlay-id="next-permission"]:not([inert])')).toBeInTheDocument())
+    fireEvent.keyDown(window, { ...stroke, repeat: true })
+
+    expect(tauriMocks.respondPermission).toHaveBeenCalledTimes(1)
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
+    expect(useSessionStore.getState().sessions.s2.pendingPermission).toEqual(other)
+  })
+
+  it('does not answer another request behind a visible blocking card', () => {
+    const permission = { toolUseId: 'permission-id', toolName: 'Bash', toolInput: 'echo visible' }
+    const question = { toolUseId: 'question-id', question: 'Which output?', options: ['Summary', 'Full'] }
+    mountIsland({
+      id: 'visible-permission',
+      sessionId: 's1',
+      type: 'permission',
+      data: permission,
+      createdAt: Date.now(),
+    }, { phase: 'waiting_approval', pendingPermission: permission })
+    act(() => {
+      const s1 = useSessionStore.getState().sessions.s1
+      const s2 = session({ id: 's2', phase: 'waiting_input', pendingQuestion: question })
+      useSessionStore.setState({ sessions: { s1, s2 }, sessionList: [s1, s2], activeSessionId: 's2' })
+    })
+
+    fireEvent.keyDown(window, { key: '1', ...primaryModifierKeyEvent() })
+
+    expect(tauriMocks.respondQuestion).not.toHaveBeenCalled()
+  })
+
+  it('does not approve a hidden permission while a question card is visible', () => {
+    useConfigStore.setState({ shortcuts: [{ action: 'approve-action', label: 'Approve Action', keys: 'CommandOrControl+Shift+A' }] })
+    const question = { toolUseId: 'question-id', question: 'Which output?', options: ['Summary', 'Full'] }
+    mountIsland({
+      id: 'visible-question',
+      sessionId: 's1',
+      type: 'question',
+      data: question,
+      createdAt: Date.now(),
+    }, { phase: 'waiting_input', pendingQuestion: question })
+    act(() => {
+      const s1 = useSessionStore.getState().sessions.s1
+      const permission = { toolUseId: 'other', toolName: 'Bash', toolInput: 'echo other' }
+      const s2 = session({ id: 's2', phase: 'waiting_approval', pendingPermission: permission })
+      useSessionStore.setState({ sessions: { s1, s2 }, sessionList: [s1, s2], activeSessionId: 's2' })
+    })
+
+    fireEvent.keyDown(window, { key: 'a', shiftKey: true, ...primaryModifierKeyEvent() })
+
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    expect(tauriMocks.respondQuestion).not.toHaveBeenCalled()
+  })
+
+  it('keeps permission shortcuts inactive in the read-only subagent transcript', async () => {
+    useConfigStore.setState({
+      islandMonitorSubagents: true,
+      showAgentActivityDetails: true,
+      shortcuts: [{ action: 'reject-action', label: 'Reject Action', keys: 'CommandOrControl+Shift+D' }],
+    })
+    const permission = { toolUseId: 'parent-request', toolName: 'Bash', toolInput: 'echo parent' }
+    mountIsland(null, {
+      phase: 'waiting_approval',
+      pendingPermission: permission,
+      subagents: [{
+        agentId: 'child',
+        agentType: 'Explore',
+        description: 'Inspect workspace',
+        agentTranscriptPath: 'demo://subagent/child',
+        startedAt: Date.now() - 1000,
+        status: 'completed',
+        tools: [],
+      }],
+    })
+    act(() => useSessionStore.getState().setPanelState('expanded'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand subagents' }))
+    fireEvent.click(screen.getByRole('button', { name: /Inspect workspace/ }))
+    expect(await screen.findByText('readonly')).toBeInTheDocument()
+
+    const stroke = { key: 'd', shiftKey: true, ...primaryModifierKeyEvent() }
+    fireEvent.keyDown(window, stroke)
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+
+    fireEvent.click(document.querySelector('.chat-view__subagent-back')!)
+    fireEvent.keyDown(window, stroke)
+    expect(tauriMocks.respondPermission).toHaveBeenCalledExactlyOnceWith('s1', false, undefined, 'parent-request')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined())
   })
 
   it('routes configured panel and session navigation shortcuts', () => {
@@ -1640,6 +2134,7 @@ describe('NotchPanel island shell', () => {
     const scrollRegion = document.querySelector('.perm-card__scroll')
     const actions = document.querySelector('.perm-card__actions')
     expect(scrollRegion).toBeInTheDocument()
+    expect(scrollRegion).toHaveTextContent('Needs approval: Bash')
     expect(actions).toBeInTheDocument()
     expect(scrollRegion).not.toContainElement(actions as HTMLElement)
   })
@@ -1654,19 +2149,107 @@ describe('NotchPanel island shell', () => {
     }, {
       phase: 'waiting_approval',
       pendingPermission: { toolName: 'Bash', toolInput: '{"command":"pnpm test"}' },
+      lastToolName: 'Bash',
+      lastToolTarget: 'pnpm test',
     })
 
     fireEvent.keyDown(document.body, { key: 'Escape' })
     expect(useSessionStore.getState().panelState).toBe('collapsed')
+    expect(document.querySelector('.collapsed-bar__waiting-label')).toHaveTextContent('Needs approval: Bash')
 
     fireEvent.pointerEnter(screen.getByRole('region', { name: 'AgentBro' }).parentElement!)
     await waitFor(() => expect(useSessionStore.getState().panelState).toBe('hover'))
 
     expect(screen.getByRole('region', { name: 'AgentBro' })).toHaveAttribute('data-island-state', 'hover')
-    expect(document.querySelector('.notch-panel__alert-content')).not.toBeInTheDocument()
-    expect(document.querySelector('.hover-list')).toBeInTheDocument()
-    expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
-    expect(document.querySelector('.hover-list__inline-perm')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(document.querySelector('.notch-panel__alert-content')).not.toBeInTheDocument()
+      expect(document.querySelector('.hover-list')).toBeInTheDocument()
+      expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
+      const permission = document.querySelector('.hover-list__inline-perm')
+      expect(permission).toHaveTextContent('notch.needsApproval')
+      expect(permission).toHaveTextContent('Bash')
+      expect(permission).toHaveTextContent('pnpm test')
+      expect(screen.queryByText('notch.tool.running')).not.toBeInTheDocument()
+    })
+  })
+
+  it('keeps the next question visible when the previous collapse timer expires during its render', async () => {
+    try {
+      const first = session({
+        phase: 'waiting_input',
+        pendingQuestion: { toolUseId: 'first-question', question: 'Use the current workspace?', options: ['Yes'] },
+      })
+      const second = {
+        ...first,
+        pendingQuestion: { toolUseId: 'second-question', question: 'Continue with the review?', options: ['Continue'] },
+      }
+      const store = useSessionStore.getState()
+      useSessionStore.setState({ panelState: 'hover', sessions: {}, sessionList: [], activeOverlay: null, overlayQueue: [] })
+      store.replaceAllSessions([first])
+
+      let expireOnCommit = false
+      let panelAfterExpiry: typeof store.panelState | undefined
+      render(
+        <Profiler id="question" onRender={() => {
+          if (!expireOnCommit) return
+          expireOnCommit = false
+          vi.advanceTimersByTime(800)
+          panelAfterExpiry = useSessionStore.getState().panelState
+        }}>
+          <NotchPanel />
+        </Profiler>,
+      )
+      await waitFor(() => expect(screen.getByText('Use the current workspace?')).toBeVisible())
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      await act(async () => { store.replaceAllSessions([session()]) })
+      // Poll the real animation frames without advancing the pending collapse.
+      await vi.waitFor(async () => {
+        await act(() => new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve())))
+        expect(screen.getByTestId('notch-hover-content')).toBeVisible()
+      }, { interval: 0 })
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+      expireOnCommit = true
+      await act(async () => { store.replaceAllSessions([second]) })
+      expect(panelAfterExpiry).toBe('hover')
+      expect(useSessionStore.getState().panelState).toBe('hover')
+
+      vi.useRealTimers()
+      await waitFor(() => expect(screen.getByText('Continue with the review?')).toBeVisible())
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels pointer-leave collapse when a new question arrives after duplicate leave events', async () => {
+    mockIslandTimeouts()
+    try {
+      useConfigStore.setState({ autoCollapse: true, collapseDelay: 600 })
+      const firstQuestion = { toolUseId: 'first', question: 'First question?', options: ['Yes'] }
+      mountIsland({
+        id: 'question-first', sessionId: 's1', type: 'question', data: firstQuestion, createdAt: Date.now(),
+      }, { phase: 'waiting_input', pendingQuestion: firstQuestion })
+      const hitbox = screen.getByRole('region', { name: 'AgentBro' }).parentElement!
+
+      await act(async () => { vi.advanceTimersByTime(1201) })
+      fireEvent.pointerLeave(hitbox)
+      await act(async () => { vi.advanceTimersByTime(100) })
+      fireEvent.pointerLeave(hitbox)
+      await act(async () => {
+        useSessionStore.getState().replaceAllSessions([session({
+          phase: 'waiting_input',
+          pendingQuestion: { ...firstQuestion, toolUseId: 'second', question: 'Second question?' },
+        })])
+      })
+
+      await act(async () => { vi.advanceTimersByTime(600) })
+      expect(useSessionStore.getState().panelState).toBe('hover')
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
   })
 
   it('keeps suppressed blocking overlays queued without auto-expanding the island', async () => {
@@ -1795,7 +2378,7 @@ describe('NotchPanel island shell', () => {
     expect(screen.getByRole('button', { name: 'Accept Edits' })).toBeInTheDocument()
   })
 
-  it('routes question overlay answers to respondQuestion and clears the pending question', () => {
+  it('routes question overlay answers to respondQuestion and clears the pending question', async () => {
     mountIsland({
       id: 'question-s1',
       sessionId: 's1',
@@ -1811,7 +2394,84 @@ describe('NotchPanel island shell', () => {
     fireEvent.mouseDown(screen.getByText('Ship it').closest('.question-card__option-row')!)
 
     expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'Ship it')
-    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
+  })
+
+  it('reaches an ordinary question choice by Tab and replies with Enter', async () => {
+    const prompt = { toolUseId: 'keyboard-choice', question: 'Pick one', options: ['Ship it', 'Revise'] }
+    mountIsland({
+      id: 'question-keyboard', sessionId: 's1', type: 'question', data: prompt, createdAt: Date.now(),
+    }, { phase: 'waiting_input', pendingQuestion: prompt })
+
+    const keyboard = userEvent.setup()
+    const choice = screen.getByRole('button', { name: 'Ship it' })
+    for (let tabs = 0; tabs < 8 && document.activeElement !== choice; tabs++) await keyboard.tab()
+    expect(choice).toHaveFocus()
+    await keyboard.keyboard('{Enter}')
+
+    expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'Ship it', 'keyboard-choice')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
+  })
+
+  it('keeps the custom question response open until an ordinary Enter submits it', async () => {
+    const prompt = { toolUseId: 'keyboard-custom', question: 'What is your plan?', options: [] }
+    mountIsland({
+      id: 'question-keyboard-custom', sessionId: 's1', type: 'question', data: prompt, createdAt: Date.now(),
+    }, { phase: 'waiting_input', pendingQuestion: prompt })
+
+    const keyboard = userEvent.setup()
+    const other = screen.getByRole('button', { name: 'Other' })
+    other.focus()
+    await keyboard.keyboard('[Space]')
+    const field = await screen.findByPlaceholderText('Type your response...')
+    expect(field).toHaveFocus()
+    fireEvent.compositionStart(field)
+    fireEvent.compositionEnd(field, { data: '先在测试环境运行' })
+    fireEvent.change(field, { target: { value: '先在测试环境运行' } })
+    fireEvent.keyDown(field, { key: 'Escape', keyCode: 229 })
+    fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 })
+    expect(field).toHaveValue('先在测试环境运行')
+    expect(field).toHaveFocus()
+    expect(tauriMocks.respondQuestion).not.toHaveBeenCalled()
+
+    await keyboard.keyboard('{Enter}')
+    expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', '先在测试环境运行', 'keyboard-custom')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
+  })
+
+  it('keeps a replacement question visible after the earlier reply finishes', async () => {
+    const sent = deferred()
+    tauriMocks.respondQuestion.mockReturnValueOnce(sent.promise)
+    const first = { toolUseId: 'first', question: 'Pick one', options: ['Ship it', 'Revise'] }
+    mountIsland({
+      id: 'question-first',
+      sessionId: 's1',
+      type: 'question',
+      data: first,
+      createdAt: Date.now(),
+    }, { phase: 'waiting_input', pendingQuestion: first })
+
+    const option = screen.getByText('Ship it').closest('.question-card__option-row')!
+    fireEvent.mouseDown(option)
+    fireEvent.mouseDown(option)
+    expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'Ship it', 'first')
+    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toEqual(first)
+
+    const second = { ...first, toolUseId: 'second', options: ['Ship it', 'Pause here'] }
+    const stale = useSessionStore.getState().sessions.s1
+    act(() => {
+      const state = useSessionStore.getState()
+      state.replaceAllSessions([{ ...state.sessions.s1, pendingQuestion: second }])
+    })
+    await act(async () => sent.resolve())
+    act(() => useSessionStore.getState().replaceAllSessions([stale]))
+    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toEqual(second)
+    expect(useSessionStore.getState().activeOverlay?.data).toEqual(second)
+
+    const replaceOption = await screen.findByText('Pause here')
+    fireEvent.mouseDown(replaceOption.closest('.question-card__option-row')!)
+    expect(tauriMocks.respondQuestion).toHaveBeenNthCalledWith(2, 's1', 'Pause here', 'second')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
   it('opens custom input from the question chat action', () => {
@@ -1833,7 +2493,7 @@ describe('NotchPanel island shell', () => {
     expect(tauriMocks.respondQuestion).not.toHaveBeenCalled()
   })
 
-  it('routes skip interview as a free-form question answer', () => {
+  it('routes skip interview as a free-form question answer', async () => {
     mountIsland({
       id: 'question-skip-s1',
       sessionId: 's1',
@@ -1848,10 +2508,10 @@ describe('NotchPanel island shell', () => {
     fireEvent.mouseDown(screen.getByRole('button', { name: 'Skip interview' }))
 
     expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'Skip interview and plan immediately')
-    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes multi-select question answers as a joined answer string', () => {
+  it('routes multi-select question answers as a joined answer string', async () => {
     mountIsland({
       id: 'question-multi-s1',
       sessionId: 's1',
@@ -1863,15 +2523,23 @@ describe('NotchPanel island shell', () => {
       pendingQuestion: { question: 'Pick targets', options: ['Preview', 'Production', 'Docs'], multiSelect: true },
     })
 
-    fireEvent.mouseDown(screen.getByText('Preview').closest('.question-card__option-row')!)
-    fireEvent.mouseDown(screen.getByText('Docs').closest('.question-card__option-row')!)
-    fireEvent.mouseDown(screen.getByRole('button', { name: 'Confirm (2)' }))
+    const keyboard = userEvent.setup()
+    const preview = screen.getByRole('button', { name: 'Preview' })
+    fireEvent.mouseDown(preview)
+    fireEvent.click(preview, { detail: 1 })
+    expect(preview).toHaveAttribute('aria-pressed', 'true')
+    const docs = screen.getByRole('button', { name: 'Docs' })
+    docs.focus()
+    await keyboard.keyboard('[Space]')
+    const confirm = screen.getByRole('button', { name: 'Confirm (2)' })
+    confirm.focus()
+    await keyboard.keyboard('{Enter}')
 
-    expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'Preview, Docs')
-    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'Preview, Docs')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes multi-question answers as JSON for the AskUserQuestion hook bridge', () => {
+  it('submits multipart answers from the keyboard as JSON for the AskUserQuestion Hook', async () => {
     mountIsland({
       id: 'question-batch-s1',
       sessionId: 's1',
@@ -1919,10 +2587,20 @@ describe('NotchPanel island shell', () => {
       },
     })
 
-    fireEvent.mouseDown(screen.getByRole('button', { name: 'Preview' }))
-    fireEvent.mouseDown(screen.getByRole('button', { name: 'Ship' }))
-    fireEvent.mouseDown(screen.getByRole('button', { name: 'No' }))
-    fireEvent.mouseDown(screen.getByRole('button', { name: '✓ Submit All' }))
+    const keyboard = userEvent.setup()
+    const preview = screen.getByRole('button', { name: 'Preview' })
+    preview.focus()
+    await keyboard.keyboard('[Space]')
+    expect(preview).toHaveAttribute('aria-pressed', 'true')
+    const ship = screen.getByRole('button', { name: 'Ship' })
+    ship.focus()
+    await keyboard.keyboard('{Enter}')
+    const no = screen.getByRole('button', { name: 'No' })
+    no.focus()
+    await keyboard.keyboard('[Space]')
+    const submit = screen.getByRole('button', { name: /Submit All/ })
+    submit.focus()
+    await keyboard.keyboard('{Enter}')
 
     expect(tauriMocks.respondQuestion).toHaveBeenCalledWith(
       's1',
@@ -1931,10 +2609,10 @@ describe('NotchPanel island shell', () => {
         'Notify channel?': 'No',
       }),
     )
-    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes plan overlay decisions to respondPlan and dismisses the overlay', () => {
+  it('routes plan overlay decisions to respondPlan and dismisses the overlay', async () => {
     mountIsland({
       id: 'plan-s1',
       sessionId: 's1',
@@ -1975,16 +2653,19 @@ describe('NotchPanel island shell', () => {
     fireEvent.click(document.querySelector('.plan-approval__content')!)
     expect(tauriMocks.jumpToTerminal).toHaveBeenCalledWith('s1')
 
-    fireEvent.click(screen.getByText('Accept Edits'))
+    const accept = screen.getByRole('button', { name: 'Accept Edits' })
+    expect(accept.closest('.overlay-card__body')).toBeNull()
+    fireEvent.mouseDown(accept)
+    fireEvent.click(accept, { detail: 1 })
 
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'acceptEdits')
+    expect(tauriMocks.respondPlan).toHaveBeenCalledExactlyOnceWith('s1', 'acceptEdits', undefined, undefined)
     expect(tauriMocks.jumpToTerminal).toHaveBeenCalledTimes(1)
-    expect(useSessionStore.getState().activeOverlay).toBeNull()
+    await waitFor(() => expect(useSessionStore.getState().activeOverlay).toBeNull())
     expect(useSessionStore.getState().sessions.s1.planContent).toBeUndefined()
     expect(useSessionStore.getState().sessions.s1.phase).toBe('processing')
   })
 
-  it('routes plan overlay manual review and auto approval actions', () => {
+  it('routes plan overlay manual review and auto approval actions', async () => {
     mountIsland({
       id: 'plan-s1-manual',
       sessionId: 's1',
@@ -1997,7 +2678,8 @@ describe('NotchPanel island shell', () => {
     })
 
     fireEvent.click(screen.getByText('Manual Review'))
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'manual')
+    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'manual', undefined, undefined)
+    await waitFor(() => expect(useSessionStore.getState().activeOverlay).toBeNull())
 
     cleanup()
     mountIsland({
@@ -2012,32 +2694,94 @@ describe('NotchPanel island shell', () => {
     })
 
     fireEvent.click(screen.getByText('Auto'))
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'bypassPermissions')
+    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'bypassPermissions', undefined, undefined)
+    await waitFor(() => expect(useSessionStore.getState().activeOverlay).toBeNull())
   })
 
-  it('routes plan overlay feedback through feedback mode', () => {
+  it('keeps composing Enter from sending plan feedback in the alert', async () => {
+    const plan = { planRequestId: 'plan-ime', planTitle: 'Implementation plan', planContent: '1. Fix jump' }
+    mountIsland({
+      id: 'plan-s1-ime',
+      sessionId: 's1',
+      type: 'plan',
+      data: plan,
+      createdAt: Date.now(),
+    }, { ...plan, phase: 'waiting_approval' })
+
+    const input = screen.getByPlaceholderText('Tell Claude what to change...')
+    fireEvent.change(input, { target: { value: '调整顺序' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+    expect(tauriMocks.respondPlan).not.toHaveBeenCalled()
+    expect(input).toHaveValue('调整顺序')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(tauriMocks.respondPlan).toHaveBeenCalledExactlyOnceWith('s1', 'feedback', '调整顺序', 'plan-ime')
+    await waitFor(() => expect(useSessionStore.getState().activeOverlay).toBeNull())
+  })
+
+  it('keeps failed plan feedback visible and retries it for the displayed plan', async () => {
+    tauriMocks.respondPlan.mockRejectedValueOnce(new Error('Plan Hook disconnected'))
+    const plan = { planRequestId: 'plan-feedback', planTitle: 'Implementation plan', planContent: '1. Fix jump' }
     mountIsland({
       id: 'plan-s1-feedback',
       sessionId: 's1',
       type: 'plan',
-      data: { planTitle: 'Implementation plan', planContent: '1. Fix jump' },
+      data: plan,
       createdAt: Date.now(),
-    }, {
-      planTitle: 'Implementation plan',
-      planContent: '1. Fix jump',
-    })
+    }, { ...plan, phase: 'waiting_approval' })
 
-    fireEvent.change(screen.getByPlaceholderText('Tell Claude what to change...'), {
+    const input = screen.getByPlaceholderText('Tell Claude what to change...')
+    fireEvent.change(input, {
       target: { value: 'Revise the migration order' },
     })
     fireEvent.click(screen.getByText('Send Feedback'))
 
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith(
+    expect(await screen.findByRole('alert')).toHaveTextContent('Plan Hook disconnected')
+    expect(input).toHaveValue('Revise the migration order')
+    fireEvent.click(screen.getByText('Send Feedback'))
+    expect(tauriMocks.respondPlan).toHaveBeenNthCalledWith(
+      2,
       's1',
       'feedback',
       'Revise the migration order',
+      'plan-feedback',
     )
-    expect(useSessionStore.getState().activeOverlay).toBeNull()
+    await waitFor(() => expect(useSessionStore.getState().activeOverlay).toBeNull())
+  })
+
+  it('keeps a replacement plan with identical text awaiting a decision', async () => {
+    const sending = deferred()
+    tauriMocks.respondPlan.mockReturnValueOnce(sending.promise)
+    const first = { planRequestId: 'first-plan', planTitle: 'Implementation plan', planContent: 'Review changes' }
+    mountIsland({
+      id: 'plan-first',
+      sessionId: 's1',
+      type: 'plan',
+      data: first,
+      createdAt: Date.now(),
+    }, { ...first, phase: 'waiting_approval' })
+
+    const option = screen.getByRole('button', { name: 'Accept Edits' })
+    fireEvent.click(option)
+    fireEvent.click(option)
+    expect(tauriMocks.respondPlan).toHaveBeenCalledExactlyOnceWith('s1', 'acceptEdits', undefined, 'first-plan')
+
+    const replacement = { ...first, planRequestId: 'replacement-plan' }
+    const stale = useSessionStore.getState().sessions.s1
+    act(() => {
+      const state = useSessionStore.getState()
+      state.replaceAllSessions([{ ...state.sessions.s1, ...replacement }])
+    })
+    await act(async () => sending.resolve())
+    act(() => useSessionStore.getState().replaceAllSessions([stale]))
+
+    expect(useSessionStore.getState().sessions.s1.planRequestId).toBe('replacement-plan')
+    expect(useSessionStore.getState().activeOverlay?.data).toMatchObject(replacement)
+    await waitFor(() => expect(option).not.toBeInTheDocument())
+    fireEvent.click(await screen.findByRole('button', { name: 'Manual Review' }))
+    expect(tauriMocks.respondPlan).toHaveBeenNthCalledWith(2, 's1', 'manual', undefined, 'replacement-plan')
+    await waitFor(() => expect(useSessionStore.getState().activeOverlay).toBeNull())
   })
 
   it('focuses plan feedback inputs through the island hitbox capture path', () => {
@@ -2140,13 +2884,16 @@ describe('NotchPanel island shell', () => {
 
     fireEvent.compositionEnd(replyInput, { data: '你' })
     fireEvent.change(replyInput, { target: { value: '你' } })
+    fireEvent.keyDown(replyInput, { key: 'Enter', keyCode: 229 })
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+
     fireEvent.keyDown(replyInput, { key: 'Enter' })
 
     await waitFor(() => expect(tauriMocks.sendMessage).toHaveBeenCalledWith('s1', '你'))
   })
 
   it('keeps response feedback open after sending a reply until hover leaves', async () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       mountIsland({
         id: 'response-s1-reply-stays-open',
@@ -2197,7 +2944,7 @@ describe('NotchPanel island shell', () => {
   })
 
   it('does not dismiss feedback overlays on mouse leave while the reply input has draft text', () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       mountIsland({
         id: 'response-s1-draft',
@@ -2280,6 +3027,36 @@ describe('NotchPanel island shell', () => {
     }
   })
 
+  it('keeps a question opened by the global shortcut visible until keyboard focus leaves', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    try {
+      tauriMocks.isTauri.mockReturnValue(true)
+      useConfigStore.setState({ autoCollapse: true, collapseDelay: 1 })
+      const question = { question: 'Choose a target', options: ['Production'] }
+      mountIsland({
+        id: 'keyboard-reveal', sessionId: 's1', type: 'question', data: question, createdAt: Date.now(),
+      }, { phase: 'waiting_input', pendingQuestion: question })
+
+      await waitFor(() => expect(tauriMocks.listen).toHaveBeenCalledWith('tray-open-agentbro', expect.any(Function)))
+      const onOpen = tauriMocks.listen.mock.calls.find(([event]) => event === 'tray-open-agentbro')![1]
+      act(() => onOpen({ event: 'tray-open-agentbro', id: 1, payload: 'question-shortcut' }))
+      vi.setSystemTime(Date.now() + 1500)
+
+      await waitFor(() => {
+        expect(hasFocus).toHaveBeenCalled()
+        expect(useSessionStore.getState().panelState).toBe('hover')
+        expect(screen.getByRole('button', { name: 'Production' })).toBeVisible()
+      })
+
+      hasFocus.mockReturnValue(false)
+      await waitFor(() => expect(useSessionStore.getState().panelState).toBe('collapsed'))
+    } finally {
+      hasFocus.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
   it('dismisses feedback overlays when the feedback body jumps to the terminal', () => {
     mountIsland({
       id: 'completion-s1',
@@ -2297,7 +3074,7 @@ describe('NotchPanel island shell', () => {
   })
 
   it('keeps the feedback countdown running while hovered', () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       mountIsland({
         id: 'completion-s1',
@@ -2334,7 +3111,7 @@ describe('NotchPanel island shell', () => {
   })
 
   it('defers collapsed feedback presentation dismissal until the cursor leaves', () => {
-    vi.useFakeTimers()
+    mockIslandTimeouts()
     try {
       const activeOverlay: OverlayItem = {
         id: 'completion-s1-collapsed',

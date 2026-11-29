@@ -6,10 +6,11 @@ use chrono::Utc;
 use dashmap::{mapref::entry::Entry, DashMap};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
+
+static NEXT_PENDING_REQUEST_ORDER: AtomicUsize = AtomicUsize::new(0);
 
 /// Session phase — mirrors frontend SessionPhase type
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -190,11 +191,21 @@ pub struct PendingQuestion {
     pub multi_select: bool,
     #[serde(default)]
     pub questions: Vec<QuestionItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "toolUseId",
+        alias = "tool_use_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool_use_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "responseMode",
+        alias = "response_mode",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub response_mode: Option<String>,
 }
 
@@ -222,6 +233,8 @@ pub struct QuestionOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub title: String,
     pub content: String,
     pub permissions: Vec<String>,
@@ -304,7 +317,13 @@ pub struct SessionState {
     pub last_main_agent_at: Option<i64>,
     pub cache_ttl_ms: Option<i64>,
     pub pending_permission: Option<PendingPermission>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_in_host_app: bool,
+    #[serde(skip)]
+    pub(crate) pending_permission_order: Option<usize>,
     pub pending_question: Option<PendingQuestion>,
+    #[serde(skip)]
+    pub(crate) pending_question_order: Option<usize>,
     pub pending_plan: Option<PendingPlan>,
     pub last_tool_name: Option<String>,
     pub last_tool_target: Option<String>,
@@ -361,7 +380,10 @@ impl SessionState {
             last_main_agent_at: None,
             cache_ttl_ms: None,
             pending_permission: None,
+            permission_in_host_app: false,
+            pending_permission_order: None,
             pending_question: None,
+            pending_question_order: None,
             pending_plan: None,
             last_tool_name: None,
             last_tool_target: None,
@@ -399,15 +421,54 @@ impl SessionState {
     pub fn has_unfinished_tasks(&self) -> bool {
         self.tasks.iter().any(|task| task.status != "completed")
     }
+
+    pub(crate) fn set_pending_permission(&mut self, permission: Option<PendingPermission>) {
+        self.pending_permission_order = permission.as_ref().map(|request| {
+            pending_request_order(
+                self.pending_permission_order,
+                self.pending_permission
+                    .as_ref()
+                    .and_then(|previous| previous.tool_use_id.as_deref()),
+                request.tool_use_id.as_deref(),
+            )
+        });
+        self.pending_permission = permission;
+    }
+
+    pub(crate) fn set_pending_question(&mut self, question: Option<PendingQuestion>) {
+        self.pending_question_order = question.as_ref().map(|request| {
+            pending_request_order(
+                self.pending_question_order,
+                self.pending_question
+                    .as_ref()
+                    .and_then(|previous| previous.tool_use_id.as_deref()),
+                request.tool_use_id.as_deref(),
+            )
+        });
+        self.pending_question = question;
+    }
+}
+
+fn pending_request_order(
+    previous_order: Option<usize>,
+    previous_id: Option<&str>,
+    incoming_id: Option<&str>,
+) -> usize {
+    previous_order
+        .filter(|_| incoming_id.is_some() && incoming_id == previous_id)
+        .unwrap_or_else(|| NEXT_PENDING_REQUEST_ORDER.fetch_add(1, Ordering::Relaxed))
 }
 
 fn reconcile_pending_for_phase(session: &mut SessionState) {
+    if session.phase != SessionPhase::WaitingInput {
+        session.permission_in_host_app = false;
+    }
     match &session.phase {
         SessionPhase::WaitingApproval => {
-            session.pending_question = None;
+            session.set_pending_question(None);
         }
         SessionPhase::WaitingInput => {
-            session.pending_permission = None;
+            session.set_pending_permission(None);
             session.pending_plan = None;
         }
         _ => {
@@ -416,7 +477,7 @@ fn reconcile_pending_for_phase(session: &mut SessionState) {
             // until the user responds. Clearing here would dismiss the approval UI
             // when a Processing event (e.g. AfterAgent) arrives concurrently.
             if session.pending_permission.is_none() {
-                session.pending_question = None;
+                session.set_pending_question(None);
                 session.pending_plan = None;
             }
         }
@@ -427,6 +488,7 @@ fn reconcile_pending_for_phase(session: &mut SessionState) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUpdatePayload {
+    pub revision: usize,
     pub sessions: Vec<SessionState>,
     /// When true, the event that triggered this update was suppressed
     /// because the agent's terminal is currently focused.
@@ -438,6 +500,7 @@ pub struct SessionUpdatePayload {
 #[derive(Clone)]
 pub struct SessionStore {
     sessions: Arc<DashMap<String, SessionState>>,
+    snapshot_revision: Arc<AtomicUsize>,
     app_handle: Option<AppHandle>,
     #[cfg(test)]
     update_requests: Arc<AtomicUsize>,
@@ -447,6 +510,7 @@ impl SessionStore {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
+            snapshot_revision: Arc::new(AtomicUsize::new(0)),
             app_handle: None,
             #[cfg(test)]
             update_requests: Arc::new(AtomicUsize::new(0)),
@@ -551,18 +615,35 @@ impl SessionStore {
     }
 
     /// Set pending permission on a session
-    pub fn set_pending_permission(&self, session_id: &str, permission: Option<PendingPermission>) {
-        if let Some(mut session) = self.sessions.get_mut(session_id) {
-            session.pending_permission = permission;
+    pub fn set_pending_permission(
+        &self,
+        session_id: &str,
+        permission: Option<PendingPermission>,
+    ) -> Option<usize> {
+        let order = self.sessions.get_mut(session_id).and_then(|mut session| {
+            session.set_pending_permission(permission);
             if session.pending_permission.is_some() {
                 session.phase = SessionPhase::WaitingApproval;
+                session.permission_in_host_app = false;
             }
             session.update_duration();
-        }
+            session.pending_permission_order
+        });
         self.emit_update();
+        order
     }
 
     pub fn clear_matching_permission(&self, session_id: &str, tool_use_id: Option<&str>) {
+        self.replace_matching_permission(session_id, tool_use_id, None, false);
+    }
+
+    pub(super) fn replace_matching_permission(
+        &self,
+        session_id: &str,
+        tool_use_id: Option<&str>,
+        next: Option<(PendingPermission, usize)>,
+        permission_in_host_app: bool,
+    ) {
         if let Some(mut session) = self.sessions.get_mut(session_id) {
             let Some(permission) = session.pending_permission.as_ref() else {
                 return;
@@ -570,9 +651,22 @@ impl SessionStore {
             if permission.tool_use_id.as_deref() != tool_use_id {
                 return;
             }
-            session.pending_permission = None;
-            if session.phase == SessionPhase::WaitingApproval && session.pending_plan.is_none() {
-                session.phase = SessionPhase::Processing;
+            if let Some((permission, order)) = next {
+                session.pending_permission = Some(permission);
+                session.pending_permission_order = Some(order);
+                session.phase = SessionPhase::WaitingApproval;
+                session.permission_in_host_app = false;
+            } else {
+                session.set_pending_permission(None);
+                if session.phase == SessionPhase::WaitingApproval && session.pending_plan.is_none()
+                {
+                    session.permission_in_host_app = permission_in_host_app;
+                    session.phase = if permission_in_host_app {
+                        SessionPhase::WaitingInput
+                    } else {
+                        SessionPhase::Processing
+                    };
+                }
             }
             session.update_duration();
         }
@@ -582,9 +676,32 @@ impl SessionStore {
     /// Set pending question on a session
     pub fn set_pending_question(&self, session_id: &str, question: Option<PendingQuestion>) {
         if let Some(mut session) = self.sessions.get_mut(session_id) {
-            session.pending_question = question;
+            session.set_pending_question(question);
             if session.pending_question.is_some() {
                 session.phase = SessionPhase::WaitingInput;
+                session.permission_in_host_app = false;
+            }
+            session.update_duration();
+        }
+        self.emit_update();
+    }
+
+    pub fn clear_matching_question(&self, session_id: &str, tool_use_id: Option<&str>) {
+        if let Some(mut session) = self.sessions.get_mut(session_id) {
+            let Some(question) = session.pending_question.as_ref() else {
+                return;
+            };
+            if question.tool_use_id.as_deref() != tool_use_id {
+                return;
+            }
+            session.set_pending_question(None);
+            if session.phase == SessionPhase::WaitingInput {
+                session.phase =
+                    if session.pending_permission.is_some() || session.pending_plan.is_some() {
+                        SessionPhase::WaitingApproval
+                    } else {
+                        SessionPhase::Processing
+                    };
             }
             session.update_duration();
         }
@@ -600,6 +717,31 @@ impl SessionStore {
             }
             session.update_duration();
         }
+        self.emit_update();
+    }
+
+    pub fn clear_matching_plan(&self, session_id: &str, request_id: &str) {
+        let Some(mut session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        if session
+            .pending_plan
+            .as_ref()
+            .and_then(|plan| plan.request_id.as_deref())
+            != Some(request_id)
+        {
+            return;
+        }
+        session.pending_plan = None;
+        if session.phase == SessionPhase::WaitingApproval && session.pending_permission.is_none() {
+            session.phase = if session.pending_question.is_some() {
+                SessionPhase::WaitingInput
+            } else {
+                SessionPhase::Processing
+            };
+        }
+        session.update_duration();
+        drop(session);
         self.emit_update();
     }
 
@@ -906,8 +1048,8 @@ impl SessionStore {
                 session.phase = SessionPhase::Done;
                 session.description = Some("Session ended".to_string());
                 session.last_response = Some("Session ended".to_string());
-                session.pending_permission = None;
-                session.pending_question = None;
+                session.set_pending_permission(None);
+                session.set_pending_question(None);
                 session.pending_plan = None;
                 session.update_duration();
             }
@@ -935,6 +1077,16 @@ impl SessionStore {
         })
     }
 
+    pub fn snapshot(&self, suppressed: bool) -> SessionUpdatePayload {
+        // Reserve the revision before reading so a slow snapshot cannot outrank a later one.
+        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        SessionUpdatePayload {
+            revision,
+            sessions: self.get_all_sessions(),
+            suppressed,
+        }
+    }
+
     /// Emit session update event to the frontend
     fn emit_update(&self) {
         self.emit_update_with_suppression(false);
@@ -951,11 +1103,7 @@ impl SessionStore {
         #[cfg(test)]
         self.update_requests.fetch_add(1, Ordering::Relaxed);
         if let Some(ref handle) = self.app_handle {
-            let sessions = self.get_all_sessions();
-            let payload = SessionUpdatePayload {
-                sessions,
-                suppressed,
-            };
+            let payload = self.snapshot(suppressed);
             if let Err(e) = handle.emit("session-update", &payload) {
                 log::error!("Failed to emit session-update: {}", e);
             }
@@ -977,6 +1125,41 @@ mod tests {
         let store = SessionStore::new();
         store.get_or_create_session("s1", "claude-code", "agentbro", "/tmp/agentbro", "iTerm");
         store
+    }
+
+    #[test]
+    fn pushed_and_polled_session_snapshots_share_revisions_across_store_clones() {
+        let store = seeded_store();
+        let clone = store.clone();
+        let pushed = store.snapshot(true);
+        clone.set_last_user_message("s1", Some("Next step".to_string()));
+        let polled = clone.snapshot(false);
+        assert!(polled.revision > pushed.revision);
+        assert!(pushed.suppressed);
+        assert!(!polled.suppressed);
+        assert_eq!(
+            polled.sessions[0].last_user_message.as_deref(),
+            Some("Next step")
+        );
+        assert!(store.snapshot(true).revision > polled.revision);
+    }
+
+    #[test]
+    fn pending_question_accepts_legacy_ids_and_serializes_for_the_frontend() {
+        let question: PendingQuestion = serde_json::from_value(serde_json::json!({
+            "question": "Continue?",
+            "options": ["Yes", "No"],
+            "descriptions": [],
+            "multiSelect": false,
+            "tool_use_id": "request-2",
+            "response_mode": "app_server",
+        }))
+        .unwrap();
+        let value = serde_json::to_value(question).unwrap();
+        assert_eq!(value["toolUseId"], "request-2");
+        assert_eq!(value["responseMode"], "app_server");
+        assert!(value.get("tool_use_id").is_none());
+        assert!(value.get("response_mode").is_none());
     }
 
     #[test]

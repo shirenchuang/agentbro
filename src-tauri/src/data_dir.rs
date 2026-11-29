@@ -11,6 +11,30 @@ pub fn agentbro_home() -> PathBuf {
         .join(".agentbro")
 }
 
+#[cfg(windows)]
+pub(crate) fn try_windows_startup_lock(
+    directory: &Path,
+    port: u16,
+) -> io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    fs::create_dir_all(directory)?;
+    let path = directory.join(format!("windows-startup-{port}.lock"));
+    // Keep the lock file's identity while the first process is running.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 pub fn migrate_file(old: &Path, new: &Path) {
     if old.exists() && !new.exists() {
         if let Some(parent) = new.parent() {

@@ -20,9 +20,18 @@ pub fn detect_installed_tools() -> Vec<DetectedTool> {
         detect_tool("claude-code", "Claude Code", &["claude"], &[".claude"]),
         detect_tool("codex", "OpenAI Codex", &["codex"], &[".codex"]),
         detect_tool("gemini", "Google Gemini", &["gemini"], &[".gemini"]),
+        DetectedTool {
+            name: super::gemini_desktop::ID.to_string(),
+            display_name: "Gemini Desktop".to_string(),
+            status: super::programs::detected_status_for_agent_program(super::gemini_desktop::ID),
+            binary_path: None,
+            config_dir: None,
+        },
         detect_cursor(),
         detect_copilot(),
-        detect_tool("qoder", "Qoder", &["qoder"], &[".qoder"]),
+        detect_qoder_app("qoder-desktop", "Qoder Desktop"),
+        detect_qoder_app("qoder", "Qoder IDE"),
+        detect_qoder_cli(),
         detect_tool("codebuddy", "CodeBuddy", &["codebuddy"], &[".codebuddy"]),
         detect_tool("qwen", "Qwen Coder", &["qwen-coder", "qwen"], &[".qwen"]),
         detect_tool("kimi", "Kimi Code", &["kimi"], &[".kimi-code", ".kimi"]),
@@ -35,6 +44,32 @@ pub fn detect_installed_tools() -> Vec<DetectedTool> {
             &[".config/opencode", ".opencode"],
         ),
     ]
+}
+
+fn detect_qoder_cli() -> DetectedTool {
+    let binary = executable::find_qoder_cli_binary();
+    let root = crate::skills::agent_paths::qoder_cli_home();
+    DetectedTool {
+        name: "qoder-cli".into(),
+        display_name: "Qoder CLI".into(),
+        status: if binary.is_some() {
+            AdapterStatus::Available
+        } else {
+            AdapterStatus::Unavailable
+        },
+        binary_path: binary.map(|path| path.display().to_string()),
+        config_dir: root.is_dir().then(|| root.display().to_string()),
+    }
+}
+
+fn detect_qoder_app(agent_id: &str, display_name: &str) -> DetectedTool {
+    DetectedTool {
+        name: agent_id.to_string(),
+        display_name: display_name.to_string(),
+        status: super::programs::detected_status_for_agent_program(agent_id),
+        binary_path: None,
+        config_dir: find_config_dir(&[".qoder"]).map(|path| path.display().to_string()),
+    }
 }
 
 /// Generic detection: checks each binary name in PATH, then checks config dirs

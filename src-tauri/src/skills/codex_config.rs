@@ -8,24 +8,6 @@ pub struct CodexMcpServer {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodexPluginConfig {
-    pub id: String,
-    pub enabled: bool,
-}
-
-pub fn read_mcp_servers_path(path: &Path) -> Vec<CodexMcpServer> {
-    std::fs::read_to_string(path)
-        .map(|content| parse_mcp_servers(&content))
-        .unwrap_or_default()
-}
-
-pub fn read_project_plugins_path(path: &Path) -> Vec<CodexPluginConfig> {
-    std::fs::read_to_string(path)
-        .map(|content| parse_project_plugins(&content))
-        .unwrap_or_default()
-}
-
 pub fn read_plugin_enabled_config(path: &Path) -> HashMap<String, bool> {
     std::fs::read_to_string(path)
         .map(|content| parse_plugin_enabled_config(&content))
@@ -79,15 +61,6 @@ pub fn parse_mcp_servers(content: &str) -> Vec<CodexMcpServer> {
     }
     push(&mut out, pending);
     out
-}
-
-pub fn parse_project_plugins(content: &str) -> Vec<CodexPluginConfig> {
-    let mut plugins = parse_plugin_enabled_config(content)
-        .into_iter()
-        .map(|(id, enabled)| CodexPluginConfig { id, enabled })
-        .collect::<Vec<_>>();
-    plugins.sort_by_key(|plugin| plugin.id.to_lowercase());
-    plugins
 }
 
 pub fn parse_plugin_enabled_config(content: &str) -> HashMap<String, bool> {

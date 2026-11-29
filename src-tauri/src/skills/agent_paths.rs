@@ -11,6 +11,52 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+pub fn claude_code_home_for(home: &Path) -> PathBuf {
+    if home == crate::skills::v2::fsutil::home() {
+        if let Some(configured) = crate::agents::claude_code::configured_config_root() {
+            return configured;
+        }
+    }
+    home.join(".claude")
+}
+
+const QODER_CONFIG_DIR: &str = "QODER_CONFIG_DIR";
+
+pub fn qoder_cli_home() -> PathBuf {
+    qoder_cli_home_for(&home())
+}
+
+pub fn qoder_cli_home_for(home: &Path) -> PathBuf {
+    if dirs::home_dir().as_deref() == Some(home) {
+        let configured = std::env::var_os(QODER_CONFIG_DIR)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(qoder_cli_home_from_shell);
+        if let Some(path) = configured.filter(|path| path.is_absolute()) {
+            return path;
+        }
+    }
+    home.join(".qoder")
+}
+
+#[cfg(target_os = "macos")]
+fn qoder_cli_home_from_shell() -> Option<PathBuf> {
+    static SHELL_ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SHELL_ROOT
+        .get_or_init(|| {
+            crate::agents::executable::interactive_login_shell_vars(&[QODER_CONFIG_DIR])
+                .into_iter()
+                .next()
+                .map(|(_, value)| PathBuf::from(value))
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn qoder_cli_home_from_shell() -> Option<PathBuf> {
+    None
+}
+
 pub fn kimi_code_home() -> PathBuf {
     let h = home();
     kimi_code_home_for(&h)
@@ -72,6 +118,10 @@ pub fn doubao_skill_dirs_for(home: &Path) -> Vec<PathBuf> {
     dedupe_paths(dirs)
 }
 
+pub fn antigravity_skills_dir_for(home: &Path) -> PathBuf {
+    home.join(".gemini/config/skills")
+}
+
 pub fn paths_for_agent(agent: &str) -> SkillPaths {
     let h = home();
     if let Some(edition) = WorkBuddyEdition::from_agent_id(agent) {
@@ -88,11 +138,15 @@ pub fn paths_for_agent(agent: &str) -> SkillPaths {
             mcp_config: None,
             settings_file: None,
         },
-        "claude-code" => SkillPaths {
-            skill_dirs: vec![h.join(".claude").join("skills")],
-            mcp_config: Some(h.join(".claude").join("settings.json")),
-            settings_file: Some(h.join(".claude").join("settings.json")),
-        },
+        "claude-code" => {
+            let root = crate::agents::claude_code::default_config_root();
+            let settings = root.join("settings.json");
+            SkillPaths {
+                skill_dirs: vec![root.join("skills")],
+                mcp_config: Some(settings.clone()),
+                settings_file: Some(settings),
+            }
+        }
         "codex" => SkillPaths {
             skill_dirs: vec![
                 h.join(".codex").join("skills"),
@@ -114,8 +168,14 @@ pub fn paths_for_agent(agent: &str) -> SkillPaths {
             mcp_config: Some(h.join(".cursor").join("mcp.json")),
             settings_file: Some(h.join(".cursor").join("mcp.json")),
         },
+        #[cfg(target_os = "macos")]
+        crate::agents::gemini_desktop::ID => SkillPaths {
+            skill_dirs: vec![antigravity_skills_dir_for(&h)],
+            mcp_config: None,
+            settings_file: None,
+        },
         "antigravity" => SkillPaths {
-            skill_dirs: vec![h.join(".gemini").join("config").join("skills")],
+            skill_dirs: vec![antigravity_skills_dir_for(&h)],
             mcp_config: Some(h.join(".gemini").join("config").join("mcp_config.json")),
             settings_file: Some(h.join(".gemini").join("config").join("hooks.json")),
         },
@@ -125,7 +185,15 @@ pub fn paths_for_agent(agent: &str) -> SkillPaths {
             settings_file: None,
         },
         "opencode" => basic_skill_paths(&h, ".opencode/skills"),
-        "qoder" | "qoder-cli" => basic_skill_paths(&h, ".qoder/skills"),
+        "qoder" | "qoder-desktop" => basic_skill_paths(&h, ".qoder/skills"),
+        "qoder-cli" => {
+            let root = qoder_cli_home_for(&h);
+            SkillPaths {
+                skill_dirs: vec![root.join("skills")],
+                mcp_config: None,
+                settings_file: Some(root.join("settings.json")),
+            }
+        }
         "qwen" => basic_skill_paths(&h, ".qwen/skills"),
         "qwenwork-cn" => basic_skill_paths(&h, ".qwenworkcn/skills"),
         "kimi" | "kimi-code-cli" => {
@@ -287,12 +355,14 @@ pub fn known_agent_ids() -> &'static [&'static str] {
         "codex",
         "gemini",
         "gemini-cli",
+        "gemini-desktop",
         "cursor",
         "cursor-cli",
         "hermes",
         "opencode",
         "qoder",
         "qoder-cli",
+        "qoder-desktop",
         "copilot",
         "agents",
         "antigravity",
@@ -343,7 +413,9 @@ pub fn legacy_agentbro_skills_dir() -> PathBuf {
 pub fn plugin_cache_dir(agent: &str) -> Option<PathBuf> {
     let h = home();
     match agent {
-        "claude-code" => Some(h.join(".claude").join("plugins").join("cache")),
+        "claude-code" => {
+            Some(crate::agents::claude_code::default_config_root().join("plugins/cache"))
+        }
         "codex" => Some(h.join(".codex").join("plugins").join("cache")),
         "kimi" | "kimi-code-cli" => Some(kimi_code_home_for(&h).join("plugins").join("managed")),
         "workbuddy" | "workbuddy-ai" => WorkBuddyEdition::from_agent_id(agent)

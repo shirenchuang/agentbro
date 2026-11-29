@@ -4,14 +4,25 @@ param(
     [switch]$VerifyIsland,
     [switch]$VerifyQwenWork,
     [switch]$VerifyPackManifest,
+    [switch]$VerifyPackArchive,
     [switch]$VerifyPinnedPackManifest,
+    [string]$PackManifestLink,
     [switch]$TracePermissionUi,
+    [switch]$VerifyQuestionReconnect,
     [string]$SymbolsDirectory,
     [switch]$VerifyDrag,
+    [switch]$VerifyDisplayChange,
     [switch]$CloseStartupSettings,
     [switch]$AutomationFocusPermission,
+    [switch]$VerifyGlobalShortcuts,
     [switch]$VerifyStartupStackSampler,
-    [switch]$VerifyAgentPackageConsole
+    [switch]$VerifyStartupLock,
+    [switch]$VerifyStartupFailure,
+    [switch]$VerifyStartupOrder,
+    [switch]$VerifyStartupReopen,
+    [switch]$VerifyDiagnosticsExport,
+    [switch]$VerifyAgentPackageConsole,
+    [switch]$VerifyRegisteredAgentApp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +30,7 @@ $stage = Join-Path $env:RUNNER_TEMP "AgentBro smoke $([Guid]::NewGuid().ToString
 $installDir = Join-Path $stage 'installed app'
 $fixtureBin = Join-Path $stage 'bin'
 $env:CLAUDE_CONFIG_DIR = Join-Path $stage 'Claude config'
-$env:Path = "$fixtureBin;$env:Path"
+$fixtureSearchPath = @($fixtureBin)
 New-Item -ItemType Directory -Path $fixtureBin, $env:CLAUDE_CONFIG_DIR | Out-Null
 Set-Content -LiteralPath (Join-Path $fixtureBin 'claude.cmd') -Value '@echo 2.0.0' -Encoding ascii
 if ($VerifyAgentPackageConsole) {
@@ -27,31 +38,139 @@ if ($VerifyAgentPackageConsole) {
         throw 'The package manager fixture requires an isolated GitHub-hosted runner'
     }
     $env:AGENTBRO_PACKAGE_CONSOLE_RESULT = Join-Path $stage 'package-console.json'
+    $env:AGENTBRO_PACKAGE_CONSOLE_HOST = (Get-Process -Id $PID).Path
     $env:AGENTBRO_PACKAGE_CONSOLE_PROBE = Join-Path $PSScriptRoot 'probe-windows-package-console.ps1'
+    $env:AGENTBRO_PACKAGE_FIXTURE_RESUME = Join-Path $stage 'package-resume'
+    $env:AGENTBRO_PACKAGE_FIXTURE_UPDATED = Join-Path $stage 'package-updated'
+    $env:AGENTBRO_PACKAGE_FIXTURE_CHANGED_VERSION = Join-Path $stage 'package-changed-version'
+    $env:AGENTBRO_PACKAGE_FIXTURE_NEW_TAG = Join-Path $stage 'package-new-tag'
+    $env:AGENTBRO_PACKAGE_OUTPUT_HOLDER = Join-Path $stage 'hold-package-output.cjs'
+    @'
+const { spawn } = require('node:child_process')
+const { existsSync, writeFileSync } = require('node:fs')
+
+if (process.argv[2] === 'hold') {
+  writeFileSync(__filename + '.pid', String(process.pid))
+  const deadline = Date.now() + 60000
+  const check = setInterval(() => {
+    if (existsSync(__filename + '.release') || !existsSync(__dirname) || Date.now() >= deadline) {
+      clearInterval(check)
+    }
+  }, 50)
+} else {
+  // On Windows, Node terminates non-detached children when the launcher exits.
+  const holder = spawn(process.execPath, [__filename, 'hold'], {
+    detached: true,
+    stdio: ['ignore', 'inherit', 'inherit'],
+    windowsHide: true,
+  })
+  holder.unref()
+}
+'@ | Set-Content -LiteralPath $env:AGENTBRO_PACKAGE_OUTPUT_HOLDER -Encoding ascii
     $env:npm_config_offline = 'true'
     $env:npm_config_cache = Join-Path $stage 'isolated npm cache'
     $env:npm_config_prefix = Join-Path $stage 'isolated npm prefix'
+    $env:AGENTBRO_PACKAGE_FIXTURE_PREFIX = $fixtureBin
+    $packageRelative = 'node_modules\@anthropic-ai\claude-code'
+    $env:AGENTBRO_PACKAGE_FIXTURE_MANIFEST = Join-Path $fixtureBin "$packageRelative\package.json"
+    $fixtureLauncherText = @'
+@ECHO off
+SET "dp0=%~dp0"
+node "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*
+'@
+    $fixtureLauncherBackup = Join-Path $stage 'claude.cmd.fixture'
+    Set-Content -LiteralPath $fixtureLauncherBackup -Value $fixtureLauncherText -Encoding ascii
+    $alternatePrefix = Join-Path $stage 'alternate npm prefix'
+    foreach ($prefix in @($fixtureBin, $env:npm_config_prefix, $alternatePrefix)) {
+        $package = Join-Path $prefix $packageRelative
+        $null = New-Item -ItemType Directory -Path $package -Force
+        $version = if ($prefix -eq $env:npm_config_prefix) { '9.0.0' } else { '2.0.0' }
+        "{`"name`":`"@anthropic-ai/claude-code`",`"version`":`"$version`",`"bin`":{`"claude`":`"./cli.js`"}}" |
+            Set-Content -LiteralPath (Join-Path $package 'package.json') -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $package 'cli.js') -Value 'console.log(require("./package.json").version)' -Encoding ascii
+        Copy-Item -LiteralPath $fixtureLauncherBackup -Destination (Join-Path $prefix 'claude.cmd') -Force
+    }
+    $fallbackBin = Join-Path $stage 'fallback bin'
+    $null = New-Item -ItemType Directory -Path $fallbackBin
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\whoami.exe') -Destination (Join-Path $fallbackBin 'claude.exe')
+    $fixtureAlias = Join-Path $stage 'active npm prefix'
+    $null = New-Item -ItemType Junction -Path $fixtureAlias -Target $fixtureBin
+    $fixtureSearchPath = @($fixtureAlias, $fixtureBin, $fallbackBin)
     $fixtureNpm = @'
 @echo off
 if /i "%~1"=="list" (
-    if "%~3"=="@anthropic-ai/claude-code" echo {"dependencies":{"@anthropic-ai/claude-code":{"version":"2.0.0"}}}
+    if "%~3"=="@anthropic-ai/claude-code" (
+        if not "%~6"=="--no-update-notifier" exit /b 1
+        echo {"dependencies":{"@anthropic-ai/claude-code":{"version":"9.0.0"}}}
+    )
     exit /b 0
 )
 if /i "%~1"=="view" (
-    if "%~2"=="@anthropic-ai/claude-code" echo 999.0.0
+    if "%~2"=="@anthropic-ai/claude-code@latest" (
+        if not "%~5 %~6 %~7"=="--no-update-notifier --fetch-retries=0 --fetch-timeout=4000" exit /b 1
+        if exist "%AGENTBRO_PACKAGE_FIXTURE_NEW_TAG%" (
+            echo 999.0.0
+        ) else (
+            echo 1.0.0
+        )
+    )
     exit /b 0
 )
-if "%~1 %~2 %~3"=="install -g @anthropic-ai/claude-code@latest" (
-    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File "%AGENTBRO_PACKAGE_CONSOLE_PROBE%"
-    if errorlevel 1 exit /b 1
+if "%~1 %~2 %~3"=="install -g @anthropic-ai/claude-code@999.0.0" (
+    >> "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.mutation" echo install
+    if /i not "%npm_config_prefix%"=="%AGENTBRO_PACKAGE_FIXTURE_PREFIX%" exit /b 2
+    >> "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.trace" echo npm fixture entered the update
+    set "agentbro_retry="
+    if exist "%AGENTBRO_PACKAGE_CONSOLE_RESULT%" set "agentbro_retry=1"
+    "%AGENTBRO_PACKAGE_CONSOLE_HOST%" -NoProfile -NonInteractive -File "%AGENTBRO_PACKAGE_CONSOLE_PROBE%"
+    if errorlevel 1 (
+        >> "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.trace" echo PowerShell probe exited with an error
+        exit /b 1
+    )
+    if exist "%AGENTBRO_PACKAGE_FIXTURE_CHANGED_VERSION%" set "agentbro_retry=1"
+    if defined agentbro_retry (
+        >"%npm_config_prefix%\node_modules\@anthropic-ai\claude-code\package.json" echo {"name":"@anthropic-ai/claude-code","version":"999.0.0","bin":{"claude":"./cli.js"}}
+        type nul > "%AGENTBRO_PACKAGE_FIXTURE_UPDATED%"
+    )
     echo agentbro-package-fixture-stdout
     >&2 echo agentbro-package-fixture-stderr
+    if exist "%AGENTBRO_PACKAGE_FIXTURE_CHANGED_VERSION%" (
+        node "%AGENTBRO_PACKAGE_OUTPUT_HOLDER%"
+        if errorlevel 1 exit /b 1
+    )
+    exit /b 0
+)
+if "%~1 %~2 %~3"=="uninstall -g @anthropic-ai/claude-code" (
+    >> "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.mutation" echo uninstall
+    if /i not "%npm_config_prefix%"=="%AGENTBRO_PACKAGE_FIXTURE_PREFIX%" exit /b 2
+    if not exist "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.uninstall-failed" (
+        type nul > "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.uninstall-failed"
+        >&2 echo fixture uninstall failed
+        exit /b 1
+    )
+    if exist "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.uninstall" (
+        del /q "%npm_config_prefix%\claude.cmd"
+        if exist "%npm_config_prefix%\claude.cmd" exit /b 1
+    ) else (
+        type nul > "%AGENTBRO_PACKAGE_CONSOLE_RESULT%.uninstall"
+    )
     exit /b 0
 )
 exit /b 1
 '@
     Set-Content -LiteralPath (Join-Path $fixtureBin 'npm.cmd') -Value ($fixtureNpm -replace '\r?\n', "`r`n") -Encoding ascii
+    $unmanagedSkill = Join-Path $env:CLAUDE_CONFIG_DIR 'skills\uninstall-fixture'
+    $null = New-Item -ItemType Directory -Path $unmanagedSkill -Force
+    @'
+---
+name: Uninstall fixture
+description: Check that a failed uninstall preserves a local skill.
+---
+
+This Skill belongs to the test Agent.
+'@ | Set-Content -LiteralPath (Join-Path $unmanagedSkill 'SKILL.md') -Encoding ascii
 }
+$env:Path = ($fixtureSearchPath + @($env:Path)) -join ';'
 
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
 $listener.Start()
@@ -60,6 +179,9 @@ $listener.Stop()
 $env:AGENTBRO_HOOK_PORT = "$port"
 if ($TracePermissionUi -and ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not ($VerifyIsland -or $VerifyPackManifest))) {
     throw 'Permission tracing requires an Island check on an isolated GitHub-hosted runner'
+}
+if ($VerifyGlobalShortcuts -and ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not $VerifyIsland)) {
+    throw 'Global shortcut fixtures require an Island check on an isolated GitHub-hosted runner'
 }
 
 function Write-WindowsTerminalStarts([string]$SourceIdentifier, [object[]]$Baseline, [int]$AgentBroPid) {
@@ -171,17 +293,43 @@ $null = New-Item -ItemType Directory -Path $restoredWorkspace, $restoredProjects
 $packFixtures = @()
 $packImportPath = $null
 $packExportPath = $null
+$packArchivePath = $null
 $pinnedPackPath = $null
 $pinnedPackExportPath = $null
+if ($PackManifestLink) {
+    if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'The GitHub Skill Pack link fixture requires an isolated GitHub-hosted runner'
+    }
+    $fixturePath = Join-Path $PSScriptRoot 'fixtures\github-skill-pack.agentbro-pack.json'
+    $manifest = Get-Content -LiteralPath $fixturePath -Raw -Encoding utf8 | ConvertFrom-Json
+    $profileDirectory = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
+    foreach ($skillId in $manifest.skillIds) {
+        $skillDirectory = Join-Path $profileDirectory ".agentbro\skills\$skillId"
+        $null = New-Item -ItemType Directory -Path $skillDirectory
+        $packFixtures += $skillDirectory
+        @"
+---
+name: $skillId
+description: Public GitHub Skill Pack link fixture
+---
+Windows native Skill Pack link fixture.
+"@ | Set-Content -LiteralPath (Join-Path $skillDirectory 'SKILL.md') -Encoding utf8
+    }
+}
 if ($VerifyPinnedPackManifest) {
     if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
         throw 'The pinned Git checkout fixture requires an isolated GitHub-hosted runner'
     }
     $repo = Join-Path $stage 'Pinned Pack Git fixture'
-    $source = Join-Path $repo 'skills\review\SKILL.md'
-    New-Item -ItemType Directory -Path (Split-Path $source) -Force | Out-Null
-    $recorded = "---`nname: Pinned review`n---`nPinned fixture commit.`n"
-    [IO.File]::WriteAllText($source, $recorded, [Text.UTF8Encoding]::new($false))
+    $members = @('review', 'release', 'support')
+    $recorded = @{}
+    foreach ($member in $members) {
+        $relativePath = "skills/$member/SKILL.md"
+        $source = Join-Path $repo $relativePath
+        New-Item -ItemType Directory -Path (Split-Path $source) -Force | Out-Null
+        $recorded[$member] = "---`nname: Pinned $member`n---`nPinned fixture commit at $relativePath.`n"
+        [IO.File]::WriteAllText($source, $recorded[$member], [Text.UTF8Encoding]::new($false))
+    }
     function Invoke-FixtureGit([string[]]$Arguments) {
         & git -C $repo -c 'user.name=AgentBro Fixture' -c 'user.email=fixture@example.invalid' -c commit.gpgSign=false @Arguments
         if ($LASTEXITCODE -ne 0) { throw "Git failed in the pinned Pack fixture: $Arguments" }
@@ -190,46 +338,68 @@ if ($VerifyPinnedPackManifest) {
     Invoke-FixtureGit @('add', '.') | Out-Host
     Invoke-FixtureGit @('commit', '-m', 'Pinned Skill') | Out-Host
     $commit = Invoke-FixtureGit @('rev-parse', 'HEAD')
-    [IO.File]::WriteAllText($source, $recorded.Replace('Pinned fixture commit.', 'Later branch content.'), [Text.UTF8Encoding]::new($false))
+    foreach ($member in $members) {
+        $source = Join-Path $repo "skills/$member/SKILL.md"
+        [IO.File]::WriteAllText($source, $recorded[$member].Replace('Pinned fixture commit', 'Later branch content'), [Text.UTF8Encoding]::new($false))
+    }
     Invoke-FixtureGit @('add', '.') | Out-Host
     Invoke-FixtureGit @('commit', '-m', 'Advance fixture branch') | Out-Host
     $repoUri = ([uri]::new($repo)).AbsoluteUri
     $env:GIT_CONFIG_COUNT = '1'
     $env:GIT_CONFIG_KEY_0 = "url.$repoUri.insteadOf"
     $env:GIT_CONFIG_VALUE_0 = 'https://github.com/agentbro-fixture/windows-pack-smoke.git'
-    $fingerprintBytes = [Text.Encoding]::UTF8.GetBytes("SKILL.md`0$([Text.Encoding]::UTF8.GetByteCount($recorded))`0$recorded")
-    $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($fingerprintBytes)).ToLowerInvariant()
-    $id = "windows-pinned-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $profileDirectory = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
-    $packFixtures += Join-Path $profileDirectory ".agentbro\skills\$id"
+    $fingerprints = @{}
+    $sources = @{}
+    $skillIds = foreach ($member in $members) {
+        $id = "windows-pinned-$member-$suffix"
+        $packFixtures += Join-Path $profileDirectory ".agentbro\skills\$id"
+        if ($member -eq $members[0]) {
+            $packFixtures += Join-Path $profileDirectory ".agentbro\skills\${id}-restored"
+            $packFixtures += Join-Path $env:CLAUDE_CONFIG_DIR "skills\${id}-restored"
+        } else {
+            $packFixtures += Join-Path $env:CLAUDE_CONFIG_DIR "skills\$id"
+        }
+        $content = $recorded[$member]
+        $bytes = [Text.Encoding]::UTF8.GetBytes("SKILL.md`0$([Text.Encoding]::UTF8.GetByteCount($content))`0$content")
+        $fingerprints[$id] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        $sources[$id] = @{
+            repository = 'agentbro-fixture/windows-pack-smoke'
+            commit = $commit
+            skillPath = "skills/$member/SKILL.md"
+        }
+        $id
+    }
     $pinnedPackPath = Join-Path $stage 'Pinned Pack.agentbro-pack.json'
     $pinnedPackExportPath = Join-Path $stage 'Re-exported pinned Pack.agentbro-pack.json'
     @{
         format = 'agentbro-skill-pack'
-        version = 3
-        name = "Native pinned Pack $id"
+        version = 4
+        name = "Native pinned Pack $suffix"
         description = ''
         tags = @()
-        skillIds = @($id)
-        skillFingerprints = @{ $id = $fingerprint }
-        skillSources = @{
-            $id = @{
-                repository = 'agentbro-fixture/windows-pack-smoke'
-                commit = $commit
-                skillPath = 'skills/review/SKILL.md'
-            }
-        }
+        skillIds = @($skillIds)
+        skillFingerprints = $fingerprints
+        skillSources = $sources
+        suggestedAgentIds = @('claude-code', 'unavailable-fixture')
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pinnedPackPath -Encoding utf8
 }
-if ($VerifyPackManifest) {
+if ($VerifyPackManifest -or $VerifyPackArchive) {
     $manifestDirectory = Join-Path $stage '共享 技能'
     $packImportPath = Join-Path $manifestDirectory '导入 技能包.agentbro-pack.json'
-    $packExportPath = Join-Path $manifestDirectory '导出 技能包.agentbro-pack.json'
+    if ($VerifyPackManifest) { $packExportPath = Join-Path $manifestDirectory '导出 技能包.agentbro-pack.json' }
     $null = New-Item -ItemType Directory -Path $manifestDirectory
     $profileDirectory = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
     $skillRoot = Join-Path $profileDirectory '.agentbro\skills'
     $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
     $skillIds = @("windows-smoke-zulu-$suffix", "windows-smoke-alpha-$suffix")
+    if ($VerifyPackArchive) {
+        $packArchivePath = Join-Path $manifestDirectory '迁移 技能包.agentbro-pack.zip'
+        $skillIds += "windows-smoke-extra-$suffix"
+        $packFixtures += Join-Path $skillRoot "$($skillIds[0])-restored"
+        $packFixtures += Join-Path $skillRoot ($skillIds[0].ToUpperInvariant())
+    }
     foreach ($skillId in $skillIds) {
         $skillDirectory = Join-Path $skillRoot $skillId
         $null = New-Item -ItemType Directory -Path $skillDirectory -Force
@@ -258,7 +428,81 @@ Get-ChildItem -LiteralPath $webViewPath -Directory -ErrorAction SilentlyContinue
     Select-Object -ExpandProperty Name
 
 $stdoutPath = Join-Path $stage 'agentbro.stdout.log'
+$shortcutConfigPath = $null
+if ($VerifyGlobalShortcuts) {
+    $configDirectory = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'agentbro'
+    $shortcutConfigPath = Join-Path $configDirectory 'config.json'
+    if (Test-Path -LiteralPath $shortcutConfigPath) { throw 'The runner already has an AgentBro config' }
+    $null = New-Item -ItemType Directory -Path $configDirectory -Force
+    @{
+        soundEnabled = $false
+        soundVolume = 0.5
+        autoHide = $false
+        smartSuppression = $false
+        completionTimeout = 5
+        showTokenUsage = $true
+        theme = 'system'
+        analyticsEnabled = $false
+        globalShortcut = 'Control+Alt+F8'
+        shortcutDeny = 'Control+Alt+F9'
+        shortcutDenyEnabled = $true
+        shortcutSkip = 'Control+Alt+F10'
+        shortcutSkipEnabled = $true
+    } | ConvertTo-Json | Set-Content -LiteralPath $shortcutConfigPath -Encoding utf8
+}
 $stderrPath = Join-Path $stage 'agentbro.stderr.log'
+
+function Test-DuplicateStartup([string]$State) {
+    $launchLog = Join-Path $stage "duplicate-$State.stdout.log"
+    $launchError = Join-Path $stage "duplicate-$State.stderr.log"
+    $duplicate = Start-Process -FilePath $appPath -WorkingDirectory $installDir -PassThru `
+        -ArgumentList '--startup-lock-probe' `
+        -RedirectStandardOutput $launchLog -RedirectStandardError $launchError
+    try {
+        if (-not $duplicate.WaitForExit(10000)) {
+            throw "Duplicate AgentBro launch stayed alive during $State."
+        }
+        if ($duplicate.ExitCode -ne 0 -or
+            (Select-String -LiteralPath $launchLog -SimpleMatch 'Startup: creating configured windows' -Quiet)) {
+            throw "Duplicate AgentBro launch did not exit before window creation during $State."
+        }
+        Write-Output "Duplicate Windows launch exited before WebView2 during $State."
+    } catch {
+        Get-Content -LiteralPath $launchLog, $launchError -Tail 20 -ErrorAction SilentlyContinue
+        throw
+    } finally {
+        if (-not $duplicate.HasExited) {
+            Stop-Process -Id $duplicate.Id -ErrorAction SilentlyContinue
+            $null = $duplicate.WaitForExit(3000)
+        }
+        $duplicate.Dispose()
+    }
+}
+
+if ($VerifyStartupLock) {
+    $lockDirectory = Join-Path $env:USERPROFILE '.agentbro'
+    $null = New-Item -ItemType Directory -Path $lockDirectory -Force
+    $startupLockPath = Join-Path $lockDirectory "windows-startup-$port.lock"
+    $fixtureLock = [IO.File]::Open($startupLockPath, 'OpenOrCreate', 'Write', 'ReadWrite')
+    try {
+        $fixtureLock.Lock(0, 1)
+        if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) {
+            throw 'The cold-start exclusion fixture requires an unoccupied Hook port.'
+        }
+        Test-DuplicateStartup 'cold-start'
+    } finally {
+        $fixtureLock.Dispose()
+    }
+}
+
+if ($VerifyStartupFailure) {
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-windows-startup-error.ps1') -AppPath $appPath -Stage $stage
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The installed app failed the Windows startup error check.'
+    }
+}
+
 if ($VerifyDrag) { $env:AGENTBRO_TRACE_ISLAND_DRAG = '1' }
 function Wait-AppCondition([string]$Description, [scriptblock]$Condition) {
     $deadline = (Get-Date).AddSeconds(45)
@@ -416,22 +660,44 @@ function Test-InstalledIsland([string]$ProjectName, [string]$SessionId, [string]
             '-SessionId', $SessionId, '-Workspace', $Workspace)) {
         $start.ArgumentList.Add($argument)
     }
-    if ($VerifyPackManifest) {
-        foreach ($argument in @('-PackImportPath', $packImportPath, '-PackExportPath', $packExportPath)) {
+    if ($VerifyPackManifest -or $VerifyPackArchive) {
+        foreach ($argument in @('-PackImportPath', $packImportPath)) {
             $start.ArgumentList.Add($argument)
         }
+    }
+    if ($VerifyPackManifest) {
+        $start.ArgumentList.Add('-PackExportPath')
+        $start.ArgumentList.Add($packExportPath)
+    }
+    if ($VerifyPackArchive) {
+        $start.ArgumentList.Add('-PackArchivePath')
+        $start.ArgumentList.Add($packArchivePath)
     }
     if ($VerifyPinnedPackManifest) {
         foreach ($argument in @('-PinnedPackImportPath', $pinnedPackPath, '-PinnedPackExportPath', $pinnedPackExportPath)) {
             $start.ArgumentList.Add($argument)
         }
     }
+    if ($PackManifestLink) {
+        $start.ArgumentList.Add('-PackManifestLink')
+        $start.ArgumentList.Add($PackManifestLink)
+        Set-Clipboard -Value $PackManifestLink
+    }
     if ($VerifyQwenWork) { $start.ArgumentList.Add('-VerifyQwenWork') }
+    if ($VerifyDiagnosticsExport) {
+        $start.ArgumentList.Add('-DiagnosticsExportPath')
+        $start.ArgumentList.Add((Join-Path $stage 'AgentBro startup diagnostics.zip'))
+    }
     if ($VerifyAgentPackageConsole) { $start.ArgumentList.Add('-VerifyAgentPackageConsole') }
+    if ($VerifyRegisteredAgentApp) { $start.ArgumentList.Add('-VerifyRegisteredAgentApp') }
     if ($TracePermissionUi) { $start.ArgumentList.Add('-TracePermissionUi') }
+    if ($VerifyQuestionReconnect) { $start.ArgumentList.Add('-VerifyQuestionReconnect') }
     if ($VerifyDrag) { $start.ArgumentList.Add('-VerifyDrag') }
+    if ($VerifyDisplayChange) { $start.ArgumentList.Add('-VerifyDisplayChange') }
     if ($CloseStartupSettings) { $start.ArgumentList.Add('-CloseStartupSettings') }
+    if ($VerifyStartupReopen) { $start.ArgumentList.Add('-VerifyStartupReopen') }
     if ($AutomationFocusPermission) { $start.ArgumentList.Add('-AutomationFocusPermission') }
+    if ($VerifyGlobalShortcuts) { $start.ArgumentList.Add('-VerifyGlobalShortcuts') }
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
@@ -440,12 +706,22 @@ function Test-InstalledIsland([string]$ProjectName, [string]$SessionId, [string]
     try {
         $output = $tester.StandardOutput.ReadToEndAsync()
         $errors = $tester.StandardError.ReadToEndAsync()
-        $desktopTimeout = if ($VerifyPackManifest -or $VerifyPinnedPackManifest -or $VerifyAgentPackageConsole) { 180000 } else { 120000 }
+        $desktopTimeout = if ($VerifyPackManifest -or $VerifyPackArchive -or $VerifyPinnedPackManifest -or $PackManifestLink -or
+            $VerifyAgentPackageConsole -or $VerifyRegisteredAgentApp -or $VerifyDiagnosticsExport) { 180000 } else { 120000 }
         if (-not $tester.WaitForExit($desktopTimeout)) {
             throw 'The installed desktop interaction check timed out'
         }
         Write-Output ($output.GetAwaiter().GetResult())
         if ($tester.ExitCode -ne 0) {
+            if ($VerifyAgentPackageConsole) {
+                $fixtureTrace = "$env:AGENTBRO_PACKAGE_CONSOLE_RESULT.trace"
+                if (Test-Path -LiteralPath $fixtureTrace -PathType Leaf) {
+                    Write-Output 'Agent package fixture progress:'
+                    Get-Content -LiteralPath $fixtureTrace
+                } else {
+                    Write-Output 'The Agent package fixture did not enter the update.'
+                }
+            }
             throw "The installed app did not pass the desktop interaction check: $($errors.GetAwaiter().GetResult())"
         }
     } finally {
@@ -464,6 +740,7 @@ $app = Start-Process -FilePath $appPath -WorkingDirectory $installDir -PassThru 
     -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 $startupWindowTrace = @{ Latest = $null }
 $hookReady = $false
+$desktopReady = $false
 try {
     Wait-AppCondition 'the installed app to listen on its Hook port' {
         if ($startupSampler) {
@@ -478,6 +755,23 @@ try {
         Get-NetTCPConnection -LocalPort $port -State Listen -OwningProcess $app.Id -ErrorAction SilentlyContinue
     }
     $hookReady = $true
+    if ($VerifyStartupLock) {
+        Test-DuplicateStartup 'active-primary'
+    }
+    if ($VerifyStartupOrder) {
+        Wait-AppCondition 'the installed Windows desktop setup to finish' {
+            Select-String -LiteralPath $stdoutPath -SimpleMatch 'Startup: Windows desktop setup complete' -Quiet
+        }
+        $desktopReady = $true
+        $listener = Select-String -LiteralPath $stdoutPath -SimpleMatch "Listening on TCP: 127.0.0.1:$port" |
+            Select-Object -First 1
+        $notch = Select-String -LiteralPath $stdoutPath -SimpleMatch "Startup: creating Windows window 'notch'" |
+            Select-Object -First 1
+        if (-not $listener -or -not $notch -or $listener.LineNumber -ge $notch.LineNumber) {
+            throw 'The Hook listener did not start before Windows created the Island WebView.'
+        }
+        Write-Output 'The Hook listener opened before the Island WebView, and desktop setup completed.'
+    }
     if ($VerifyStartupStackSampler) {
         Write-StartupStacks
         Write-Output 'Local stack sampler resolved AgentBro frames before the installed desktop check.'
@@ -531,7 +825,8 @@ try {
 
     Send-ClaudeToolEvent $bashPath @('-c', $bridgeHooks[0].command) $event
     Write-Output 'Windows installation, Claude Hook repair, and event delivery through Git Bash passed.'
-    if ($VerifyIsland -or $VerifyPackManifest -or $VerifyPinnedPackManifest -or $VerifyDrag -or $VerifyQwenWork -or $VerifyAgentPackageConsole) {
+    if ($VerifyIsland -or $VerifyPackManifest -or $VerifyPackArchive -or $VerifyPinnedPackManifest -or $PackManifestLink -or
+        $VerifyDrag -or $VerifyDisplayChange -or $VerifyQwenWork -or $VerifyAgentPackageConsole -or $VerifyRegisteredAgentApp -or $VerifyDiagnosticsExport) {
         # The Git Bash Hook can report a short-lived intermediary as its parent PID.
         # The test PowerShell process stays alive as the parent of this UI fixture.
         $event.session_id = $restoredSession
@@ -557,7 +852,7 @@ try {
             Get-Content -LiteralPath $diagnosticLog -Tail 30
         }
     }
-    if ($SymbolsDirectory -and -not $hookReady -and -not $app.HasExited) {
+    if ($SymbolsDirectory -and (-not $hookReady -or ($VerifyStartupOrder -and -not $desktopReady)) -and -not $app.HasExited) {
         try {
             Write-StartupStacks
         } catch {
@@ -581,6 +876,9 @@ try {
     }
     if (-not $app.HasExited) {
         Stop-Process -Id $app.Id -ErrorAction SilentlyContinue
+    }
+    if ($shortcutConfigPath) {
+        Remove-Item -LiteralPath $shortcutConfigPath -ErrorAction SilentlyContinue
     }
     foreach ($fixture in $packFixtures) {
         Remove-Item -LiteralPath $fixture -Recurse -ErrorAction SilentlyContinue

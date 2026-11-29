@@ -8,7 +8,7 @@ import { DiffView } from './DiffView'
 import { StatusDot } from '../shared'
 import { PlatformIcon } from '../platform/PlatformIcon'
 import { parseMcpTool } from '../../utils/mcp'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getToolActivityLabel, getToolDisplayName } from '../../utils/toolLabels'
 import { isLocalImageSource, openImage, resolveImageSrc } from '../../services/tauriApi'
 import { ExternalLink } from './ExternalLink'
 import './MessageBubble.css'
@@ -267,13 +267,14 @@ function ToolMessage({ message }: { message: ChatMessage & { role: 'tool_use' } 
 
 function PermissionMessage({ message }: { message: ChatMessage & { role: 'permission' } }) {
   const { t } = useTranslation()
-  const displayName = getToolActivityLabel(t, message.toolName)
+  const tool = getToolDisplayName(message.toolName)
 
   return (
     <div className="msg msg--permission">
       <div className="msg__perm-header">
-        <span className="msg__perm-icon">⚠</span>
-        <span className="msg__perm-tool">{displayName}</span>
+        <span className="msg__perm-icon" aria-hidden="true">⚠</span>
+        <span className="msg__perm-tool">{t('notch.permissionRequest')}</span>
+        {tool && <span>{tool}</span>}
       </div>
       {message.toolInput && (
         <div className="msg__perm-input selectable">

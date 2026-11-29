@@ -9,7 +9,6 @@
   border-top: 1px solid var(--island-border);
 }
 
-/* Warning header: ⚠ ToolName in orange */
 .approval-bar__warning {
   display: flex;
   align-items: center;
@@ -51,6 +50,10 @@
   font-size: 11px;
   font-weight: 600;
   color: var(--island-text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .approval-bar__tool-input {

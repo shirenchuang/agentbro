@@ -1,5 +1,5 @@
 /* Hover List — Flat session list sorted by priority */
-import { useCallback, useEffect, useId, useRef, useState, useMemo, type MouseEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, useMemo, type MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AnimatePresence, motion, useIsPresent } from 'framer-motion'
 import ReactMarkdown from 'react-markdown'
@@ -9,12 +9,13 @@ import { computePriority } from '../../types/priority'
 import { PixelIndicator } from './PixelIndicator'
 import { MascotRouter } from './mascots'
 import { useConfigStore } from '../../stores/configStore'
-import { answerDisplayedPermission, useSessionStore } from '../../stores/sessionStore'
+import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planKey, planReplyError, questionKey, questionReplyError, useSessionStore } from '../../stores/sessionStore'
 import { isDarkColorTheme, useThemeStore } from '../../stores/themeStore'
-import { respondPlan, respondQuestion, setNotchFocusable } from '../../services/tauriApi'
+import { setNotchFocusable } from '../../services/tauriApi'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
+import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { formatDurationShort } from '../../utils/time'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getToolActivityLabel, getToolDisplayName } from '../../utils/toolLabels'
 import { formatModelName, getAgentDisplayName, getSessionAppLabel, getSessionTerminalLabel, isPassiveSession, isTtyLabel, shouldShowAgentBadge } from '../../utils/sessionDisplay'
 import { getSessionListSubagents } from '../../utils/subagents'
 import { getStringField, getWritePermissionPreview, parseToolInput, WRITE_PERMISSION_PREVIEW_LINES } from '../../utils/permissionPreview'
@@ -27,12 +28,14 @@ import './HoverList.css'
 
 interface HoverListProps {
   sessions: SessionState[]
-  onSessionClick: (sessionId: string) => void
+  onSessionClick: (sessionId: string, options?: { fromKeyboard: boolean }) => void
   onSubagentClick?: (sessionId: string, subagent: SubagentInfo) => void
   onJumpToTerminal?: (sessionId: string) => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
   focusFilteredEmpty?: boolean
   hideBrandFooter?: boolean
+  restoreFocusTo?: string | null
+  onFocusRestored?: () => void
 }
 
 type InlinePermissionRequest = Omit<PermissionRequest, 'toolInput'> & { toolInput?: unknown }
@@ -42,12 +45,14 @@ const AGENT_BADGE_COLORS: Record<string, { bg: string; text: string }> = {
   'codex': { bg: 'rgba(16, 185, 129, 0.15)', text: '#10b981' },
   'gemini': { bg: 'rgba(99, 102, 241, 0.15)', text: '#818cf8' },
   'gemini-cli': { bg: 'rgba(99, 102, 241, 0.15)', text: '#818cf8' },
+  'gemini-desktop': { bg: 'rgba(99, 102, 241, 0.15)', text: '#818cf8' },
   'cursor': { bg: 'rgba(139, 92, 246, 0.15)', text: '#a78bfa' },
   'cursor-cli': { bg: 'rgba(139, 92, 246, 0.15)', text: '#a78bfa' },
   'opencode': { bg: 'rgba(139, 92, 246, 0.15)', text: '#8b5cf6' },
   'droid': { bg: 'rgba(239, 68, 68, 0.15)', text: '#ef4444' },
   'qoder': { bg: 'rgba(245, 158, 11, 0.15)', text: '#f59e0b' },
   'qoder-cli': { bg: 'rgba(245, 158, 11, 0.15)', text: '#f59e0b' },
+  'qoder-desktop': { bg: 'rgba(245, 158, 11, 0.15)', text: '#f59e0b' },
   'codebuddy': { bg: 'rgba(20, 184, 166, 0.15)', text: '#14b8a6' },
   'codebuddycn': { bg: 'rgba(20, 184, 166, 0.15)', text: '#14b8a6' },
   'copilot': { bg: 'rgba(14, 165, 233, 0.15)', text: '#0ea5e9' },
@@ -110,6 +115,7 @@ function getTerminalBadge(label: string): { bg: string; text: string } {
 }
 
 function canJumpToSession(session: SessionState): boolean {
+  if (session.agentType === 'qoder-desktop') return true
   const terminal = (session.terminal || '').trim()
   return Boolean(
     session.pid
@@ -599,12 +605,13 @@ function getOverlayPermissionForSession(session: SessionState, activeOverlay: Ov
 
 function InlinePermissionPreview({ session, permission }: { session: SessionState; permission: InlinePermissionRequest }) {
   const { t } = useTranslation()
+  const reply = useSessionStore((state) => getPermissionReply(state, session.id, permission))
+  const sending = reply !== undefined && reply.error === undefined
   const perm = permission
 
   const parsedInput = parseToolInput(perm.toolInput)
-  const toolLabel = getToolActivityLabel(t, perm.toolName)
-  const target = getPermissionTarget(perm, parsedInput)
-  const previewText = getPermissionPreviewText(parsedInput)
+  const toolName = getToolDisplayName(perm.toolName)
+  const previewText = getPermissionTarget(perm, parsedInput) || getPermissionPreviewText(parsedInput)
   const writePreview = perm.toolName === 'Write'
     ? getWritePermissionPreview(parsedInput, WRITE_PERMISSION_PREVIEW_LINES)
     : null
@@ -625,8 +632,8 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             <path d="M12 17h.01" />
           </svg>
         </span>
-        <span className="hover-list__inline-perm-tool">{toolLabel}</span>
-        <span className="hover-list__inline-perm-tool-name">{perm.toolName}</span>
+        <span className="hover-list__inline-perm-tool">{t('notch.needsApproval')}</span>
+        {toolName && <span className="hover-list__inline-perm-tool-name" title={toolName}>{toolName}</span>}
       </div>
 
       {perm.diff ? (
@@ -648,24 +655,25 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             </pre>
           )}
         </div>
-      ) : (
+      ) : previewText ? (
         <div className="hover-list__inline-perm-preview">
-          <div className="hover-list__inline-perm-preview-label">{getToolActivityLabel(t, perm.toolName)}</div>
-          {(target || previewText) && (
-            <code className="hover-list__inline-perm-preview-text">
-              {shortenMiddle(target || previewText, 140)}
-            </code>
-          )}
+          <code className="hover-list__inline-perm-preview-text">
+            {shortenMiddle(previewText, 140)}
+          </code>
         </div>
-      )}
+      ) : null}
 
+      {reply?.error !== undefined && (
+        <div className="permission-reply-error" role="alert">{reply.error || t('notch.unexpectedError')}</div>
+      )}
       <div className="hover-list__inline-perm-actions">
         <button
           type="button"
           className="hover-list__inline-btn hover-list__inline-btn--deny"
+          aria-disabled={sending || undefined}
           onClick={(e) => {
             e.stopPropagation()
-            answerDisplayedPermission(session.id, permission, false)
+            void answerDisplayedPermission(session.id, permission, false)
           }}
         >
           {t('notch.deny', { defaultValue: '拒绝' })}
@@ -673,9 +681,10 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
         <button
           type="button"
           className="hover-list__inline-btn hover-list__inline-btn--allow"
+          aria-disabled={sending || undefined}
           onClick={(e) => {
             e.stopPropagation()
-            answerDisplayedPermission(session.id, permission, true)
+            void answerDisplayedPermission(session.id, permission, true)
           }}
         >
           {t('notch.allowOnce', { defaultValue: '允许一次' })}
@@ -685,9 +694,10 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             <button
               type="button"
               className="hover-list__inline-btn hover-list__inline-btn--always"
+              aria-disabled={sending || undefined}
               onClick={(e) => {
                 e.stopPropagation()
-                answerDisplayedPermission(session.id, permission, true, true)
+                void answerDisplayedPermission(session.id, permission, true, true)
               }}
             >
               <span>{t('notch.allowAlways', { defaultValue: '始终允许' })}</span>
@@ -695,9 +705,10 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             <button
               type="button"
               className="hover-list__inline-btn hover-list__inline-btn--auto"
+              aria-disabled={sending || undefined}
               onClick={(e) => {
                 e.stopPropagation()
-                answerDisplayedPermission(session.id, permission, 'auto')
+                void answerDisplayedPermission(session.id, permission, 'auto')
               }}
             >
               {t('notch.autoApprove', { defaultValue: '自动批准' })}
@@ -729,6 +740,7 @@ function parseInlineQuestionTag(question: string): { tag: string | null; text: s
 function InlineQuestionPreview({ session, onDraftStateChange }: { session: SessionState; onDraftStateChange?: (hasDraft: boolean) => void }) {
   const { t } = useTranslation()
   const q = session.pendingQuestion
+  const error = useSessionStore((state) => questionReplyError(state, session.id, q))
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set())
   const [nestedSelections, setNestedSelections] = useState<Record<number, number | number[]>>({})
   const [nestedCustomAnswers, setNestedCustomAnswers] = useState<Record<number, string>>({})
@@ -743,13 +755,14 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
     onDraftStateChange?.(anyInputActive)
   }, [anyInputActive, onDraftStateChange])
   useEffect(() => () => onDraftStateChange?.(false), [onDraftStateChange])
+  useEffect(() => {
+    if (anyInputActive) return () => { void setNotchFocusable(false) }
+  }, [anyInputActive])
 
   if (!q) return null
 
   const submitAnswer = (answer: string) => {
-    respondQuestion(session.id, answer)
-      .then(() => useSessionStore.getState().clearQuestion(session.id))
-      .catch((error) => console.warn('[notch] inline respondQuestion:', error))
+    void answerDisplayedQuestion(session.id, q, answer)
   }
 
   const nestedQuestions = q.questions || []
@@ -867,7 +880,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
                       onCompositionEnd={() => setComposing(false)}
                       onKeyDown={(e) => {
                         e.stopPropagation()
-                        if (e.nativeEvent.isComposing || composing) return
+                        if (isComposingKey(e.nativeEvent) || composing) return
                         if (e.key === 'Enter') {
                           const val = (nestedInputTexts[qi] ?? '').trim()
                           if (val) {
@@ -909,6 +922,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
         >
           {'✓'} 提交所有回答
         </button>
+        {error && <div role="alert" className="question-card__error">{error}</div>}
       </div>
     )
   }
@@ -975,20 +989,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
             </button>
           ))}
           {showCustomInput ? (
-            <form
-              className="hover-list__inline-question-opt hover-list__inline-question-opt--custom-active"
-              onSubmit={(e) => {
-                e.preventDefault()
-                if (composing) return
-                const val = customText.trim()
-                if (val) {
-                  submitAnswer(val)
-                  setShowCustomInput(false)
-                  setCustomText('')
-                  setNotchFocusable(false)
-                }
-              }}
-            >
+            <div className="hover-list__inline-question-opt hover-list__inline-question-opt--custom-active">
               <span className="hover-list__inline-question-opt-index">{inlineOptions.length + 1}</span>
               <input
                 autoFocus
@@ -1003,15 +1004,18 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
                 onCompositionEnd={() => setComposing(false)}
                 onKeyDown={(e) => {
                   e.stopPropagation()
-                  if (e.nativeEvent.isComposing || composing) return
-                  if (e.key === 'Escape') {
+                  if (isComposingKey(e.nativeEvent) || composing) return
+                  if (e.key === 'Enter') {
+                    const val = customText.trim()
+                    if (val) submitAnswer(val)
+                  } else if (e.key === 'Escape') {
                     setShowCustomInput(false)
                     setCustomText('')
                     setNotchFocusable(false)
                   }
                 }}
               />
-            </form>
+            </div>
           ) : (
             <button
               type="button"
@@ -1039,6 +1043,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
           )}
         </div>
       )}
+      {error && <div role="alert" className="question-card__error">{error}</div>}
     </div>
   )
 }
@@ -1046,20 +1051,18 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
 function InlinePlanPreview({ session }: { session: SessionState }) {
   const { t } = useTranslation()
   const [feedback, setFeedback] = useState('')
+  const error = useSessionStore((state) => planReplyError(state, session.id, session))
   if (!session.planTitle && !session.planContent) return null
   const permissions = session.planPermissions || []
   const trimmedFeedback = feedback.trim()
 
   const submitPlan = (mode: string, message?: string) => {
-    respondPlan(session.id, mode, message)
-      .then(() => useSessionStore.getState().clearPlan(session.id))
-      .catch((error) => console.warn('[notch] inline respondPlan:', error))
+    void answerDisplayedPlan(session.id, session, mode, message)
   }
 
   const submitFeedback = () => {
     if (!trimmedFeedback) return
     submitPlan('feedback', trimmedFeedback)
-    setFeedback('')
   }
 
   return (
@@ -1114,7 +1117,7 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
           onFocus={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
             e.stopPropagation()
-            if (e.key === 'Enter' && trimmedFeedback) {
+            if (e.key === 'Enter' && trimmedFeedback && !isComposingKey(e.nativeEvent)) {
               submitFeedback()
             }
           }}
@@ -1151,6 +1154,7 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
           {t('notch.autoApprovePerms', { defaultValue: 'Auto' })}
         </button>
       </div>
+      {error && <div className="plan-approval__error" role="alert">{error}</div>}
     </div>
   )
 }
@@ -1168,7 +1172,7 @@ function SessionCard({
   activeOverlay,
 }: {
   session: SessionState
-  onSessionClick: (id: string) => void
+  onSessionClick: HoverListProps['onSessionClick']
   onSubagentClick?: (sessionId: string, subagent: SubagentInfo) => void
   onJumpToTerminal?: (id: string) => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
@@ -1204,9 +1208,21 @@ function SessionCard({
   const showPassiveDot = isPassiveSession(session) && session.phase !== 'ready'
   const canJump = canJumpToSession(session)
   const inlinePermission = session.pendingPermission ?? getOverlayPermissionForSession(session, activeOverlay)
-  const showInlineQuestion = !!session.pendingQuestion
+  const repeatsPendingTool = inlinePermission && inlinePermission.toolName === session.lastToolName
+    && (!session.lastToolTarget || session.lastToolTarget === getPermissionPreviewText(parseToolInput(inlinePermission.toolInput)))
+  const inlineQuestion = session.pendingQuestion
   const showInlinePlan = !!(session.planTitle || session.planContent)
-  const notice = inferSessionNotice(session)
+  const qoderApprovalFallback = session.agentType === 'qoder-desktop' && session.permissionInHostApp
+    && session.phase === 'waiting_input' && !inlinePermission && !inlineQuestion && !showInlinePlan
+  const notice: SessionNotice | null = qoderApprovalFallback
+    ? {
+        kind: 'status_warning',
+        title: t('notch.qoderApprovalFallback', 'Check the approval in Qoder'),
+        actionLabel: t('notch.openHostApp', 'Open app'),
+      }
+    : inferSessionNotice(session)
+  const jumpLabel = session.agentType === 'qoder-desktop' || session.agentType === 'gemini-desktop'
+    ? t('notch.openHostApp') : t('notch.jumpToTerminal')
   const listSubagents = getSessionListSubagents(session)
   const iconAgentType = appLabel === 'Codex App' ? 'codex' : session.agentType
   const shouldShowAgentIcon = !showPassiveDot && (isStatic || appLabel === 'Codex App' || session.agentType === 'codex')
@@ -1218,6 +1234,12 @@ function SessionCard({
   }
   const handleCardAction = (event: MouseEvent<HTMLDivElement>) => {
     if (!shouldIgnoreOpen(event.target)) runIslandAction(event, handleOpen)
+  }
+  const handleTitleAction = (event: MouseEvent<HTMLButtonElement>) => {
+    runIslandAction(event, () => {
+      if (event.type === 'click') onSessionClick(session.id, { fromKeyboard: true })
+      else handleOpen()
+    })
   }
   const handleJump = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault()
@@ -1236,6 +1258,7 @@ function SessionCard({
     >
       <div
         data-no-drag
+        data-inline-reply-session-id={inlinePermission || inlineQuestion || showInlinePlan ? session.id : undefined}
         role="group"
         aria-labelledby={titleId}
         className={`hover-list__card${selected ? ' hover-list__card--selected' : ''}${session.phase === 'done' ? ' hover-list__card--done' : ''}${showPassiveDot ? ' hover-list__card--passive' : ''}${isMuted ? ' hover-list__card--muted' : ''}`}
@@ -1265,7 +1288,9 @@ function SessionCard({
                 id={titleId}
                 type="button"
                 className="hover-list__session-title"
-                {...islandActionProps(handleOpen)}
+                data-session-title-id={session.id}
+                onMouseDown={handleTitleAction}
+                onClick={handleTitleAction}
               >
                 {title}
               </button>
@@ -1326,15 +1351,15 @@ function SessionCard({
                     </svg>
                   )}
                 </button>
-                {canJump && (
+                {canJump && !qoderApprovalFallback && (
                   <button
                     type="button"
                     data-no-drag
                     className="hover-list__jump"
                     onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
                     onClick={handleJump}
-                    title={t('notch.jumpToTerminal')}
-                    aria-label={t('notch.jumpToTerminal')}
+                    title={jumpLabel}
+                    aria-label={jumpLabel}
                   >
                     ↗
                   </button>
@@ -1351,7 +1376,7 @@ function SessionCard({
             )}
 
             {/* Row 3: tool action or status */}
-            {session.lastToolName ? (
+            {session.lastToolName && !repeatsPendingTool ? (
               <>
                 <div className="hover-list__row3">
                   <span className={`hover-list__tool-label${session.lastToolName.startsWith('Compacting') ? ' hover-list__tool-label--compact' : ''}`}>
@@ -1429,10 +1454,10 @@ function SessionCard({
         {inlinePermission && <InlinePermissionPreview session={session} permission={inlinePermission} />}
 
         {/* Row 8: inline question */}
-        {showInlineQuestion && <InlineQuestionPreview session={session} onDraftStateChange={onInputDraftStateChange} />}
+        {inlineQuestion && <InlineQuestionPreview key={questionKey(inlineQuestion)} session={session} onDraftStateChange={onInputDraftStateChange} />}
 
         {/* Row 9: inline plan */}
-        {showInlinePlan && <InlinePlanPreview session={session} />}
+        {showInlinePlan && <InlinePlanPreview key={planKey(session)} session={session} />}
       </div>
     </motion.div>
   )
@@ -1446,8 +1471,11 @@ export function HoverList({
   onInputDraftStateChange,
   focusFilteredEmpty = false,
   hideBrandFooter = false,
+  restoreFocusTo,
+  onFocusRestored,
 }: HoverListProps) {
   const { t } = useTranslation()
+  const isPresent = useIsPresent()
 
   const hoverSpeed = useConfigStore((s) => s.hoverSpeed)
   const islandAnimationScaleValue = useConfigStore((s) => s.islandAnimationScale)
@@ -1459,13 +1487,9 @@ export function HoverList({
   const animDuration = (HOVER_SPEED_MS[hoverSpeed] ?? 0.2) * islandAnimationScale
 
   const [showAll, setShowAll] = useState(false)
-  const [selectedIndex, setSelectedIndexState] = useState(-1)
-  const selectedIndexRef = useRef(-1)
-  const setSelectedIndex = useCallback((next: number | ((index: number) => number)) => {
-    const resolved = typeof next === 'function' ? next(selectedIndexRef.current) : next
-    selectedIndexRef.current = resolved
-    setSelectedIndexState(resolved)
-  }, [])
+  const listRef = useRef<HTMLDivElement>(null)
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
+  const selectedSessionIdRef = useRef<string | null>(null)
 
   const hookNotification = useSessionStore((s) => s.hookNotification)
   const activeOverlay = useSessionStore((s) => s.activeOverlay)
@@ -1475,46 +1499,56 @@ export function HoverList({
   }, [sessions])
 
   const totalSessions = sorted.length
+  const restoreIndex = restoreFocusTo ? sorted.findIndex(({ id }) => id === restoreFocusTo) : -1
+  if (!showAll && maxVisibleSessions > 0 && restoreIndex >= maxVisibleSessions) setShowAll(true)
   const isLimited = maxVisibleSessions > 0 && !showAll && totalSessions > maxVisibleSessions
   const visibleSessions = isLimited ? sorted.slice(0, maxVisibleSessions) : sorted
 
-  useEffect(() => {
-    if (visibleSessions.length === 0) return
+  useLayoutEffect(() => {
+    if (!isPresent || restoreFocusTo === undefined || !listRef.current) return
+    const titles = Array.from(listRef.current.querySelectorAll<HTMLButtonElement>('[data-session-title-id]'))
+      .filter((button) => !button.closest('[inert]'))
+    const target = titles.find((button) => button.dataset.sessionTitleId === restoreFocusTo) ?? titles[0] ?? listRef.current
+    target.focus()
+    onFocusRestored?.()
+  }, [isPresent, onFocusRestored, restoreFocusTo])
+
+  useLayoutEffect(() => {
+    if (!isPresent || visibleSessions.length === 0) return
 
     const handler = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented) return
+      if (event.defaultPrevented || isComposingKey(event)) return
       const target = event.target
       if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) return
 
-      if (event.key === 'ArrowDown') {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault()
-        setSelectedIndex((index) => Math.min(index + 1, visibleSessions.length - 1))
-        return
-      }
-
-      if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        setSelectedIndex((index) => index < 0 ? 0 : Math.max(index - 1, 0))
+        const currentIndex = visibleSessions.findIndex((session) => session.id === selectedSessionIdRef.current)
+        const step = event.key === 'ArrowDown' ? 1 : -1
+        const nextIndex = Math.max(0, Math.min(currentIndex + step, visibleSessions.length - 1))
+        const nextId = visibleSessions[nextIndex].id
+        selectedSessionIdRef.current = nextId
+        setSelectedSessionId(nextId)
         return
       }
 
       if (event.key === 'Enter') {
         if (target instanceof HTMLElement && target.closest('button, [role="button"], a[href]')) return
+        const id = selectedSessionIdRef.current
+        if (id === null || !visibleSessions.some((session) => session.id === id)) return
         event.preventDefault()
-        const session = visibleSessions[selectedIndexRef.current]
-        if (!session) return
-        if (onJumpToTerminal) onJumpToTerminal(session.id)
-        else onSessionClick(session.id)
+        if (onJumpToTerminal) onJumpToTerminal(id)
+        else onSessionClick(id)
       }
     }
 
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [onJumpToTerminal, onSessionClick, setSelectedIndex, visibleSessions])
+  }, [isPresent, onJumpToTerminal, onSessionClick, visibleSessions])
 
   if (sorted.length === 0) {
     return (
-      <div className="hover-list__empty">
+      <div className="hover-list__empty" ref={listRef} tabIndex={-1}>
         <div className="hover-list__empty-orbit" aria-hidden>
           <span className="hover-list__empty-pulse" />
           <img className="hover-list__empty-logo" src={emptyLogoSrc} alt="" />
@@ -1542,7 +1576,7 @@ export function HoverList({
   }
 
   return (
-    <div className="hover-list">
+    <div className="hover-list" ref={listRef} tabIndex={-1}>
       {hookNotification && (
         <div className={`hover-list__hook-notice hover-list__hook-notice--${hookNotification}`}>
           <span className="hover-list__hook-dot" />
@@ -1564,7 +1598,7 @@ export function HoverList({
             onInputDraftStateChange={onInputDraftStateChange}
             animDuration={animDuration}
             animDelay={index * 0.03 * islandAnimationScale}
-            selected={index === selectedIndex}
+            selected={session.id === selectedSessionId}
             activeOverlay={activeOverlay}
           />
         ))}

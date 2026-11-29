@@ -100,6 +100,7 @@ export interface BackendSession {
   } | null
   lastMainAgentAt: number | null
   cacheTtlMs: number | null
+  permissionInHostApp?: boolean
   pendingPermission: {
     toolUseId?: string | null
     toolName: string
@@ -125,6 +126,7 @@ export interface BackendSession {
     }>
   } | null
   pendingPlan: {
+    requestId?: string | null
     title: string
     content: string
     permissions: string[]
@@ -377,6 +379,8 @@ export interface BackendConfig {
   shortcutSkipEnabled: boolean
 }
 
+export type BackendConfigSnapshot = BackendConfig & { revision: number }
+
 export interface BackendDisplayInfo {
   id: string
   name: string
@@ -396,9 +400,15 @@ export interface BackendAdapterInfo {
 
 // ── Session Commands ─────────────────────────────────────────────
 
-export async function getSessions(): Promise<BackendSession[]> {
-  if (!isTauri()) return []
-  return invoke<BackendSession[]>('get_sessions')
+export interface BackendSessionSnapshot {
+  revision: number
+  sessions: BackendSession[]
+  suppressed?: boolean
+}
+
+export async function getSessionSnapshot(): Promise<BackendSessionSnapshot> {
+  if (!isTauri()) return { revision: 0, sessions: [] }
+  return invoke<BackendSessionSnapshot>('get_session_snapshot')
 }
 
 export interface WslHookStatus {
@@ -529,20 +539,20 @@ export async function respondPermission(sessionId: string, allowed: boolean, alw
   return invoke('respond_permission', { sessionId, allowed, always: always ?? false, toolUseId: toolUseId ?? null })
 }
 
-export async function respondQuestion(sessionId: string, answer: string): Promise<void> {
+export async function respondQuestion(sessionId: string, answer: string, toolUseId?: string): Promise<void> {
   if (!isTauri()) {
     console.log(`[mock] respondQuestion(${sessionId}, "${answer}")`)
     return
   }
-  return invoke('respond_question', { sessionId, answer })
+  return invoke('respond_question', { sessionId, answer, toolUseId: toolUseId ?? null })
 }
 
-export async function respondPlan(sessionId: string, mode: string, message?: string): Promise<void> {
+export async function respondPlan(sessionId: string, mode: string, message?: string, requestId?: string): Promise<void> {
   if (!isTauri()) {
     console.log(`[mock] respondPlan(${sessionId}, "${mode}", "${message ?? ''}")`)
     return
   }
-  return invoke('respond_plan', { sessionId, mode, message: message ?? null })
+  return invoke('respond_plan', { sessionId, mode, message: message ?? null, requestId: requestId ?? null })
 }
 
 export async function respondAutoApprove(sessionId: string, toolUseId?: string): Promise<void> {
@@ -582,9 +592,10 @@ export async function jumpToTerminal(sessionId: string): Promise<void> {
 
 // ── Config Commands ──────────────────────────────────────────────
 
-export async function getConfig(): Promise<BackendConfig> {
+export async function getConfig(): Promise<BackendConfigSnapshot> {
   if (!isTauri()) {
     return {
+      revision: 0,
       soundEnabled: true,
       soundVolume: 0.7,
       launchAtLogin: false,
@@ -634,15 +645,20 @@ export async function getConfig(): Promise<BackendConfig> {
       shortcutSkipEnabled: false,
     }
   }
-  return invoke<BackendConfig>('get_config')
+  return invoke<BackendConfigSnapshot>('get_config')
 }
 
-export async function updateConfig(config: BackendConfig): Promise<void> {
+export type IslandPreferencesPatch = Partial<Pick<BackendConfig,
+  'petVitalsDebugOpen' | 'usageQueryEnabled' | 'showTokenUsage'
+  | 'idleInteractionRoutingEnabled' | 'idleInteractionRoutingMinutes'
+>>
+
+export async function updateIslandPreferences(patch: IslandPreferencesPatch): Promise<void> {
   if (!isTauri()) {
-    console.log('[mock] updateConfig:', config)
+    console.log('[mock] updateIslandPreferences:', patch)
     return
   }
-  return invoke('update_config', { config })
+  return invoke('update_island_preferences', { patch })
 }
 
 export async function setLanguage(language: 'en' | 'zh' | 'ja' | 'ko' | 'tr'): Promise<void> {
@@ -656,6 +672,20 @@ export async function setAnalyticsEnabled(enabled: boolean): Promise<void> {
     return
   }
   return invoke('set_analytics_enabled', { enabled })
+}
+
+export async function completeFirstRunSetup(islandSurfaceMode: 'island' | 'pet'): Promise<BackendConfig> {
+  if (!isTauri()) {
+    return {
+      ...await getConfig(),
+      islandSurfaceMode,
+      islandPetWindowOrigin: null,
+      islandPetWindowAnchor: null,
+      analyticsEnabled: true,
+      analyticsConsentPromptCompleted: true,
+    }
+  }
+  return invoke('complete_first_run_setup', { islandSurfaceMode })
 }
 
 export async function setLaunchAtLogin(enabled: boolean): Promise<void> {
@@ -996,13 +1026,13 @@ export interface ChatHistorySlice {
 }
 
 /**
- * Load only the tail (most recent N messages) of a session's transcript.
+ * Load the recent transcript window, with optional older dialog messages.
  * `beforeId` is kept for backend compatibility, but the floating chat view
  * intentionally avoids loading older pages for performance.
  */
 export async function getChatHistoryTail(
   sessionId: string,
-  options: { limit?: number; beforeId?: string } = {},
+  options: { limit?: number; beforeId?: string; minConversationMessages?: number } = {},
 ): Promise<ChatHistorySlice> {
   if (!isTauri()) {
     return { messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null }
@@ -1011,6 +1041,7 @@ export async function getChatHistoryTail(
     sessionId,
     limit: options.limit ?? 50,
     beforeId: options.beforeId ?? null,
+    minConversationMessages: options.minConversationMessages ?? null,
   })
 }
 

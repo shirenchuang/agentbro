@@ -1,14 +1,37 @@
 use crate::agents::{executable, AdapterStatus, AgentAdapter};
 use crate::commands::AppState;
 use crate::platform::process::background_tokio_command;
+use crate::skills::v2::{
+    agent_meta::{owned_skill_directories, AgentSkillDirectory},
+    fsutil,
+};
 use crate::skills::{agent_paths, registry};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::pin::pin;
+use std::process::{ExitStatus, Stdio};
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{timeout, Duration};
+
+mod aider_installation;
+mod npm_installation;
+#[cfg(target_os = "windows")]
+mod windows_app_paths;
+
+use npm_installation::{npm_installation, NpmInstallation};
+
+static AGENT_PACKAGE_OPERATION: Mutex<()> = Mutex::const_new(());
+static AGENT_PACKAGE_OUTPUT: std::sync::Mutex<BTreeMap<String, AgentPackageOutput>> =
+    std::sync::Mutex::new(BTreeMap::new());
+const PACKAGE_OUTPUT_LINES: usize = 10;
+const PACKAGE_OUTPUT_LINE_BYTES: usize = 4096;
+const PACKAGE_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +49,25 @@ pub enum AgentProgramStatus {
     Unavailable,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentUpdateOutcome {
+    Completed,
+    NoNewerVersion,
+}
+
+enum PackageOperationOutcome {
+    Completed(&'static str),
+    NoNewerVersion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramUninstallTarget {
+    path: String,
+    identity: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProgramInfo {
@@ -41,12 +83,17 @@ pub struct AgentProgramInfo {
     pub binary_path: Option<String>,
     pub config_dir: Option<String>,
     pub app_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_uninstall: Option<ProgramUninstallTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aider_uninstall: Option<ProgramUninstallTarget>,
     pub download_url: Option<String>,
     pub install_command: Option<String>,
     pub update_command: Option<String>,
     pub uninstall_command: Option<String>,
     pub hooks_installed: bool,
     pub skills_dir: Option<String>,
+    pub skill_directories: Vec<AgentSkillDirectory>,
     pub is_custom: bool,
 }
 
@@ -61,6 +108,41 @@ pub struct AgentOutputEvent {
     pub success: Option<bool>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPackageOutput {
+    agent_id: String,
+    revision: u64,
+    lines: VecDeque<AgentPackageOutputLine>,
+}
+
+#[derive(Clone, Serialize)]
+struct AgentPackageOutputLine {
+    stream: String,
+    line: String,
+}
+
+impl AgentPackageOutput {
+    fn record(&mut self, event: Option<&AgentOutputEvent>) {
+        self.revision += 1;
+        if let Some(event) = event {
+            if self.lines.len() == PACKAGE_OUTPUT_LINES {
+                self.lines.pop_front();
+            }
+            let mut end = event.line.len().min(PACKAGE_OUTPUT_LINE_BYTES);
+            while !event.line.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.lines.push_back(AgentPackageOutputLine {
+                stream: event.stream.clone(),
+                line: event.line[..end].to_string(),
+            });
+        } else {
+            self.lines.clear();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ProgramMetadata {
     kind: AgentProgramKind,
@@ -73,6 +155,31 @@ struct ProgramMetadata {
     app_path: Option<&'static str>,
     config_dir: Option<&'static str>,
     download_url: Option<&'static str>,
+}
+
+impl ProgramMetadata {
+    fn npm_installation(&self, launcher: Option<&Path>) -> Option<NpmInstallation> {
+        if self.package_manager != Some("npm") {
+            return None;
+        }
+        npm_installation(launcher?, self.package_name?)
+    }
+
+    fn reviewed_npm_installation(
+        &self,
+        launcher: Option<&Path>,
+        expected_binary_path: Option<&str>,
+    ) -> Result<Option<NpmInstallation>, String> {
+        let installation = self.npm_installation(launcher);
+        if expected_binary_path.is_some_and(|expected| {
+            !installation
+                .as_ref()
+                .is_some_and(|selected| selected.launcher == Path::new(expected))
+        }) {
+            return Err("The selected npm Agent launcher changed. Refresh Agent Management and review the installation again.".to_string());
+        }
+        Ok(installation)
+    }
 }
 
 #[derive(Clone)]
@@ -91,6 +198,7 @@ enum RuntimePlatform {
 }
 
 const APP_TRASH_UNINSTALL_COMMAND: &str = "Move application to Trash";
+const CLAUDE_NATIVE_UPDATE_COMMAND: &str = "claude update";
 
 impl RuntimePlatform {
     fn current() -> Self {
@@ -115,12 +223,25 @@ pub async fn agent_refresh(state: State<'_, AppState>) -> Result<Vec<AgentProgra
 }
 
 #[tauri::command]
+pub fn agent_package_output(agent_id: String) -> Option<AgentPackageOutput> {
+    AGENT_PACKAGE_OUTPUT.lock().ok()?.get(&agent_id).cloned()
+}
+
+#[tauri::command]
 pub async fn agent_install(
     app: AppHandle,
     state: State<'_, AppState>,
     agent_id: String,
 ) -> Result<(), String> {
-    run_agent_command(app, &state.adapters, &agent_id, "install").await
+    run_agent_command(
+        app,
+        &state.adapters,
+        &agent_id,
+        "install",
+        ProgramOperationReview::default(),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -128,8 +249,23 @@ pub async fn agent_update(
     app: AppHandle,
     state: State<'_, AppState>,
     agent_id: String,
-) -> Result<(), String> {
-    run_agent_command(app, &state.adapters, &agent_id, "update").await
+    expected_binary_path: Option<String>,
+) -> Result<AgentUpdateOutcome, String> {
+    run_agent_command(
+        app,
+        &state.adapters,
+        &agent_id,
+        "update",
+        ProgramOperationReview {
+            binary: expected_binary_path.as_deref(),
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|outcome| match outcome {
+        PackageOperationOutcome::Completed(_) => AgentUpdateOutcome::Completed,
+        PackageOperationOutcome::NoNewerVersion => AgentUpdateOutcome::NoNewerVersion,
+    })
 }
 
 #[tauri::command]
@@ -137,8 +273,23 @@ pub async fn agent_uninstall(
     app: AppHandle,
     state: State<'_, AppState>,
     agent_id: String,
+    expected_binary_path: Option<String>,
+    expected_app: Option<ProgramUninstallTarget>,
+    expected_aider: Option<ProgramUninstallTarget>,
 ) -> Result<(), String> {
-    run_agent_command(app, &state.adapters, &agent_id, "uninstall").await
+    run_agent_command(
+        app,
+        &state.adapters,
+        &agent_id,
+        "uninstall",
+        ProgramOperationReview {
+            binary: expected_binary_path.as_deref(),
+            app: expected_app.as_ref(),
+            aider: expected_aider.as_ref(),
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -162,6 +313,16 @@ pub async fn agent_open_app(state: State<'_, AppState>, agent_id: String) -> Res
 pub(crate) fn open_agent_app(agent_id: &str) -> Result<(), String> {
     let meta = metadata_for(agent_id).ok_or_else(|| format!("Unknown agent: {agent_id}"))?;
     if let Some(path) = installed_app_path(agent_id, &meta) {
+        #[cfg(target_os = "windows")]
+        return windows_app_paths::launch_command(
+            Path::new(&path),
+            &windows_registration_names(agent_id, &meta),
+        )
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Open {path}: {error}"));
+
+        #[cfg(not(target_os = "windows"))]
         return open_target(&path);
     }
     if let Some(binary) = find_agent_binary(agent_id, &meta) {
@@ -404,30 +565,84 @@ async fn build_agent_list(
 
 async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> AgentProgramInfo {
     let id = seed.id;
-    let meta = metadata_for(&id).unwrap_or_else(default_metadata);
+    let mut meta = metadata_for(&id).unwrap_or_else(default_metadata);
     let binary_path = match &meta.kind {
-        AgentProgramKind::Cli => which_agent_binary(&id, &meta),
-        AgentProgramKind::App if id == "antigravity" => which_agent_binary(&id, &meta),
+        AgentProgramKind::Cli => find_agent_binary(&id, &meta),
+        AgentProgramKind::App if id == "antigravity" => find_agent_binary(&id, &meta),
         AgentProgramKind::App => None,
+    };
+    let desktop_codex = desktop_codex_launcher(&id, binary_path.as_deref());
+    let native_claude = native_claude_launcher(&id, binary_path.as_deref());
+    let npm = meta.npm_installation(binary_path.as_deref());
+    if desktop_codex.is_some() || native_claude.is_some() {
+        meta.package_manager = Some(if desktop_codex.is_some() {
+            "app"
+        } else {
+            "native"
+        });
+        meta.package_name = None;
+        meta.install_command = None;
+        meta.update_command = native_claude.map(|_| CLAUDE_NATIVE_UPDATE_COMMAND);
+        meta.uninstall_command = None;
+    } else if binary_path.is_some() && meta.package_manager == Some("npm") && npm.is_none() {
+        meta.update_command = None;
+        meta.uninstall_command = None;
+    }
+    let aider = if let ("aider", Some(binary)) = (id.as_str(), binary_path.as_deref()) {
+        let installation = aider_installation::find(binary).await;
+        meta.package_manager = installation.as_ref().map(|owner| owner.manager_name());
+        meta.uninstall_command = None;
+        installation
+    } else {
+        None
     };
     let app_path = match &meta.kind {
         AgentProgramKind::Cli => None,
         AgentProgramKind::App => installed_app_path(&id, &meta),
+    };
+    let app_uninstall = if meta.uninstall_command == Some(APP_TRASH_UNINSTALL_COMMAND) {
+        let target = app_path.as_deref().and_then(app_uninstall_target);
+        if target.is_none() {
+            meta.uninstall_command = None;
+        }
+        target
+    } else {
+        None
     };
     let display_app_path = if id == "antigravity" {
         app_path.clone()
     } else {
         app_path
             .clone()
-            .or_else(|| default_app_path_for_display(&id, &meta))
+            .or_else(|| default_app_path_for_display(&id, &meta, RuntimePlatform::current()))
     };
     let installed =
         program_is_installed_for_agent(&id, &meta, binary_path.is_some(), app_path.is_some());
     let paths = agent_paths::paths_for_agent(&id);
     let skill_path = paths.skill_dirs.first().map(PathBuf::as_path);
     let skills_dir = skill_path.map(|path| path.display().to_string());
-    let (installed_version, latest_version) = if installed {
-        version_info_for(&meta, app_path.as_deref(), include_latest).await
+    let skill_directories = owned_skill_directories(&fsutil::home(), &id);
+    let (installed_version, latest_version) = if let Some(launcher) = desktop_codex {
+        (desktop_codex_version(launcher).await, None)
+    } else if let Some(launcher) = native_claude {
+        (native_claude_version(launcher).await, None)
+    } else if let ("qoder-cli", Some(launcher)) = (id.as_str(), binary_path.as_deref()) {
+        let version = selected_cli_version(launcher, |line| {
+            Some(line.strip_prefix('v').unwrap_or(line))
+        })
+        .await;
+        (version, None)
+    } else if let Some(installation) = &aider {
+        (Some(installation.version().to_string()), None)
+    } else if installed {
+        version_info_for(
+            &id,
+            &meta,
+            app_path.as_deref(),
+            npm.as_ref(),
+            include_latest,
+        )
+        .await
     } else {
         (None, None)
     };
@@ -435,7 +650,7 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
         versions_indicate_update(installed_version.as_deref(), latest_version.as_deref());
     let config_dir = match id.as_str() {
         "kimi" => Some(agent_paths::kimi_code_home().display().to_string()),
-        "deepseek-harness" => skill_path
+        "claude-code" | "deepseek-harness" | "qoder-cli" => skill_path
             .and_then(Path::parent)
             .map(|path| path.display().to_string()),
         _ => meta.config_dir.map(expand_home),
@@ -459,44 +674,100 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
         package_name: meta.package_name.map(ToString::to_string),
         installed_version,
         latest_version,
-        binary_path,
+        binary_path: npm
+            .as_ref()
+            .map(|npm| &npm.launcher)
+            .or(binary_path.as_ref())
+            .map(|path| path.display().to_string()),
         config_dir,
         app_path: display_app_path,
+        app_uninstall,
+        aider_uninstall: aider.as_ref().map(|owner| owner.target().clone()),
         download_url: meta.download_url.map(ToString::to_string),
         install_command: meta.install_command.map(ToString::to_string),
         update_command: meta.update_command.map(ToString::to_string),
-        uninstall_command: meta.uninstall_command.map(ToString::to_string),
+        uninstall_command: aider
+            .as_ref()
+            .map(|owner| owner.uninstall_display())
+            .or_else(|| meta.uninstall_command.map(ToString::to_string)),
         hooks_installed: seed.hooks_installed,
         skills_dir,
+        skill_directories,
         is_custom: false,
     }
 }
 
+async fn desktop_codex_version(launcher: &Path) -> Option<String> {
+    selected_cli_version(launcher, |line| line.strip_prefix("codex-cli ")).await
+}
+
+async fn native_claude_version(launcher: &Path) -> Option<String> {
+    selected_cli_version(launcher, |line| {
+        Some(line.strip_suffix(" (Claude Code)").unwrap_or(line))
+    })
+    .await
+}
+
+async fn selected_cli_version(
+    launcher: &Path,
+    version_from_line: fn(&str) -> Option<&str>,
+) -> Option<String> {
+    let path = executable::augmented_path_env();
+    let mut command = package_command(launcher, path.as_deref());
+    let output = package_probe_output(command.arg("--version"), Duration::from_secs(5))
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let version = version_from_line(line.trim())?.trim();
+            parse_semver(version).map(|_| version.to_string())
+        })
+}
+
 async fn version_info_for(
+    _agent_id: &str,
     meta: &ProgramMetadata,
     app_path: Option<&str>,
+    npm: Option<&NpmInstallation>,
     include_latest: bool,
 ) -> (Option<String>, Option<String>) {
     if meta.kind == AgentProgramKind::App {
+        #[cfg(target_os = "windows")]
+        if _agent_id == super::gemini_desktop::ID {
+            let version = app_path
+                .and_then(|path| super::gemini_desktop::windows_release(Path::new(path)))
+                .map(|version| version.to_string());
+            return (version, None);
+        }
         let installed = match app_path {
             Some(path) => app_installed_version(path).await,
             None => None,
         };
         return (installed, None);
     }
-    if meta.package_manager != Some("npm") {
+    let (Some(installation), Some(package)) = (npm, meta.package_name) else {
         return (None, None);
-    }
-    let package = match meta.package_name {
-        Some(package) => package,
-        None => return (None, None),
     };
-    if !include_latest {
-        return (npm_installed_version(package).await, None);
-    }
-    let (installed, latest) =
-        tokio::join!(npm_installed_version(package), npm_latest_version(package),);
-    (installed, latest)
+    let latest = if include_latest {
+        let npm = executable::command_path("npm");
+        let path = executable::augmented_path_env();
+        npm_latest_version(
+            package_command(&npm, path.as_deref()),
+            package,
+            &installation.prefix,
+        )
+        .await
+        .ok()
+        .map(|version| version.to_string())
+    } else {
+        None
+    };
+    (Some(installation.version.clone()), latest)
 }
 
 #[cfg(target_os = "macos")]
@@ -603,93 +874,89 @@ async fn app_installed_version(_app_path: &str) -> Option<String> {
     None
 }
 
-async fn npm_installed_version(package: &str) -> Option<String> {
-    let output = timeout(
-        Duration::from_secs(4),
-        background_tokio_command(command_name("npm"))
-            .args(["list", "-g", package, "--depth=0", "--json"])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    json.get("dependencies")?
-        .get(package)?
-        .get("version")?
-        .as_str()
-        .map(ToString::to_string)
-}
-
-async fn npm_latest_version(package: &str) -> Option<String> {
-    let output = timeout(
-        Duration::from_secs(5),
-        background_tokio_command(command_name("npm"))
-            .args(["view", package, "version", "--silent"])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+async fn npm_latest_version(
+    mut npm: Command,
+    package: &str,
+    prefix: &Path,
+) -> Result<semver::Version, String> {
+    npm.args([
+        "view",
+        &format!("{package}@latest"),
+        "version",
+        "--silent",
+        "--no-update-notifier",
+        "--fetch-retries=0",
+        "--fetch-timeout=4000",
+    ]);
+    set_npm_prefix(&mut npm, prefix);
+    npm.arg("--prefer-online");
+    let output = package_probe_output(&mut npm, Duration::from_secs(5))
+        .await
+        .map_err(|error| format!("Could not start package command: {error}"))?;
 
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "npm version check failed for {package} ({})",
+            output.status
+        ));
     }
 
-    String::from_utf8(output.stdout)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    let value = std::str::from_utf8(&output.stdout).ok().map(str::trim);
+    value
+        .and_then(parse_semver)
+        .ok_or_else(|| format!("npm returned no valid latest version for {package}"))
+}
+
+async fn package_probe_output(
+    command: &mut Command,
+    deadline: Duration,
+) -> std::io::Result<std::process::Output> {
+    timeout(deadline, command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Version check timed out"))?
+}
+
+async fn npm_update_command_line(
+    agent_id: &str,
+    meta: &ProgramMetadata,
+    installation: &NpmInstallation,
+) -> Result<Option<String>, String> {
+    let package = meta
+        .package_name
+        .ok_or_else(|| format!("No npm package configured for {agent_id}"))?;
+    let installed = parse_semver(&installation.version)
+        .ok_or_else(|| format!("Could not verify the installed npm version for {package}"))?;
+    let npm = executable::command_path("npm");
+    let path = executable::augmented_path_env();
+    let latest = npm_latest_version(
+        package_command(&npm, path.as_deref()),
+        package,
+        &installation.prefix,
+    )
+    .await?;
+    let current_binary = find_agent_binary(agent_id, meta);
+    if meta.npm_installation(current_binary.as_deref()).as_ref() != Some(installation) {
+        return Err("The npm Agent installation changed while checking for updates. Refresh Agent Management and try again.".to_string());
+    }
+    Ok(latest
+        .cmp_precedence(&installed)
+        .is_gt()
+        .then(|| format!("npm install -g {package}@{latest}")))
 }
 
 fn versions_indicate_update(installed: Option<&str>, latest: Option<&str>) -> bool {
     match (
-        installed.map(normalize_version),
-        latest.map(normalize_version),
+        installed.and_then(parse_semver),
+        latest.and_then(parse_semver),
     ) {
-        (Some(installed), Some(latest)) => version_is_newer(&latest, &installed),
+        (Some(installed), Some(latest)) => latest.cmp_precedence(&installed).is_gt(),
         _ => false,
     }
 }
 
-fn normalize_version(version: &str) -> String {
-    version
-        .trim()
-        .trim_start_matches('v')
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string()
-}
-
-fn version_is_newer(latest: &str, installed: &str) -> bool {
-    let latest_parts = numeric_version_parts(latest);
-    let installed_parts = numeric_version_parts(installed);
-    if latest_parts.is_empty() || installed_parts.is_empty() {
-        return latest != installed;
-    }
-
-    let max_len = latest_parts.len().max(installed_parts.len());
-    for index in 0..max_len {
-        let latest_part = *latest_parts.get(index).unwrap_or(&0);
-        let installed_part = *installed_parts.get(index).unwrap_or(&0);
-        if latest_part > installed_part {
-            return true;
-        }
-        if latest_part < installed_part {
-            return false;
-        }
-    }
-    false
-}
-
-fn numeric_version_parts(version: &str) -> Vec<u64> {
-    version
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| part.parse::<u64>().ok())
-        .collect()
+fn parse_semver(version: &str) -> Option<semver::Version> {
+    let version = version.trim();
+    semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
 }
 
 fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo {
@@ -705,6 +972,7 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
         .config_dir
         .clone()
         .unwrap_or_else(|| agent.global_skills_dir.clone());
+    let skill_directories = owned_skill_directories(&fsutil::home(), &agent.id);
     AgentProgramInfo {
         id: agent.id,
         display_name: agent.display_name,
@@ -722,14 +990,30 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
         binary_path: None,
         config_dir: Some(config_dir),
         app_path: None,
+        app_uninstall: None,
+        aider_uninstall: None,
         download_url: None,
         install_command: None,
         update_command: None,
         uninstall_command: None,
         hooks_installed,
         skills_dir: Some(agent.global_skills_dir),
+        skill_directories,
         is_custom: true,
     }
+}
+
+fn claim_agent_package_operation() -> Result<MutexGuard<'static, ()>, String> {
+    AGENT_PACKAGE_OPERATION
+        .try_lock()
+        .map_err(|_| "agent_package_operation_in_progress".to_string())
+}
+
+#[derive(Default)]
+struct ProgramOperationReview<'a> {
+    binary: Option<&'a str>,
+    app: Option<&'a ProgramUninstallTarget>,
+    aider: Option<&'a ProgramUninstallTarget>,
 }
 
 async fn run_agent_command(
@@ -737,173 +1021,259 @@ async fn run_agent_command(
     _adapters: &[std::sync::Arc<dyn AgentAdapter>],
     agent_id: &str,
     operation: &str,
-) -> Result<(), String> {
+    review: ProgramOperationReview<'_>,
+) -> Result<PackageOperationOutcome, String> {
     let meta = metadata_for(agent_id).ok_or_else(|| format!("Unknown agent: {agent_id}"))?;
-    if operation == "uninstall"
-        && !program_is_installed_for_agent(
-            agent_id,
-            &meta,
-            find_agent_binary(agent_id, &meta).is_some(),
-            installed_app_path(agent_id, &meta).is_some(),
-        )
-    {
-        emit_output(
-            &app,
-            agent_id,
-            operation,
-            "info",
-            "Agent is already uninstalled",
-            true,
-            Some(true),
-        );
-        return Ok(());
+    let _package_operation = claim_agent_package_operation()?;
+    let installed_binary = if meta.package_manager == Some("npm") || operation == "uninstall" {
+        find_agent_binary(agent_id, &meta)
+    } else {
+        None
+    };
+    if desktop_codex_launcher(agent_id, installed_binary.as_deref()).is_some() {
+        return Err("The selected Codex installation is managed by its desktop client".to_string());
     }
+    publish_package_output(&app, agent_id, None);
+    let result = execute_package_operation(
+        &app,
+        agent_id,
+        operation,
+        &meta,
+        installed_binary.as_deref(),
+        review,
+    )
+    .await;
+    let (stream, message) = match &result {
+        Ok(PackageOperationOutcome::Completed(message)) => ("info", *message),
+        Ok(PackageOperationOutcome::NoNewerVersion) => ("info", "npm offers no newer version"),
+        Err(error) => ("stderr", error.as_str()),
+    };
+    emit_output(
+        &app,
+        agent_id,
+        operation,
+        stream,
+        message,
+        true,
+        Some(result.is_ok()),
+    );
+    result
+}
+
+async fn execute_package_operation(
+    app: &AppHandle,
+    agent_id: &str,
+    operation: &str,
+    meta: &ProgramMetadata,
+    installed_binary: Option<&Path>,
+    review: ProgramOperationReview<'_>,
+) -> Result<PackageOperationOutcome, String> {
+    let npm = meta.reviewed_npm_installation(installed_binary, review.binary)?;
+    let uninstall_aider = agent_id == "aider" && operation == "uninstall";
     if operation == "uninstall"
         && meta.kind == AgentProgramKind::App
         && meta.uninstall_command == Some(APP_TRASH_UNINSTALL_COMMAND)
     {
-        return trash_agent_app(app, agent_id, &meta).await;
+        return trash_agent_app(app, agent_id, meta, review.app)
+            .await
+            .map(PackageOperationOutcome::Completed);
     }
-    let command = if agent_id == "aider" && operation == "uninstall" {
-        aider_uninstall_command().await?
+    if operation == "uninstall"
+        && !uninstall_aider
+        && !program_is_installed_for_agent(
+            agent_id,
+            meta,
+            installed_binary.is_some(),
+            installed_app_path(agent_id, meta).is_some(),
+        )
+    {
+        return Ok(PackageOperationOutcome::Completed(
+            "Agent is already uninstalled",
+        ));
+    }
+    let (command_line, command) = if let Some(launcher) =
+        native_claude_launcher(agent_id, installed_binary)
+    {
+        (
+            CLAUDE_NATIVE_UPDATE_COMMAND.to_string(),
+            native_claude_package_command(launcher, operation)?,
+        )
+    } else if uninstall_aider {
+        let detected = match installed_binary {
+            Some(launcher) => aider_installation::find(launcher).await,
+            None => None,
+        };
+        let installation = aider_installation::reviewed(detected, review.aider)?;
+        (
+            installation.uninstall_display(),
+            installation.uninstall_command(),
+        )
     } else {
-        match operation {
+        let mut command_line = match operation {
             "install" => meta.install_command,
             "update" => meta.update_command,
             "uninstall" => meta.uninstall_command,
             _ => None,
         }
         .ok_or_else(|| format!("{operation} is not supported for {agent_id}"))?
-        .to_string()
+        .to_string();
+        if npm.is_none()
+            && meta.package_manager == Some("npm")
+            && (installed_binary.is_some() || operation != "install")
+        {
+            return Err(format!(
+                "Could not locate the npm installation for the detected {agent_id} launcher"
+            ));
+        }
+        if let Some(installation) = &npm {
+            emit_output(
+                app,
+                agent_id,
+                operation,
+                "info",
+                &format!("npm global directory: {}", installation.prefix.display()),
+                false,
+                None,
+            );
+            if operation == "update" {
+                let Some(update) = npm_update_command_line(agent_id, meta, installation).await?
+                else {
+                    return Ok(PackageOperationOutcome::NoNewerVersion);
+                };
+                command_line = update;
+            }
+        }
+        let command =
+            package_operation_command(&command_line, npm.as_ref().map(|npm| npm.prefix.as_path()));
+        (command_line, command)
     };
 
     emit_output(
-        &app,
+        app,
         agent_id,
         operation,
         "info",
-        &format!("$ {command}"),
+        &format!("$ {command_line}"),
         false,
         None,
     );
 
-    let mut child = command_shell(&command)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let out_app = app.clone();
-    let out_id = agent_id.to_string();
-    let out_op = operation.to_string();
-    let stdout_task = tokio::spawn(async move {
-        if let Some(stdout) = stdout {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                emit_output(&out_app, &out_id, &out_op, "stdout", &line, false, None);
-            }
-        }
-    });
-
-    let err_app = app.clone();
-    let err_id = agent_id.to_string();
-    let err_op = operation.to_string();
-    let stderr_task = tokio::spawn(async move {
-        if let Some(stderr) = stderr {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                emit_output(&err_app, &err_id, &err_op, "stderr", &line, false, None);
-            }
-        }
-    });
-
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-
-    let success = status.success();
-    emit_output(
-        &app,
-        agent_id,
-        operation,
-        "info",
-        if success {
-            "Operation completed"
-        } else {
-            "Operation failed"
-        },
-        true,
-        Some(success),
-    );
-
-    if success {
-        Ok(())
+    let status = run_package_command(
+        command,
+        |line| emit_output(app, agent_id, operation, "stdout", line, false, None),
+        |line| emit_output(app, agent_id, operation, "stderr", line, false, None),
+    )
+    .await?;
+    if status.success() {
+        Ok(PackageOperationOutcome::Completed("Operation completed"))
     } else {
-        Err(format!("{operation} failed for {agent_id}"))
+        Err(format!("{operation} failed for {agent_id} ({status})"))
     }
 }
 
-async fn aider_uninstall_command() -> Result<String, String> {
-    if command_output_contains("uv", &["tool", "list"], "aider-chat").await {
-        return Ok("uv tool uninstall aider-chat".to_string());
-    }
-    if command_output_contains("pipx", &["list", "--short"], "aider-chat").await {
-        return Ok("pipx uninstall aider-chat".to_string());
-    }
-    if command_succeeds("python3", &["-m", "pip", "show", "aider-chat"]).await {
-        return Ok("python3 -m pip uninstall -y aider-chat".to_string());
-    }
-    Err("Aider is present, but its package manager could not be determined".to_string())
-}
+async fn run_package_command(
+    mut command: Command,
+    mut emit_stdout: impl FnMut(&str),
+    mut emit_stderr: impl FnMut(&str),
+) -> Result<ExitStatus, String> {
+    #[cfg(target_os = "windows")]
+    let (stdout, stderr) = {
+        use crate::platform::process::windows_output_pipe;
 
-async fn command_output_contains(binary: &str, args: &[&str], needle: &str) -> bool {
-    let Some(path) = executable::find_binary(binary) else {
-        return false;
+        let (stdout, child_stdout) = windows_output_pipe()
+            .await
+            .map_err(|error| format!("Could not prepare package stdout: {error}"))?;
+        let (stderr, child_stderr) = windows_output_pipe()
+            .await
+            .map_err(|error| format!("Could not prepare package stderr: {error}"))?;
+        command.stdout(child_stdout).stderr(child_stderr);
+        (Some(stdout), Some(stderr))
     };
-    background_tokio_command(path)
-        .args(args)
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains(needle))
+    #[cfg(not(target_os = "windows"))]
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start package command: {error}"))?;
+    drop(command);
+    #[cfg(not(target_os = "windows"))]
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+
+    let mut stdout_line = Vec::new();
+    let mut stderr_line = Vec::new();
+    let status = {
+        let mut output = pin!(async {
+            let _ = tokio::join!(
+                forward_package_output(stdout, &mut stdout_line, &mut emit_stdout),
+                forward_package_output(stderr, &mut stderr_line, &mut emit_stderr),
+            );
+        });
+        tokio::select! {
+            status = child.wait() => {
+                // A background helper can inherit the pipes and keep them open after exit.
+                if status.is_ok() {
+                    let _ = timeout(PACKAGE_OUTPUT_DRAIN_TIMEOUT, output).await;
+                }
+                status
+            }
+            () = &mut output => child.wait().await,
+        }
+    };
+    if !stdout_line.is_empty() {
+        emit_stdout(&String::from_utf8_lossy(&stdout_line));
+    }
+    if !stderr_line.is_empty() {
+        emit_stderr(&String::from_utf8_lossy(&stderr_line));
+    }
+    status.map_err(|error| format!("Could not wait for package command: {error}"))
 }
 
-async fn command_succeeds(binary: &str, args: &[&str]) -> bool {
-    let Some(path) = executable::find_binary(binary) else {
-        return false;
+async fn forward_package_output(
+    pipe: Option<impl AsyncRead + Unpin>,
+    line: &mut Vec<u8>,
+    mut emit: impl FnMut(&str),
+) -> io::Result<()> {
+    let Some(pipe) = pipe else {
+        return Ok(());
     };
-    background_tokio_command(path)
-        .args(args)
-        .output()
-        .await
-        .is_ok_and(|output| output.status.success())
+    let mut reader = BufReader::new(pipe);
+    while reader.read_until(b'\n', line).await? != 0 {
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        emit(&String::from_utf8_lossy(line));
+        line.clear();
+    }
+    Ok(())
+}
+
+fn native_claude_package_command(launcher: &Path, operation: &str) -> Result<Command, String> {
+    if operation != "update" {
+        return Err(format!(
+            "{operation} is not supported for the native Claude Code installation"
+        ));
+    }
+    let path = executable::augmented_path_env();
+    let mut command = package_command(launcher, path.as_deref());
+    command.arg("update").stdin(Stdio::null());
+    Ok(command)
 }
 
 async fn trash_agent_app(
-    app: AppHandle,
+    app: &AppHandle,
     agent_id: &str,
     meta: &ProgramMetadata,
-) -> Result<(), String> {
-    let app_path = installed_app_path(agent_id, meta)
-        .ok_or_else(|| format!("Application is not installed for {agent_id}"))?;
-    let path = Path::new(&app_path);
-    let system_apps = Path::new("/Applications");
-    let user_apps = dirs::home_dir().map(|home| home.join("Applications"));
-    let safe_parent = path.parent().is_some_and(|parent| {
-        parent == system_apps || user_apps.as_deref().is_some_and(|apps| parent == apps)
-    });
-    if path.extension().and_then(|value| value.to_str()) != Some("app") || !safe_parent {
-        return Err(format!(
-            "Refusing to trash unexpected application path: {app_path}"
-        ));
-    }
+    expected_app: Option<&ProgramUninstallTarget>,
+) -> Result<&'static str, String> {
+    let detected = installed_app_path(agent_id, meta)
+        .as_deref()
+        .and_then(app_uninstall_target);
+    let app_path = reviewed_app_uninstall_target(detected, expected_app)?.path;
 
     emit_output(
-        &app,
+        app,
         agent_id,
         "uninstall",
         "info",
@@ -923,23 +1293,8 @@ async fn trash_agent_app(
         .output()
         .await
         .map_err(|error| error.to_string())?;
-    let success = output.status.success();
-    emit_output(
-        &app,
-        agent_id,
-        "uninstall",
-        "info",
-        if success {
-            "Application moved to Trash"
-        } else {
-            "Failed to move application to Trash"
-        },
-        true,
-        Some(success),
-    );
-
-    if success {
-        Ok(())
+    if output.status.success() {
+        Ok("Application moved to Trash")
     } else {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if error.is_empty() {
@@ -948,6 +1303,65 @@ async fn trash_agent_app(
             error
         })
     }
+}
+
+fn reviewed_app_uninstall_target(
+    detected: Option<ProgramUninstallTarget>,
+    expected: Option<&ProgramUninstallTarget>,
+) -> Result<ProgramUninstallTarget, String> {
+    detected.filter(|target| Some(target) == expected).ok_or_else(|| {
+        "The desktop Agent application changed. Refresh Agent Management and review the installation again.".to_string()
+    })
+}
+
+fn app_uninstall_target(path: &str) -> Option<ProgramUninstallTarget> {
+    #[cfg(target_os = "macos")]
+    {
+        let user_apps = dirs::home_dir().map(|home| home.join("Applications"));
+        app_uninstall_target_at(path, user_apps.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn app_uninstall_target_at(
+    app_path: &str,
+    user_apps: Option<&Path>,
+) -> Option<ProgramUninstallTarget> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = Path::new(app_path);
+    let parent = path.parent()?;
+    if path.extension() != Some(OsStr::new("app"))
+        || (parent != Path::new("/Applications") && Some(parent) != user_apps)
+    {
+        return None;
+    }
+    let bundle = std::fs::symlink_metadata(path).ok()?;
+    let plist = std::fs::symlink_metadata(path.join("Contents/Info.plist")).ok()?;
+    if !bundle.is_dir() || !plist.is_file() {
+        return None;
+    }
+    // Checking the plist also catches an update written inside the same bundle directory.
+    let identity = [bundle, plist]
+        .map(|entry| {
+            format!(
+                "{}:{}:{}:{}",
+                entry.dev(),
+                entry.ino(),
+                entry.ctime(),
+                entry.ctime_nsec()
+            )
+        })
+        .join("/");
+    Some(ProgramUninstallTarget {
+        path: app_path.to_string(),
+        identity,
+    })
 }
 
 fn emit_output(
@@ -959,39 +1373,80 @@ fn emit_output(
     done: bool,
     success: Option<bool>,
 ) {
-    let _ = app.emit(
-        "agent-output",
-        AgentOutputEvent {
-            agent_id: agent_id.to_string(),
-            operation: operation.to_string(),
-            stream: stream.to_string(),
-            line: line.to_string(),
-            done,
-            success,
-        },
-    );
+    let event = AgentOutputEvent {
+        agent_id: agent_id.to_string(),
+        operation: operation.to_string(),
+        stream: stream.to_string(),
+        line: line.to_string(),
+        done,
+        success,
+    };
+    publish_package_output(app, agent_id, Some(&event));
+    let _ = app.emit("agent-output", event);
 }
 
-fn command_shell(command: &str) -> Command {
+fn publish_package_output(app: &AppHandle, agent_id: &str, event: Option<&AgentOutputEvent>) {
+    let snapshot = AGENT_PACKAGE_OUTPUT.lock().ok().map(|mut history| {
+        let output = history
+            .entry(agent_id.to_string())
+            .or_insert_with(|| AgentPackageOutput {
+                agent_id: agent_id.to_string(),
+                revision: 0,
+                lines: VecDeque::new(),
+            });
+        output.record(event);
+        output.clone()
+    });
+    if let Some(snapshot) = snapshot {
+        let _ = app.emit("agent-package-output", snapshot);
+    }
+}
+
+fn package_command(program: impl AsRef<OsStr>, path: Option<&OsStr>) -> Command {
+    let mut command = background_tokio_command(program);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    command
+}
+
+fn set_npm_prefix(command: &mut Command, prefix: &Path) {
     #[cfg(target_os = "windows")]
-    {
-        let mut shell = background_tokio_command(command_name("cmd"));
-        shell.args(["/C", command]);
-        if let Some(path) = executable::augmented_path_env() {
-            shell.env("PATH", path);
+    command.env("npm_config_prefix", prefix);
+    #[cfg(not(target_os = "windows"))]
+    command.arg("--prefix").arg(prefix);
+}
+
+fn package_operation_command(command: &str, npm_prefix: Option<&Path>) -> Command {
+    let path = executable::augmented_path_env();
+    if let Some(arguments) = command.strip_prefix("npm ") {
+        let launcher = executable::command_path("npm");
+        let mut process = package_command(&launcher, path.as_deref());
+        process.args(arguments.split_ascii_whitespace());
+        if let Some(prefix) = npm_prefix {
+            set_npm_prefix(&mut process, prefix);
         }
-        shell
+        #[cfg(target_os = "windows")]
+        if launcher
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+            })
+        {
+            // Rust runs batch shims via cmd /C, which can lose an exit /B status.
+            process.raw_arg("& exit");
+        }
+        return process;
     }
 
+    #[cfg(target_os = "windows")]
+    let (program, flag) = (executable::command_path("cmd"), "/C");
     #[cfg(not(target_os = "windows"))]
-    {
-        let mut shell = Command::new("sh");
-        shell.args(["-lc", command]);
-        if let Some(path) = executable::augmented_path_env() {
-            shell.env("PATH", path);
-        }
-        shell
-    }
+    let (program, flag) = ("sh", "-lc");
+    let mut shell = package_command(program, path.as_deref());
+    shell.args([flag, command]);
+    shell
 }
 
 fn open_target(target: &str) -> Result<(), String> {
@@ -1080,18 +1535,52 @@ fn launch_binary(path: &Path) -> Result<(), String> {
     }
 }
 
-fn which(binary: &str) -> Option<String> {
-    executable::find_binary(binary).map(|path| path.display().to_string())
-}
-
 fn find_agent_binary(agent_id: &str, meta: &ProgramMetadata) -> Option<PathBuf> {
+    if agent_id == super::gemini_desktop::ID {
+        return None;
+    }
+    if agent_id == "qoder-cli" {
+        return executable::find_qoder_cli_binary();
+    }
     binary_candidates_for_agent(agent_id, meta)
         .into_iter()
         .find_map(executable::find_binary)
 }
 
-fn which_agent_binary(agent_id: &str, meta: &ProgramMetadata) -> Option<String> {
-    find_agent_binary(agent_id, meta).map(|path| path.display().to_string())
+fn desktop_codex_launcher<'a>(agent_id: &str, binary: Option<&'a Path>) -> Option<&'a Path> {
+    binary.filter(|path| agent_id == "codex" && executable::is_desktop_bundled_codex_cli(path))
+}
+
+fn native_claude_launcher<'a>(agent_id: &str, binary: Option<&'a Path>) -> Option<&'a Path> {
+    if agent_id != "claude-code" {
+        return None;
+    }
+    let launcher = binary?;
+    let home = dirs::home_dir()?;
+    is_native_claude_launcher(launcher, &home, RuntimePlatform::current()).then_some(launcher)
+}
+
+fn is_native_claude_launcher(binary: &Path, home: &Path, platform: RuntimePlatform) -> bool {
+    let local = home.join(".local");
+    if platform == RuntimePlatform::Windows {
+        let launcher = local.join("bin").join("claude.exe");
+        let same_path = binary.components().count() == launcher.components().count()
+            && binary
+                .components()
+                .zip(launcher.components())
+                .all(|(left, right)| left.as_os_str().eq_ignore_ascii_case(right.as_os_str()));
+        return same_path
+            || binary
+                .canonicalize()
+                .ok()
+                .zip(launcher.canonicalize().ok())
+                .is_some_and(|(binary, launcher)| binary == launcher);
+    }
+    let versions = local.join("share/claude/versions");
+    let versions = versions.canonicalize().unwrap_or(versions);
+    binary
+        .canonicalize()
+        .is_ok_and(|path| path.starts_with(versions))
 }
 
 fn binary_candidates_for_agent(agent_id: &str, meta: &ProgramMetadata) -> Vec<&'static str> {
@@ -1102,7 +1591,6 @@ fn binary_candidates_for_agent(agent_id: &str, meta: &ProgramMetadata) -> Vec<&'
         "cursor-cli" => vec!["cursor-agent"],
         "droid" | "factory-droid" => vec!["factory", "droid"],
         "kiro" => vec!["kiro", "kiro-cli"],
-        "qoder-cli" => vec!["qodercli", "qoder"],
         "qwen" => vec!["qwen-coder", "qwen"],
         _ => Vec::new(),
     };
@@ -1115,10 +1603,6 @@ fn binary_candidates_for_agent(agent_id: &str, meta: &ProgramMetadata) -> Vec<&'
         .into_iter()
         .filter(|binary| seen.insert(binary.to_ascii_lowercase()))
         .collect()
-}
-
-fn command_name(binary: &str) -> String {
-    which(binary).unwrap_or_else(|| binary.to_string())
 }
 
 fn expand_home(path: &str) -> String {
@@ -1166,7 +1650,15 @@ fn app_path_candidates_for_platform(
     platform: RuntimePlatform,
 ) -> Vec<String> {
     let mut paths = match platform {
-        RuntimePlatform::Macos => macos_app_path_candidates(meta),
+        RuntimePlatform::Macos => {
+            let mut paths = macos_app_path_candidates(meta);
+            if agent_id == "qoder" {
+                if let Some(legacy) = metadata_for("qoder-desktop") {
+                    paths.extend(macos_app_path_candidates(&legacy));
+                }
+            }
+            paths
+        }
         RuntimePlatform::Windows => windows_app_path_candidates(agent_id, meta),
         RuntimePlatform::Linux => linux_app_path_candidates(agent_id, meta),
     };
@@ -1175,13 +1667,17 @@ fn app_path_candidates_for_platform(
     paths
 }
 
-fn default_app_path_for_display(agent_id: &str, meta: &ProgramMetadata) -> Option<String> {
-    match RuntimePlatform::current() {
-        RuntimePlatform::Linux => None,
-        platform => app_path_candidates_for_platform(agent_id, meta, platform)
-            .into_iter()
-            .next(),
+fn default_app_path_for_display(
+    agent_id: &str,
+    meta: &ProgramMetadata,
+    platform: RuntimePlatform,
+) -> Option<String> {
+    if meta.kind != AgentProgramKind::App || platform == RuntimePlatform::Linux {
+        return None;
     }
+    app_path_candidates_for_platform(agent_id, meta, platform)
+        .into_iter()
+        .next()
 }
 
 pub(crate) fn installed_app_path_for_agent(agent_id: &str) -> Option<String> {
@@ -1189,9 +1685,80 @@ pub(crate) fn installed_app_path_for_agent(agent_id: &str) -> Option<String> {
 }
 
 fn installed_app_path(agent_id: &str, meta: &ProgramMetadata) -> Option<String> {
-    app_path_candidates(agent_id, meta)
+    #[cfg(target_os = "windows")]
+    if agent_id == super::gemini_desktop::ID {
+        if let Some(path) = windows_app_paths::gemini_install_location() {
+            return Some(path);
+        }
+    }
+    let existing = app_path_candidates(agent_id, meta)
         .into_iter()
-        .find(|path| Path::new(path).exists())
+        .find(|path| {
+            let candidate = Path::new(path);
+            if cfg!(target_os = "windows") {
+                candidate.is_file() && app_path_matches_agent(agent_id, candidate)
+            } else {
+                candidate.exists() && app_path_matches_agent(agent_id, candidate)
+            }
+        });
+    #[cfg(target_os = "macos")]
+    let existing = existing.or_else(|| {
+        macos_agent_bundle_ids(agent_id)
+            .iter()
+            .flat_map(|id| crate::platform::macos_applications::registered_app_paths(id))
+            .find_map(|path| path.into_os_string().into_string().ok())
+    });
+    #[cfg(target_os = "windows")]
+    let existing = existing.or_else(|| {
+        windows_app_paths::find_registered(&windows_registration_names(agent_id, meta), |path| {
+            app_path_matches_agent(agent_id, Path::new(path))
+        })
+    });
+    existing
+}
+
+#[cfg(target_os = "macos")]
+fn macos_agent_bundle_ids(agent_id: &str) -> &[&str] {
+    match agent_id {
+        super::gemini_desktop::ID => &[super::gemini_desktop::BUNDLE_ID],
+        "cursor" => &["com.todesktop.230313mzl4w4u92"],
+        "qoder" => &["com.qoder.ide"],
+        "qoder-desktop" => &["com.qoder.app"],
+        "codebuddy" => &["com.tencent.codebuddy"],
+        "codebuddycn" | "codybuddycn" => &["com.tencent.codebuddy.cn"],
+        "qwenwork-cn" => &["cn.qwenwork.desktop.mac"],
+        "deepseek-harness" => &["com.deepseek.dsh"],
+        "stepfun" => &["com.stepfun.app"],
+        "droid" | "factory-droid" => &["com.factory.app"],
+        "workbuddy" => &["com.tencent.workbuddy.mac", "com.workbuddy.workbuddy"],
+        "workbuddy-ai" => &["com.workbuddy.workbuddy-ai"],
+        "zcode" => &["dev.zcode.app"],
+        _ => &[],
+    }
+}
+
+fn app_path_matches_agent(agent_id: &str, path: &Path) -> bool {
+    if agent_id == super::gemini_desktop::ID {
+        #[cfg(target_os = "macos")]
+        return super::gemini_desktop::is_macos_bundle(path);
+        #[cfg(target_os = "windows")]
+        return super::gemini_desktop::windows_release(path).is_some();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return false;
+    }
+    if !matches!(agent_id, "qoder" | "qoder-desktop") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    let source = super::qoder::qoder_app_source(path);
+    #[cfg(target_os = "windows")]
+    let source = super::qoder::windows_qoder_app_source(path);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let source = {
+        let _ = path;
+        Some(agent_id)
+    };
+    source == Some(agent_id)
 }
 
 pub(crate) fn detected_status_for_agent_program(agent_id: &str) -> AdapterStatus {
@@ -1289,6 +1856,12 @@ fn windows_app_path_candidates(agent_id: &str, meta: &ProgramMetadata) -> Vec<St
     let exe_names = windows_executable_names(agent_id, meta);
 
     if let Some(local_app_data) = windows_local_app_data_dir() {
+        if agent_id == super::gemini_desktop::ID {
+            paths.push(windows_join(
+                &local_app_data,
+                &["Google", "Gemini", "Gemini.exe"],
+            ));
+        }
         for dir in &dirs {
             for exe in &exe_names {
                 paths.push(windows_join(&local_app_data, &["Programs", dir, exe]));
@@ -1301,6 +1874,9 @@ fn windows_app_path_candidates(agent_id: &str, meta: &ProgramMetadata) -> Vec<St
         let Some(root) = std::env::var(env_key).ok().filter(|v| !v.is_empty()) else {
             continue;
         };
+        if agent_id == super::gemini_desktop::ID {
+            paths.push(windows_join(&root, &["Google", "Gemini", "Gemini.exe"]));
+        }
         for dir in &dirs {
             for exe in &exe_names {
                 paths.push(windows_join(&root, &[dir, exe]));
@@ -1341,6 +1917,8 @@ fn windows_app_directory_names(agent_id: &str, meta: &ProgramMetadata) -> Vec<St
         "droid" | "factory-droid" => names.extend(["Factory", "Droid"]),
         "codebuddycn" | "codybuddycn" => names.extend(["CodyBuddyCN", "CodeBuddy CN", "CodeBuddy"]),
         "qwen" => names.extend(["Qwen Code", "Qwen"]),
+        "qoder" => names.extend(["Qoder IDE", "Qoder"]),
+        "qoder-desktop" => names.push("Qoder"),
         _ => {}
     }
     names.push(display_name_for_agent(agent_id));
@@ -1360,6 +1938,8 @@ fn windows_executable_names(agent_id: &str, meta: &ProgramMetadata) -> Vec<Strin
         }
         "qwen" => names.extend(["Qwen Code.exe", "Qwen.exe"]),
         "qwenwork-cn" => names.push("Launcher.exe"),
+        "qoder" => names.extend(["Qoder IDE.exe", "Qoder.exe"]),
+        "qoder-desktop" => names.push("Qoder.exe"),
         _ => {}
     }
     names.push(display_name_for_agent(agent_id));
@@ -1378,6 +1958,25 @@ fn windows_executable_names(agent_id: &str, meta: &ProgramMetadata) -> Vec<Strin
             })
             .collect(),
     )
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registration_names(agent_id: &str, meta: &ProgramMetadata) -> Vec<String> {
+    if meta.kind != AgentProgramKind::App || agent_id == "cline" {
+        return Vec::new();
+    }
+    windows_executable_names(agent_id, meta)
+        .into_iter()
+        .filter(|name| !name.eq_ignore_ascii_case("Launcher.exe"))
+        .filter(|name| match agent_id {
+            "codebuddycn" | "codybuddycn" => !name.eq_ignore_ascii_case("CodeBuddy.exe"),
+            "easyclaw-v2" => !name.eq_ignore_ascii_case("EasyClaw.exe"),
+            "antigravity" => !name.eq_ignore_ascii_case("agy.exe"),
+            "kiro" => !name.eq_ignore_ascii_case("kiro-cli.exe"),
+            "qwen" => !name.eq_ignore_ascii_case("qwen-coder.exe"),
+            _ => true,
+        })
+        .collect()
 }
 
 fn dedupe_owned(values: Vec<String>) -> Vec<String> {
@@ -1410,11 +2009,13 @@ fn display_name_for_agent(id: &str) -> &'static str {
         "cline" => "Cline",
         "codex" => "OpenAI Codex",
         "gemini" | "gemini-cli" => "Gemini CLI",
+        super::gemini_desktop::ID => "Gemini Desktop",
         "cursor" => "Cursor",
         "cursor-cli" => "Cursor CLI",
         "opencode" => "OpenCode",
         "copilot" => "GitHub Copilot",
-        "qoder" => "Qoder",
+        "qoder" => "Qoder IDE",
+        "qoder-desktop" => "Qoder Desktop",
         "qoder-cli" => "Qoder CLI",
         "hermes" => "Hermes",
         "antigravity" => "Antigravity",
@@ -1452,9 +2053,9 @@ fn display_name_for_agent(id: &str) -> &'static str {
 fn icon_for_agent(id: &str) -> String {
     match id {
         "codebuddycn" | "codybuddycn" => "codebuddy".to_string(),
-        "gemini-cli" => "gemini".to_string(),
+        "gemini-cli" | super::gemini_desktop::ID => "gemini".to_string(),
         "cursor-cli" => "cursor".to_string(),
-        "qoder-cli" => "qoder".to_string(),
+        "qoder-cli" | "qoder-desktop" => "qoder".to_string(),
         "qwenwork-cn" => "qwen".to_string(),
         "deepseek-harness" => "deepseek".to_string(),
         "factory-droid" => "factory-droid".to_string(),
@@ -1495,6 +2096,15 @@ fn metadata_for(id: &str) -> Option<ProgramMetadata> {
             "~/.gemini",
             "https://github.com/google-gemini/gemini-cli",
         ),
+        super::gemini_desktop::ID => ProgramMetadata {
+            config_dir: cfg!(target_os = "macos").then_some("~/.gemini/config"),
+            ..app_no_uninstall(
+                "Gemini",
+                "/Applications/Gemini.app",
+                "",
+                "https://gemini.google/desktop/",
+            )
+        },
         "opencode" => cli(
             "opencode",
             "npm",
@@ -1512,7 +2122,7 @@ fn metadata_for(id: &str) -> Option<ProgramMetadata> {
             None,
             None,
             "~/.qoder",
-            "https://qoder.com",
+            "https://docs.qoder.com/cli/installation",
         ),
         "copilot" => cli(
             "copilot",
@@ -1546,6 +2156,12 @@ fn metadata_for(id: &str) -> Option<ProgramMetadata> {
             "https://cline.bot",
         ),
         "qoder" => app(
+            "qoder",
+            "/Applications/Qoder IDE.app",
+            "~/.qoder",
+            "https://qoder.com",
+        ),
+        "qoder-desktop" => app_no_uninstall(
             "qoder",
             "/Applications/Qoder.app",
             "~/.qoder",
@@ -1813,7 +2429,8 @@ fn app(
         package_name: None,
         install_command: None,
         update_command: None,
-        uninstall_command: Some(APP_TRASH_UNINSTALL_COMMAND),
+        uninstall_command: (RuntimePlatform::current() == RuntimePlatform::Macos)
+            .then_some(APP_TRASH_UNINSTALL_COMMAND),
         app_path: Some(app_path),
         config_dir: Some(config_dir),
         download_url: Some(url),
@@ -1833,6 +2450,418 @@ fn app_no_uninstall(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gemini_desktop_versions_come_from_the_packaged_app() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let launcher = home.path().join("Gemini.exe");
+        std::fs::write(&launcher, "").unwrap();
+        let release = super::super::gemini_desktop::windows_release;
+        assert!(release(&launcher).is_none());
+        for (version, complete) in [("1.9.0", true), ("1.21.1", true), ("1.23.0", false)] {
+            let app = home.path().join(format!("app-{version}"));
+            std::fs::create_dir(&app).unwrap();
+            std::fs::write(app.join("Gemini.exe"), "").unwrap();
+            if complete {
+                std::fs::write(app.join("GEMINI_BUILD_INFO.txt"), "").unwrap();
+            }
+        }
+        assert_eq!(release(&launcher).unwrap().to_string(), "1.21.1");
+        assert_eq!(
+            release(&home.path().join("app-1.9.0/Gemini.exe"))
+                .unwrap()
+                .to_string(),
+            "1.9.0"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gemini_desktop_requires_its_bundle_identifier() {
+        let temp =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let bundle = temp.path().join("Gemini.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let plist = bundle.join("Contents/Info.plist");
+        for (id, detected) in [
+            ("com.google.GeminiMacOS", true),
+            ("com.google.Chrome.app.gemini", false),
+        ] {
+            std::fs::write(
+                &plist,
+                format!(
+                    r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"#
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                super::app_path_matches_agent("gemini-desktop", &bundle),
+                detected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn package_output_continues_after_non_utf8_bytes() {
+        let mut bytes = "开始\r\n\r\nlegacy ".as_bytes().to_vec();
+        bytes.extend_from_slice(b"\xff line\r\nfinished\nfinal line");
+        let mut received = Vec::new();
+
+        super::forward_package_output(Some(bytes.as_slice()), &mut Vec::new(), |line| {
+            received.push(line.to_string());
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            received,
+            ["开始", "", "legacy � line", "finished", "final line"]
+        );
+    }
+
+    #[tokio::test]
+    async fn package_command_finishes_while_a_helper_still_holds_its_pipes() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        const TEST: &str =
+            "agents::programs::tests::package_command_finishes_while_a_helper_still_holds_its_pipes";
+        const DIRECTORY: &str = "AGENTBRO_PACKAGE_PIPE_TEST_DIRECTORY";
+        const HOLDER: &str = "AGENTBRO_PACKAGE_PIPE_TEST_HOLDER";
+
+        let executable = std::env::current_exe().unwrap();
+        if let Some(directory) = std::env::var_os(DIRECTORY).map(std::path::PathBuf::from) {
+            let ready = directory.join("holder-ready");
+            if std::env::var_os(HOLDER).is_some() {
+                std::fs::write(&ready, b"ready").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while directory.is_dir() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                return;
+            }
+
+            let mut helper = crate::platform::process::background_command(&executable)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(HOLDER, "1")
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(ready.exists() && helper.try_wait().unwrap().is_none());
+            println!("package stdout before exit");
+            eprint!("package stderr without newline");
+            std::io::stderr().flush().unwrap();
+            std::process::exit(7);
+        }
+
+        let directory =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let mut command = super::package_command(&executable, None);
+        command
+            .args(["--exact", TEST, "--nocapture"])
+            .env(DIRECTORY, directory.path());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            super::run_package_command(
+                command,
+                |line| stdout.push(line.to_owned()),
+                |line| stderr.push(line.to_owned()),
+            ),
+        )
+        .await
+        .expect("the package command should finish before its helper releases the pipes")
+        .unwrap();
+        assert!(directory.path().join("holder-ready").is_file());
+        assert_eq!(result.code(), Some(7));
+        assert!(stdout
+            .iter()
+            .any(|line| line == "package stdout before exit"));
+        assert_eq!(stderr, ["package stderr without newline"]);
+    }
+
+    #[test]
+    fn package_output_keeps_recent_lines_and_resets_without_reusing_revisions() {
+        let mut output = super::AgentPackageOutput {
+            agent_id: "claude-code".into(),
+            revision: 0,
+            lines: Default::default(),
+        };
+        let mut event = super::AgentOutputEvent {
+            agent_id: "claude-code".into(),
+            operation: "update".into(),
+            stream: "stdout".into(),
+            line: String::new(),
+            done: false,
+            success: None,
+        };
+        for index in 0..=super::PACKAGE_OUTPUT_LINES {
+            event.line = index.to_string();
+            output.record(Some(&event));
+        }
+        assert_eq!(output.lines.len(), super::PACKAGE_OUTPUT_LINES);
+        assert_eq!(output.lines[0].line, "1");
+        assert_eq!(output.lines[0].stream, "stdout");
+
+        event.line = format!("{}界", "a".repeat(super::PACKAGE_OUTPUT_LINE_BYTES - 1));
+        event.stream = "stderr".into();
+        output.record(Some(&event));
+        let last = output.lines.back().unwrap();
+        assert_eq!(last.stream, "stderr");
+        assert_eq!(last.line.len(), super::PACKAGE_OUTPUT_LINE_BYTES - 1);
+
+        let revision = output.revision;
+        output.record(None);
+        assert!(output.lines.is_empty());
+        assert_eq!(output.revision, revision + 1);
+    }
+
+    #[test]
+    fn agent_package_operation_rejects_overlap_until_the_guard_is_released() {
+        let running = super::claim_agent_package_operation().unwrap();
+        assert_eq!(
+            super::claim_agent_package_operation().unwrap_err(),
+            "agent_package_operation_in_progress"
+        );
+        drop(running);
+        assert!(super::claim_agent_package_operation().is_ok());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn qoder_cli_program_shows_the_selected_version() {
+        const LAUNCHER: &str = "AGENTBRO_TEST_QODER_CLI_LAUNCHER";
+        const TEST: &str = "agents::programs::tests::qoder_cli_program_shows_the_selected_version";
+
+        if let Some(launcher) = std::env::var_os(LAUNCHER) {
+            let info = super::info_for_agent_seed(
+                super::AgentProgramSeed {
+                    id: "qoder-cli".into(),
+                    display_name: "Qoder CLI".into(),
+                    icon: "qoder".into(),
+                    hooks_installed: false,
+                },
+                true,
+            )
+            .await;
+            assert_eq!(
+                info.binary_path.as_deref().map(Path::new),
+                Some(Path::new(&launcher))
+            );
+            assert_eq!(info.status, super::AgentProgramStatus::Installed);
+            assert_eq!(info.installed_version.as_deref(), Some("1.1.98"));
+            assert!(info.latest_version.is_none());
+            return;
+        }
+
+        let temp =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let bin = temp.path().join("Qoder CLI 工具");
+        std::fs::create_dir(&bin).unwrap();
+        #[cfg(windows)]
+        let (launcher, script) = (
+            bin.join("qodercli.cmd"),
+            "@echo off\r\nif not \"%~1\"==\"--version\" exit /b 1\r\necho 1.1.98\r\n",
+        );
+        #[cfg(unix)]
+        let (launcher, script) = (
+            bin.join("qodercli"),
+            "#!/bin/sh\n[ \"$1\" = '--version' ] || exit 1\necho '1.1.98'\n",
+        );
+        std::fs::write(&launcher, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::copy(&launcher, temp.path().join(launcher.file_name().unwrap())).unwrap();
+        let path = std::env::var_os("PATH");
+        let path = std::env::join_paths(
+            std::iter::once(bin).chain(path.as_deref().into_iter().flat_map(std::env::split_paths)),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .current_dir(temp.path())
+            .env("PATH", path)
+            .env(LAUNCHER, launcher)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn desktop_codex_version_runs_the_selected_launcher() {
+        let temporary =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        #[cfg(windows)]
+        let (launcher, script) = (
+            temporary.path().join("bundled codex.cmd"),
+            "@echo off\r\nif not \"%~1\"==\"--version\" exit /b 1\r\necho codex-cli 0.169.1\r\n",
+        );
+        #[cfg(unix)]
+        let (launcher, script) = (
+            temporary.path().join("bundled codex"),
+            "#!/bin/sh\n[ \"$1\" = '--version' ] || exit 1\necho 'codex-cli 0.169.1'\n",
+        );
+        std::fs::write(&launcher, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            super::desktop_codex_version(&launcher).await.as_deref(),
+            Some("0.169.1")
+        );
+    }
+
+    #[test]
+    fn native_claude_windows_launcher_is_distinct_from_npm_shims() {
+        let home = Path::new("test-user");
+        assert!(super::is_native_claude_launcher(
+            &home.join(".local/bin/CLAUDE.EXE"),
+            home,
+            RuntimePlatform::Windows,
+        ));
+        assert!(!super::is_native_claude_launcher(
+            &home.join("AppData/Roaming/npm/claude.cmd"),
+            home,
+            RuntimePlatform::Windows,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_claude_unix_launcher_resolves_to_the_native_version_store() {
+        let temporary =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = temporary.path();
+        let local_bin = home.join(".local/bin");
+        let version_directory = home.join(".local/share/claude/versions");
+        let launcher = local_bin.join("claude");
+        let installed_version = version_directory.join("2.1.89");
+        let npm = home.join("npm-global/claude");
+        for directory in [&local_bin, &version_directory, npm.parent().unwrap()] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(&installed_version, "").unwrap();
+        std::fs::write(&npm, "").unwrap();
+        std::os::unix::fs::symlink(&installed_version, &launcher).unwrap();
+
+        assert!(super::is_native_claude_launcher(
+            &launcher,
+            home,
+            RuntimePlatform::Macos
+        ));
+        assert!(!super::is_native_claude_launcher(
+            &npm,
+            home,
+            RuntimePlatform::Macos
+        ));
+        std::fs::remove_file(&launcher).unwrap();
+        std::os::unix::fs::symlink(&npm, &launcher).unwrap();
+        assert!(!super::is_native_claude_launcher(
+            &launcher,
+            home,
+            RuntimePlatform::Macos
+        ));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn native_claude_version_and_update_use_the_selected_launcher() {
+        let temporary =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        #[cfg(windows)]
+        let (launcher, script) = (
+            temporary.path().join("native launcher.cmd"),
+            concat!(
+                "@echo off\r\n",
+                "if \"%~1\"==\"--version\" (\r\n",
+                "    echo 2.1.89 ^(Claude Code^)\r\n",
+                "    exit /b 0\r\n",
+                ")\r\n",
+                "if not \"%~1\"==\"update\" exit /b 1\r\n",
+                "echo native updater ran\r\n",
+            ),
+        );
+        #[cfg(unix)]
+        let (launcher, script) = (
+            temporary.path().join("native launcher"),
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.89 (Claude Code)' ;;\nupdate) echo 'native updater ran' ;;\n*) exit 1 ;;\nesac\n",
+        );
+        std::fs::write(&launcher, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            super::native_claude_version(&launcher).await.as_deref(),
+            Some("2.1.89")
+        );
+        assert!(super::native_claude_package_command(&launcher, "install").is_err());
+        assert!(super::native_claude_package_command(&launcher, "uninstall").is_err());
+        let output = super::native_claude_package_command(&launcher, "update")
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "native updater ran"
+        );
+    }
+
+    #[test]
+    fn desktop_fallback_paths_do_not_replace_windows_cli_launchers() {
+        use super::{default_app_path_for_display, metadata_for, RuntimePlatform};
+
+        let cli = metadata_for("claude-code").unwrap();
+        assert!(
+            default_app_path_for_display("claude-code", &cli, RuntimePlatform::Windows).is_none()
+        );
+
+        let desktop = metadata_for("cursor").unwrap();
+        assert!(
+            default_app_path_for_display("cursor", &desktop, RuntimePlatform::Windows).is_some()
+        );
+    }
+
+    #[test]
+    fn npm_updates_require_a_higher_semver_precedence() {
+        for (installed, latest, expected) in [
+            (Some("1.2.3-rc.9"), Some("1.2.3"), true),
+            (Some("1.2.3"), Some("1.2.3-rc.9"), false),
+            (Some("1.2.3-beta.9"), Some("1.2.3-beta.10"), true),
+            (Some("2.0.0-beta.1"), Some("1.9.9"), false),
+            (Some("1.2.3+build.1"), Some("1.2.3+build.2"), false),
+            (Some("v1.2.3"), Some("1.2.4"), true),
+            (Some("1.2.3"), Some("1.2.3"), false),
+            (Some("unknown"), Some("1.2.3"), false),
+            (Some("1.2.3"), Some("latest"), false),
+            (None, Some("1.2.3"), false),
+        ] {
+            assert_eq!(
+                super::versions_indicate_update(installed, latest),
+                expected,
+                "{installed:?} vs. {latest:?}",
+            );
+        }
+    }
 
     #[test]
     fn windows_app_version_prefers_product_and_falls_back_to_file() {
@@ -1867,6 +2896,65 @@ mod tests {
             assert!(candidates.iter().any(|candidate| candidate == path));
             assert!(agent_paths::known_agent_ids().contains(&id));
         }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn skill_cleanup_rejects_a_new_shared_alias_or_a_retargeted_directory() {
+        use crate::skills::v2::agent_meta::{verify_skill_cleanup_review, AgentSkillCleanupReview};
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = fixture.path();
+        let primary = home.join(".claude").join("skills");
+        let alias = home.join(".codex").join("skills");
+        let alternate = home.join("Different Skills 技能");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        let review = AgentSkillCleanupReview {
+            agent_id: "claude-code".to_string(),
+            directories: owned_skill_directories(home, "claude-code"),
+        };
+        verify_skill_cleanup_review(home, &review).unwrap();
+
+        link_cleanup_test_directory(&primary, &alias);
+        assert_eq!(
+            review.directories[0].resolved_path,
+            owned_skill_directories(home, "codex")[0].resolved_path,
+        );
+        assert!(verify_skill_cleanup_review(home, &review).is_err());
+
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir(&primary).unwrap();
+        link_cleanup_test_directory(&alternate, &primary);
+        assert!(verify_skill_cleanup_review(home, &review).is_err());
+    }
+
+    #[cfg(unix)]
+    fn link_cleanup_test_directory(target: &Path, alias: &Path) {
+        std::os::unix::fs::symlink(target, alias).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn link_cleanup_test_directory(target: &Path, alias: &Path) {
+        let command = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let output = std::process::Command::new(command)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(alias)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn custom_claude_entry(config_root: String) -> registry::CustomAgentEntry {
@@ -1934,7 +3022,7 @@ mod tests {
     }
 
     #[test]
-    fn npm_agent_updates_install_latest_package_directly() {
+    fn npm_agents_expose_update_metadata() {
         let claude = metadata_for("claude-code").expect("claude metadata");
         assert_eq!(
             claude.update_command,
@@ -1961,12 +3049,114 @@ mod tests {
     }
 
     #[test]
-    fn standalone_apps_can_move_to_trash_without_exposing_host_apps() {
+    fn desktop_trash_uninstall_is_available_only_on_macos() {
         let kiro = metadata_for("kiro").expect("kiro metadata");
-        assert_eq!(kiro.uninstall_command, Some(APP_TRASH_UNINSTALL_COMMAND));
+        assert_eq!(
+            kiro.uninstall_command,
+            cfg!(target_os = "macos").then_some(APP_TRASH_UNINSTALL_COMMAND)
+        );
 
         let cline = metadata_for("cline").expect("cline metadata");
         assert_eq!(cline.uninstall_command, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_trash_requires_the_original_reviewed_bundle() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary applications");
+        let apps = fixture.path().join("Applications");
+        let original = apps.join("Cursor.app");
+        let alternate = apps.join("Cursor Copy.app");
+        let saved = fixture.path().join("saved.app");
+        for bundle in [&original, &alternate] {
+            std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+            std::fs::write(
+                bundle.join("Contents/Info.plist"),
+                br#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.todesktop.230313mzl4w4u92</string></dict></plist>"#,
+            )
+            .unwrap();
+        }
+        let inspect = |path: &std::path::Path| {
+            super::app_uninstall_target_at(path.to_str().unwrap(), Some(&apps))
+        };
+        let reviewed = inspect(&original).unwrap();
+        assert_eq!(
+            super::reviewed_app_uninstall_target(inspect(&original), Some(&reviewed)).unwrap(),
+            reviewed
+        );
+        assert!(super::reviewed_app_uninstall_target(inspect(&original), None).is_err());
+        assert!(
+            super::reviewed_app_uninstall_target(inspect(&alternate), Some(&reviewed)).is_err()
+        );
+        assert!(super::app_uninstall_target_at(original.to_str().unwrap(), None).is_none());
+
+        std::fs::rename(&original, &saved).unwrap();
+        assert!(super::reviewed_app_uninstall_target(inspect(&original), Some(&reviewed)).is_err());
+        std::fs::rename(&alternate, &original).unwrap();
+        let replacement = inspect(&original).unwrap();
+        assert_eq!(replacement.path, reviewed.path);
+        assert!(
+            super::reviewed_app_uninstall_target(Some(replacement.clone()), Some(&reviewed))
+                .is_err()
+        );
+        assert!(
+            super::reviewed_app_uninstall_target(inspect(&original), Some(&replacement)).is_ok()
+        );
+
+        let plist = original.join("Contents/Info.plist");
+        std::fs::rename(&plist, fixture.path().join("old.plist")).unwrap();
+        std::fs::copy(saved.join("Contents/Info.plist"), &plist).unwrap();
+        assert!(
+            super::reviewed_app_uninstall_target(inspect(&original), Some(&replacement)).is_err()
+        );
+        std::os::unix::fs::symlink(&saved, &alternate).unwrap();
+        assert!(inspect(&alternate).is_none());
+        assert!(saved.join("Contents/Info.plist").is_file());
+        assert!(plist.is_file());
+    }
+
+    #[test]
+    fn windows_qoder_desktop_detection_keeps_the_ide_and_cli_separate() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary installations");
+        let app = fixture.path().join("Qoder");
+        let old_ide = fixture.path().join("Legacy Qoder");
+        let ide = fixture.path().join("Qoder IDE");
+        let cli = fixture.path().join("bin");
+        for directory in [&app, &old_ide, &ide, &cli] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::create_dir_all(app.join("resources")).unwrap();
+        std::fs::create_dir_all(old_ide.join("resources/app")).unwrap();
+        std::fs::write(app.join("resources/app.asar"), "").unwrap();
+        std::fs::write(old_ide.join("resources/app/product.json"), "{}").unwrap();
+        let classify = super::super::qoder::windows_qoder_app_source;
+        assert_eq!(classify(&app.join("Qoder.exe")), Some("qoder-desktop"));
+        assert_eq!(classify(&old_ide.join("Qoder.exe")), Some("qoder"));
+        assert_eq!(classify(&ide.join("Qoder IDE.exe")), Some("qoder"));
+        assert_eq!(classify(&cli.join("qoder.exe")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_qoder_detection_uses_the_bundle_identifier() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary installation");
+        let app = fixture.path().join("Qoder.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let info = app.join("Contents/Info.plist");
+        let bundle = |identifier| {
+            format!(
+                r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{identifier}</string></dict></plist>"#
+            )
+        };
+        std::fs::write(&info, bundle("com.qoder.app")).unwrap();
+        assert!(super::app_path_matches_agent("qoder-desktop", &app));
+        assert!(!super::app_path_matches_agent("qoder", &app));
+        std::fs::write(&info, bundle("com.qoder.ide")).unwrap();
+        assert!(super::app_path_matches_agent("qoder", &app));
+        assert!(!super::app_path_matches_agent("qoder-desktop", &app));
     }
 
     #[test]
@@ -2040,6 +3230,201 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn npm_operations_and_versions_use_the_detected_toolchain() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_PROBE: &str = "AGENTBRO_TEST_NPM_CHILD_PROBE";
+        if let Some(prefix) = std::env::var_os(CHILD_PROBE).map(PathBuf::from) {
+            let meta = metadata_for("claude-code").unwrap();
+            let info = super::info_for_agent_seed(
+                super::AgentProgramSeed {
+                    id: "claude-code".to_string(),
+                    display_name: "Claude Code".to_string(),
+                    icon: "claude".to_string(),
+                    hooks_installed: false,
+                },
+                true,
+            )
+            .await;
+            assert_eq!(
+                (info.installed_version, info.latest_version),
+                (Some("2.0.0".to_string()), Some("3.0.0".to_string()))
+            );
+            assert_eq!(
+                info.binary_path.as_deref(),
+                prefix.join("bin/claude").to_str()
+            );
+            let installation = meta
+                .npm_installation(Some(&prefix.join("bin/claude")))
+                .unwrap();
+            let update_command = npm_update_command_line("claude-code", &meta, &installation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                update_command,
+                "npm install -g @anthropic-ai/claude-code@3.0.0"
+            );
+            for registry_version in ["1.0.0", "2.0.0+registry", "2.0.0-rc.1"] {
+                std::fs::write(prefix.join("registry-version"), registry_version).unwrap();
+                assert!(npm_update_command_line("claude-code", &meta, &installation)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            for (command, prefix_arg) in [
+                (meta.install_command.unwrap(), None),
+                (update_command.as_str(), Some(prefix.as_path())),
+                (meta.uninstall_command.unwrap(), Some(prefix.as_path())),
+            ] {
+                let output = super::package_operation_command(command, prefix_arg)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(output.status.success(), "{command}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    if prefix_arg.is_some() {
+                        format!("selected {command} --prefix {}", prefix.display())
+                    } else {
+                        format!("selected {command}")
+                    }
+                );
+            }
+            return;
+        }
+
+        let home = std::env::temp_dir().join(format!("agentbro-npm-{}", uuid::Uuid::new_v4()));
+        let launcher = home.join("agent launchers");
+        let login_launcher = home.join("login tools");
+        let toolchain = home.join(".nvm/versions/node/v22.0.0/bin");
+        let prefix = home.join("selected prefix");
+        let package = prefix.join("lib/node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.0.0","bin":{"claude":"cli.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(package.join("cli.js"), "#!/bin/sh\necho 2.0.0\n").unwrap();
+        std::fs::set_permissions(
+            package.join("cli.js"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(package.join("cli.js"), prefix.join("bin/claude")).unwrap();
+        std::fs::create_dir_all(&launcher).unwrap();
+        std::fs::create_dir_all(&login_launcher).unwrap();
+        std::fs::create_dir_all(&toolchain).unwrap();
+        std::fs::write(
+            home.join(".profile"),
+            r#"export PATH="$HOME/login tools:$PATH""#,
+        )
+        .unwrap();
+        for (path, contents) in [
+            (
+                launcher.join("npm"),
+                "#!/usr/bin/env agentbro-npm-test-node\n",
+            ),
+            (
+                login_launcher.join("npm"),
+                "#!/bin/sh\nprintf '%s\\n' 'login npm'\n",
+            ),
+            (
+                toolchain.join("agentbro-npm-test-node"),
+                r#"#!/bin/sh
+case "$2" in
+  list)
+    [ "$7" = "--no-update-notifier" ] || exit 1
+    printf '%s\n' '{"dependencies":{"@anthropic-ai/claude-code":{"version":"9.0.0"}}}'
+    ;;
+  view)
+    [ "$3" = "@anthropic-ai/claude-code@latest" ] || exit 1
+    [ "$6 $7 $8" = "--no-update-notifier --fetch-retries=0 --fetch-timeout=4000" ] || exit 1
+    [ "$9" = "--prefix" ] && [ "${10}" = "$AGENTBRO_TEST_NPM_CHILD_PROBE" ] || exit 1
+    if [ -f "${10}/registry-version" ]; then
+        cat "${10}/registry-version"
+    else
+        printf '%s\n' '3.0.0'
+    fi
+    ;;
+  install|uninstall) shift; printf 'selected npm %s\n' "$*" ;;
+  *) exit 1 ;;
+esac
+"#,
+            ),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([
+            prefix.join("bin").as_path(),
+            launcher.as_path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&home)
+            .env(CHILD_PROBE, prefix.canonicalize().unwrap())
+            .env("npm_config_prefix", home.join("default prefix"))
+            .env("HOME", &home)
+            .env("SHELL", "/bin/sh")
+            .env("PATH", path)
+            .args([
+                "--exact",
+                "agents::programs::tests::npm_operations_and_versions_use_the_detected_toolchain",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("running 1 test"), "{stdout}");
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_npm_probe_stops_its_process() {
+        let pid_file =
+            std::env::temp_dir().join(format!("agentbro-npm-pid-{}", uuid::Uuid::new_v4()));
+        let mut npm = tokio::process::Command::new("/bin/sh");
+        npm.args(["-c", r#"printf '%s' "$$" > "$1"; exec /bin/sleep 3"#, "npm"])
+            .arg(&pid_file);
+
+        assert!(
+            super::package_probe_output(&mut npm, tokio::time::Duration::from_millis(500))
+                .await
+                .is_err()
+        );
+        let pid = std::fs::read_to_string(&pid_file).expect("npm probe process started");
+        std::fs::remove_file(&pid_file).unwrap();
+        let stopped = tokio::time::timeout(tokio::time::Duration::from_secs(1), async {
+            loop {
+                let status = tokio::process::Command::new("/bin/kill")
+                    .args(["-0", &pid])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await
+                    .unwrap();
+                if !status.success() {
+                    return;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "the timed-out npm probe was still running");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn reads_the_installed_version_from_an_app_info_plist() {
         let root =
             std::env::temp_dir().join(format!("agentbro-app-version-{}", uuid::Uuid::new_v4()));
@@ -2073,7 +3458,7 @@ mod tests {
         assert!(paths.iter().any(|path| path == "/usr/bin/cursor"));
         assert!(paths
             .iter()
-            .any(|path| path.ends_with("/.local/share/applications/cursor.desktop")));
+            .any(|path| Path::new(path).ends_with(".local/share/applications/cursor.desktop")));
     }
 
     #[test]
@@ -2097,6 +3482,24 @@ mod tests {
             let suffix = format!("\\Programs\\QwenWorkCN\\{executable}");
             assert!(paths.iter().any(|path| path.ends_with(&suffix)));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_registration_names_match_only_the_desktop_agent() {
+        let names = |agent| {
+            super::windows_registration_names(agent, &metadata_for(agent).expect("Agent metadata"))
+        };
+
+        assert_eq!(names("cursor"), ["Cursor.exe"]);
+        assert!(names("cursor-cli").is_empty());
+        assert!(names("cline").is_empty());
+        assert!(names("qwenwork-cn").contains(&"QwenWorkCN.exe".to_string()));
+        assert!(!names("qwenwork-cn").contains(&"Launcher.exe".to_string()));
+        assert_eq!(names("easyclaw-v2"), ["EasyClaw V2.exe"]);
+        assert!(!names("codebuddycn")
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("CodeBuddy.exe")));
     }
 
     #[test]

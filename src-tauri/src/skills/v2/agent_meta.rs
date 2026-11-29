@@ -5,7 +5,94 @@
 
 use crate::agents::workbuddy::WorkBuddyEdition;
 use crate::skills::{agent_paths, registry};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub(super) const SKILL_CLEANUP_DIRECTORY_CHANGED: &str = "SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillDirectory {
+    pub path: String,
+    pub resolved_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillCleanupReview {
+    pub agent_id: String,
+    pub directories: Vec<AgentSkillDirectory>,
+}
+
+impl AgentSkillDirectory {
+    fn resolve(path: PathBuf) -> Self {
+        let resolved_path = path
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir())
+            .map(|path| path.to_string_lossy().into_owned());
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            resolved_path,
+        }
+    }
+
+    fn shares_directory(&self, other: &Self) -> bool {
+        match (&self.resolved_path, &other.resolved_path) {
+            (Some(left), Some(right)) => left == right,
+            _ => self.path == other.path,
+        }
+    }
+
+    pub(super) fn contains_entry(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        match (&self.resolved_path, parent.canonicalize()) {
+            (Some(root), Ok(parent)) => parent.starts_with(root),
+            (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                parent == Path::new(&self.path)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn owned_skill_directories(home: &Path, agent_id: &str) -> Vec<AgentSkillDirectory> {
+    agent_owned_skill_dirs(home, agent_id)
+        .into_iter()
+        .map(AgentSkillDirectory::resolve)
+        .collect()
+}
+
+pub(crate) fn verify_skill_cleanup_review(
+    home: &Path,
+    review: &AgentSkillCleanupReview,
+) -> Result<(), String> {
+    let current = owned_skill_directories(home, &review.agent_id);
+    if current != review.directories {
+        return Err(SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+    }
+    let shared = managed_agent_ids()
+        .into_iter()
+        .chain(
+            agent_paths::known_agent_ids()
+                .iter()
+                .map(|id| (*id).to_string()),
+        )
+        .filter(|id| id != &review.agent_id)
+        .any(|id| {
+            owned_skill_directories(home, &id).iter().any(|other| {
+                current
+                    .iter()
+                    .any(|directory| directory.shares_directory(other))
+            })
+        });
+    if shared {
+        return Err(SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+    }
+    Ok(())
+}
 
 pub struct AgentMeta {
     pub id: &'static str,
@@ -48,6 +135,7 @@ pub fn managed_agent_ids() -> Vec<String> {
         "claude-code",
         "codex",
         "gemini",
+        "gemini-desktop",
         "antigravity",
         "cursor",
         "opencode",
@@ -59,6 +147,9 @@ pub fn managed_agent_ids() -> Vec<String> {
         "copilot",
         "qwen",
         "qwenwork-cn",
+        "qoder-desktop",
+        "qoder",
+        "qoder-cli",
         "kimi",
         "doubao",
         "deepseek",
@@ -119,6 +210,11 @@ fn table() -> &'static [AgentMeta] {
             icon_key: "gemini",
         },
         AgentMeta {
+            id: "gemini-desktop",
+            display_name: "Gemini Desktop",
+            icon_key: "gemini",
+        },
+        AgentMeta {
             id: "antigravity",
             display_name: "Antigravity",
             icon_key: "antigravity",
@@ -172,6 +268,21 @@ fn table() -> &'static [AgentMeta] {
             id: "qwenwork-cn",
             display_name: "千问办公 (QwenWork)",
             icon_key: "qwen",
+        },
+        AgentMeta {
+            id: "qoder-desktop",
+            display_name: "Qoder Desktop",
+            icon_key: "qoder",
+        },
+        AgentMeta {
+            id: "qoder",
+            display_name: "Qoder IDE",
+            icon_key: "qoder",
+        },
+        AgentMeta {
+            id: "qoder-cli",
+            display_name: "Qoder CLI",
+            icon_key: "qoder",
         },
         AgentMeta {
             id: "kimi",
@@ -259,18 +370,26 @@ fn humanize(id: &str) -> String {
         .join(" ")
 }
 
+pub(super) fn skill_target_owner(agent: &str) -> &str {
+    if cfg!(target_os = "macos") && agent == crate::agents::gemini_desktop::ID {
+        "antigravity"
+    } else {
+        agent
+    }
+}
+
 /// Resolve the primary skills directory for an agent under a given home.
 pub fn agent_skills_dir(home: &std::path::Path, agent: &str) -> Option<PathBuf> {
     // Use the existing resolver by temporarily relying on its home() helper.
     // agent_paths uses dirs::home_dir(), so we pass-through; for tests we set
     // HOME env. To support a custom home we replicate the minimal mapping here.
-    let rel = match agent {
+    let rel = match skill_target_owner(agent) {
         "openclaw" => return Some(openclaw_workspace_dir(home).join("skills")),
         "agents" => ".agents/skills",
-        "claude-code" => ".claude/skills",
+        "claude-code" => return Some(agent_paths::claude_code_home_for(home).join("skills")),
         "codex" => ".codex/skills",
         "gemini" => ".gemini/skills",
-        "antigravity" => ".gemini/config/skills",
+        "antigravity" => return Some(agent_paths::antigravity_skills_dir_for(home)),
         "cursor" => ".cursor/skills",
         "opencode" => ".opencode/skills",
         "qclaw" => ".qclaw/skills",
@@ -280,6 +399,8 @@ pub fn agent_skills_dir(home: &std::path::Path, agent: &str) -> Option<PathBuf> 
         "copilot" => ".copilot/skills",
         "qwen" => ".qwen/skills",
         "qwenwork-cn" => ".qwenworkcn/skills",
+        "qoder" | "qoder-desktop" => ".qoder/skills",
+        "qoder-cli" => return Some(agent_paths::qoder_cli_home_for(home).join("skills")),
         "kimi" => return Some(agent_paths::kimi_code_home_for(home).join("skills")),
         "doubao" => return Some(agent_paths::doubao_user_skills_dir_for(home)),
         "deepseek" => ".deepseek/skills",
@@ -383,6 +504,15 @@ pub fn is_read_only_agent_skill_path(home: &Path, agent: &str, path: &Path) -> b
 /// Runtime status includes the program and Agent-owned residual capabilities;
 /// fixture homes keep the broader path-based behavior used by service tests.
 pub fn agent_installed(home: &std::path::Path, agent: &str) -> bool {
+    // The three Qoder products share their skills and settings on disk.
+    if matches!(agent, "qoder" | "qoder-desktop" | "qoder-cli") && is_runtime_home(home) {
+        return if agent == "qoder-cli" {
+            agent_program_installed(agent)
+        } else {
+            crate::agents::programs::installed_app_path_for_agent(agent).is_some()
+        };
+    }
+
     #[cfg(not(target_os = "windows"))]
     if is_runtime_home(home) && crate::agents::programs::has_program_metadata(agent) {
         if agent_program_installed(agent) {
@@ -420,8 +550,10 @@ pub fn agent_installed(home: &std::path::Path, agent: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         // Check the desktop launcher directly without scanning PATH.
-        matches!(agent, "qwenwork-cn" | "workbuddy" | "workbuddy-ai")
-            && is_runtime_home(home)
+        matches!(
+            agent,
+            "gemini-desktop" | "qwenwork-cn" | "workbuddy" | "workbuddy-ai"
+        ) && is_runtime_home(home)
             && crate::agents::programs::installed_app_path_for_agent(agent).is_some()
     }
 
@@ -451,7 +583,6 @@ fn directory_has_valid_skill_inner(path: &Path, recursive: bool, depth: usize) -
     })
 }
 
-#[cfg(not(target_os = "windows"))]
 fn agent_program_installed(agent: &str) -> bool {
     use crate::agents::AdapterStatus;
 

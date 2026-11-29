@@ -3,9 +3,12 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { useSkillStoreV2 } from '../../stores/skillStoreV2'
-import { useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
+import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
+import { agentApi } from '../../services/agentApi'
 import { skillApiV2 } from '../../services/skillApiV2'
+import { SkillPathButton } from './SkillPathButton'
 import type {
+  AgentSummary,
   ConflictBlocker,
   DeleteSkillPackPreview,
   DistributionBlockerDecision,
@@ -17,6 +20,8 @@ import type {
   SkillPackManifest,
   SkillPackSummary,
 } from '../../services/skillApiV2'
+import { isAgentProgramInstalled } from '../../utils/agentPrograms'
+import { isWindowsPlatform } from '../../utils/platform'
 import { PreviewDialog } from './PreviewDialog'
 import { AgentIconBadge } from './AgentIconBadge'
 import { SkillDetailSlider } from './SkillDetailSlider'
@@ -24,15 +29,34 @@ import { skillModeLabel, skillSourceTypeLabel } from './skillLabels'
 
 type BuilderMode = 'create' | 'edit' | 'duplicate'
 type PackRuntime = Pick<ReturnType<typeof useRuntimeEnvironmentStore.getState>, 'selectedEnvironmentId' | 'selectionRevision'>
+type PackExportMode = 'definition' | 'sources' | 'migration' | 'archive'
+type PackArchive = { path: string; revision: string; executableFingerprints?: Record<string, string> }
 type PackImport = {
   manifest: SkillPackManifest
+  sourceUrl?: string
+  archive?: PackArchive
   runtime: PackRuntime
   reviewed: SkillPackFingerprint[] | null
   acceptLocalCopies: boolean
+  restoreErrors: Map<string, string>
+  restoredFrom: Map<string, string>
+  copyDraft?: { skillId: string; destinationId: string }
 }
-type PackMemberStatus = 'missing' | 'unavailable' | 'unrecorded' | 'different' | 'match'
+type PackLink = {
+  runtime: PackRuntime
+  url: string
+  loading: boolean
+  error: string | null
+}
+type PackMemberStatus = 'missing' | 'occupied' | 'unavailable' | 'unrecorded' | 'different' | 'differentPermissions' | 'match'
+type PackRemoval =
+  | { kind: 'delete'; preview: DeleteSkillPackPreview }
+  | { kind: 'member'; preview: RemoveSkillFromPackPreview }
+  | { kind: 'revoke'; preview: RemovePackFromAgentPreview }
+type PackRemovalReview = PackRemoval & { runtime: PackRuntime }
 type PackSyncConflictState = {
-  pack: SkillPackDetail
+  packId: string
+  runtime: PackRuntime
   targetAgents: string[]
   requestedMode: 'link' | 'copy'
   preview: DistributionPreview
@@ -112,24 +136,82 @@ function isManagedCopyBlocker(blocker: ConflictBlocker) {
   return blocker.reason.startsWith('Managed copy ')
 }
 
+function suggestedAgentNames(ids: string[], agents: AgentSummary[]) {
+  return ids.map((id) => agents.find((agent) => agent.id === id && agent.isCustom === false)?.displayName ?? id).join(', ')
+}
+
+function replacePackMemberId(manifest: SkillPackManifest, skillId: string, destinationId: string): SkillPackManifest {
+  const replaceId = (id: string) => id === skillId ? destinationId : id
+  const replaceKeys = <T,>(entries: Record<string, T> | undefined) =>
+    Object.fromEntries(Object.entries(entries ?? {}).map(([id, value]) => [replaceId(id), value]))
+  return {
+    ...manifest,
+    skillIds: manifest.skillIds.map(replaceId),
+    skillFingerprints: replaceKeys(manifest.skillFingerprints),
+    skillSources: replaceKeys(manifest.skillSources),
+  }
+}
+
+function getPackReview(manifest: SkillPackManifest, runtime: PackRuntime, archive?: PackArchive) {
+  return archive
+    ? skillApiV2.getArchivePackFingerprints(manifest.skillIds)
+    : skillApiV2.getPackFingerprints(manifest.skillIds, runtime.selectedEnvironmentId)
+}
+
+function expectedExecutableFingerprints({ archive, manifest, restoredFrom }: PackImport) {
+  const original = new Map(Object.entries(archive?.executableFingerprints ?? {}))
+  return new Map(manifest.skillIds.flatMap((id) => {
+    const fingerprint = original.get(restoredFrom.get(id) ?? id)
+    return fingerprint ? [[id, fingerprint] as const] : []
+  }))
+}
+
 export function SkillPackPage() {
   const { t } = useTranslation()
   const state = useSkillStoreV2()
   const [packQuery, setPackQuery] = useState('')
-  const [builderMode, setBuilderMode] = useState<BuilderMode | null>(null)
-  const [applyFor, setApplyFor] = useState<SkillPackDetail | null>(null)
-  const [deletePreview, setDeletePreview] = useState<DeleteSkillPackPreview | null>(null)
-  const [removeSkillPreview, setRemoveSkillPreview] = useState<RemoveSkillFromPackPreview | null>(null)
-  const [revokePreview, setRevokePreview] = useState<RemovePackFromAgentPreview | null>(null)
-  const [syncConflict, setSyncConflict] = useState<PackSyncConflictState | null>(null)
+  const [builderDraft, setBuilder] = useState<{ mode: BuilderMode; runtime: PackRuntime } | null>(null)
+  const [applyDraft, setApplyDraft] = useState<{
+    pack: SkillPackDetail
+    runtime: PackRuntime
+    suggestedAgentIds: string[]
+  } | null>(null)
+  const [removalDraft, setRemovalReview] = useState<PackRemovalReview | null>(null)
+  const [removalOperation, setRemovalOperation] = useState<{ runtime: PackRuntime } | null>(null)
+  const [syncConflictDraft, setSyncConflict] = useState<PackSyncConflictState | null>(null)
   const [detailSkillId, setDetailSkillId] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [syncNotice, setSyncNotice] = useState<string | null>(null)
+  const [actionBusy, setBusy] = useState(false)
+  const [foregroundSync, setForegroundSync] = useState<{ runtime: PackRuntime } | null>(null)
+  const [notice, setNotice] = useState<{ revision: number; packId?: string; message: string } | null>(null)
+  const syncRequest = useRef(0)
   const [packImportDraft, setPackImport] = useState<PackImport | null>(null)
+  const [packLinkDraft, setPackLink] = useState<PackLink | null>(null)
   const [packImportError, setPackImportError] = useState<string | null>(null)
   const [restoringMember, setRestoringMember] = useState<{ runtime: PackRuntime; skillId: string } | null>(null)
+  const restoreRuntime = useRef<PackRuntime | null>(null)
   const runtimeRevision = useRuntimeEnvironmentStore((runtime) => runtime.selectionRevision)
+  const application = applyDraft?.runtime.selectionRevision === runtimeRevision
+    && applyDraft.runtime.selectedEnvironmentId === state.runtimeEnvironmentId
+    && applyDraft.pack.id === state.selectedPackId
+    ? applyDraft
+    : null
+  const builder = builderDraft?.runtime.selectionRevision === runtimeRevision ? builderDraft : null
+  const builderMode = builder?.mode
+  const syncConflict = syncConflictDraft?.runtime.selectionRevision === runtimeRevision && syncConflictDraft.packId === state.selectedPackId
+    ? syncConflictDraft
+    : null
+  const removalReview = removalDraft?.runtime.selectionRevision === runtimeRevision && removalDraft.preview.packId === state.selectedPackId
+    ? removalDraft
+    : null
+  const busy = actionBusy || foregroundSync?.runtime.selectionRevision === runtimeRevision
+    || removalOperation?.runtime.selectionRevision === runtimeRevision
+  const syncNotice = notice?.revision === runtimeRevision && (!notice.packId || notice.packId === state.selectedPackId)
+    ? notice.message
+    : null
   const packImport = packImportDraft?.runtime.selectionRevision === runtimeRevision ? packImportDraft : null
+  const importAgentIds = packImport?.manifest.suggestedAgentIds ?? []
+  const chooseAgentsAfterImport = importAgentIds.length > 0 && Boolean(packImport?.manifest.skillIds.length)
+  const packLink = packLinkDraft?.runtime.selectionRevision === runtimeRevision ? packLinkDraft : null
   const activeRestore = restoringMember?.runtime.selectionRevision === runtimeRevision ? restoringMember : null
   const packImportBusy = busy || Boolean(activeRestore)
 
@@ -161,6 +243,7 @@ export function SkillPackPage() {
     if (!packImport) return result
     const { manifest, reviewed } = packImport
     if (!reviewed) {
+      if (manifest.version >= 2) return result
       const existing = new Set(state.skills.map((skill) => skill.id))
       for (const id of manifest.skillIds) {
         if (!existing.has(id)) result.set(id, 'missing')
@@ -168,20 +251,41 @@ export function SkillPackPage() {
       return result
     }
     const expected = new Map(Object.entries(manifest.skillFingerprints ?? {}))
+    const executable = expectedExecutableFingerprints(packImport)
     for (const member of reviewed) {
-      if (member.missing) result.set(member.skillId, 'missing')
-      else if (!member.fingerprint) result.set(member.skillId, 'unavailable')
+      const expectedExecutable = executable.get(member.skillId)
+      if (member.occupiedBy) result.set(member.skillId, 'occupied')
+      else if (member.missing) result.set(member.skillId, 'missing')
+      else if (!member.fingerprint || (expectedExecutable && !member.executableFingerprint)) result.set(member.skillId, 'unavailable')
       else if (!expected.has(member.skillId)) result.set(member.skillId, 'unrecorded')
-      else result.set(member.skillId, expected.get(member.skillId) === member.fingerprint ? 'match' : 'different')
+      else if (expected.get(member.skillId) !== member.fingerprint) result.set(member.skillId, 'different')
+      else if (expectedExecutable && expectedExecutable !== member.executableFingerprint) result.set(member.skillId, 'differentPermissions')
+      else result.set(member.skillId, 'match')
     }
     return result
   }, [packImport, state.skills])
   const importStatuses = [...packMemberStatuses.values()]
   const hasMissingPackSkills = importStatuses.includes('missing')
+  const hasOccupiedPackSkills = importStatuses.includes('occupied')
   const hasUnavailablePackSkills = importStatuses.includes('unavailable')
-  const needsLocalCopyConfirmation = importStatuses.includes('different') || importStatuses.includes('unrecorded')
-  const packImportBlocked = hasMissingPackSkills || hasUnavailablePackSkills
+  const hasPermissionDifferences = importStatuses.includes('differentPermissions')
+  const needsLocalCopyConfirmation = importStatuses.includes('different') || importStatuses.includes('unrecorded') || hasPermissionDifferences
+  const packImportNeedsReview = Boolean(packImport && packImport.manifest.version >= 2 && !packImport.reviewed)
+  const packImportBlocked = packImportNeedsReview || hasMissingPackSkills || hasOccupiedPackSkills || hasUnavailablePackSkills
     || (needsLocalCopyConfirmation && !packImport?.acceptLocalCopies)
+  const pinnedSources = new Map(Object.entries(packImport?.manifest.skillSources ?? {}))
+  const occupiedBy = new Map(packImport?.reviewed?.map((member) => [member.skillId, member.occupiedBy]))
+  const restorableMembers = packImport?.manifest.skillIds.filter((id) => packImport.archive || pinnedSources.has(id)) ?? []
+  const restorableIds = restorableMembers.filter((id) => packMemberStatuses.get(id) === 'missing')
+  const conflictingMembers = new Set(restorableMembers.filter((id) => {
+    const status = packMemberStatuses.get(id)
+    return status === 'different' || status === 'differentPermissions' || status === 'unavailable' || status === 'occupied'
+  }))
+  const packMemberIds = packImport?.manifest.skillIds
+  const occupiedSkillIds = useMemo(() => new Set([
+    ...(packMemberIds ?? []),
+    ...state.skills.map((skill) => skill.id),
+  ].map((id) => id.toLowerCase())), [packMemberIds, state.skills])
   const packMemberships = useSkillPackMemberships(state.packs, detail)
   const missingCount = detail?.members.filter((member) => member.missing).length || 0
   const totalMembers = state.packs.reduce((sum, pack) => sum + pack.memberCount, 0)
@@ -190,13 +294,31 @@ export function SkillPackPage() {
   const syncIssueCount = state.packs.reduce((sum, pack) => sum + (pack.pendingSyncCount || 0) + (pack.failedSyncCount || 0), 0)
   const issueCount = unhealthyPacks + missingCount + syncIssueCount
 
+  const setSyncNotice = (message: string | null, packId?: string) =>
+    setNotice(message === null ? null : { revision: runtimeRevision, packId, message })
+
   const startCreate = () => {
     state.selectPack(null)
-    setBuilderMode('create')
+    setBuilder({ mode: 'create', runtime: useRuntimeEnvironmentStore.getState() })
   }
 
-  const startEdit = () => setBuilderMode('edit')
-  const startDuplicate = () => setBuilderMode('duplicate')
+  const startEdit = () => setBuilder({ mode: 'edit', runtime: useRuntimeEnvironmentStore.getState() })
+  const startDuplicate = () => setBuilder({ mode: 'duplicate', runtime: useRuntimeEnvironmentStore.getState() })
+
+  const preparePackReview = async (
+    manifest: SkillPackManifest,
+    runtime: PackRuntime,
+    origin: Pick<PackImport, 'sourceUrl' | 'archive'> = {},
+  ) => {
+    if (!isPackRuntimeCurrent(runtime)) return
+    const reviewed = manifest.version >= 2
+      ? await getPackReview(manifest, runtime, origin.archive)
+      : null
+    if (!reviewed) await state.loadOverview(true)
+    if (isPackRuntimeCurrent(runtime)) {
+      setPackImport({ manifest, ...origin, runtime, reviewed, acceptLocalCopies: false, restoreErrors: new Map(), restoredFrom: new Map() })
+    }
+  }
 
   const reviewPackManifest = async () => {
     const runtime = useRuntimeEnvironmentStore.getState()
@@ -206,19 +328,47 @@ export function SkillPackPage() {
     setSyncNotice(null)
     setPackImportError(null)
     try {
-      const path = await open({ filters: [{ name: 'JSON', extensions: ['json'] }] })
+      const local = runtime.selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID
+      const path = await open({ filters: local
+        ? [{ name: 'Skill Pack', extensions: ['json', 'zip'] }]
+        : [{ name: 'JSON', extensions: ['json'] }],
+      })
       if (typeof path !== 'string' || !isPackRuntimeCurrent(runtime)) return
-      const manifest = await skillApiV2.readPackManifest(path)
-      if (!isPackRuntimeCurrent(runtime)) return
-      const reviewed = manifest.version >= 2
-        ? await skillApiV2.getPackFingerprints(manifest.skillIds, runtime.selectedEnvironmentId)
-        : null
-      if (!reviewed) await state.loadOverview(true)
-      if (isPackRuntimeCurrent(runtime)) setPackImport({ manifest, runtime, reviewed, acceptLocalCopies: false })
+      if (local && path.toLowerCase().endsWith('.zip')) {
+        const { manifest, revision, executableFingerprints } = await skillApiV2.readPackArchive(path)
+        await preparePackReview(manifest, runtime, { archive: { path, revision, executableFingerprints } })
+      } else {
+        const manifest = await skillApiV2.readPackManifest(path)
+        await preparePackReview(manifest, runtime)
+      }
     } catch (error) {
       if (isPackRuntimeCurrent(runtime)) state.setError(String(error))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const startPackLinkReview = () => {
+    const runtime = useRuntimeEnvironmentStore.getState()
+    if (packImportBusy || !isPackRuntimeCurrent(runtime)) return
+    state.setError(null)
+    setSyncNotice(null)
+    setPackImportError(null)
+    setPackLink({ runtime, url: '', loading: false, error: null })
+  }
+
+  const reviewPackLink = async () => {
+    if (!packLink || packLink.loading || !isPackRuntimeCurrent(packLink.runtime)) return
+    const { runtime } = packLink
+    const url = packLink.url.trim()
+    if (!url) return
+    setPackLink({ ...packLink, loading: true, error: null })
+    try {
+      const { manifest, sourceUrl } = await skillApiV2.readPackManifestLink(url)
+      await preparePackReview(manifest, runtime, { sourceUrl })
+      if (isPackRuntimeCurrent(runtime)) setPackLink(null)
+    } catch (error) {
+      if (isPackRuntimeCurrent(runtime)) setPackLink({ ...packLink, loading: false, error: String(error) })
     }
   }
 
@@ -232,8 +382,8 @@ export function SkillPackPage() {
     setBusy(true)
     setPackImportError(null)
     try {
-      const reviewed = await skillApiV2.getPackFingerprints(manifest.skillIds, runtime.selectedEnvironmentId)
-      if (isPackRuntimeCurrent(runtime)) setPackImport({ manifest, runtime, reviewed, acceptLocalCopies: false })
+      const reviewed = await getPackReview(manifest, runtime, packImport.archive)
+      if (isPackRuntimeCurrent(runtime)) setPackImport({ ...packImport, reviewed, acceptLocalCopies: false })
     } catch (error) {
       if (isPackRuntimeCurrent(runtime)) setPackImportError(String(error))
     } finally {
@@ -241,32 +391,81 @@ export function SkillPackPage() {
     }
   }
 
-  const restorePackMember = async (skillId: string) => {
-    if (packImportBusy || !packImport || !packImport.manifest.skillSources?.[skillId]
-      || packMemberStatuses.get(skillId) !== 'missing') return
-    const { manifest, runtime } = packImport
-    if (!isPackRuntimeCurrent(runtime)) return
-    const operation = { runtime, skillId }
-    setRestoringMember(operation)
+  const startPackCopy = (skillId: string) => {
+    if (packImportBusy || !packImport || !conflictingMembers.has(skillId)) return
+    const base = `${skillId}-restored`
+    let destinationId = base
+    for (let suffix = 2; occupiedSkillIds.has(destinationId.toLowerCase()); suffix += 1) {
+      destinationId = `${base}-${suffix}`
+    }
+    setPackImport({ ...packImport, acceptLocalCopies: false, copyDraft: { skillId, destinationId } })
+  }
+
+  const restorePackMembers = async (requestedIds: string[], copyId?: string) => {
+    if (packImportBusy || !packImport?.reviewed) return
+    const { manifest, runtime, archive } = packImport
+    if (!isPackRuntimeCurrent(runtime) || restoreRuntime.current?.selectionRevision === runtime.selectionRevision) return
+    if (copyId && (requestedIds.length !== 1 || occupiedSkillIds.has(copyId.toLowerCase()))) return
+    const eligible = copyId ? conflictingMembers : new Set(restorableIds)
+    const skillIds = requestedIds.filter((id) => eligible.has(id))
+    if (!skillIds.length) return
+    restoreRuntime.current = runtime
     setPackImportError(null)
+    const restoreErrors = new Map(packImport.restoreErrors)
+    let nextImport = packImport
     try {
-      await skillApiV2.restorePackMember(manifest, skillId, runtime.selectedEnvironmentId)
+      const originalId = (id: string) => packImport.restoredFrom.get(id) ?? id
+      let archiveErrors: Map<string, string> | undefined
+      if (archive) {
+        setRestoringMember({ runtime, skillId: skillIds[0] })
+        const errors = await skillApiV2.restoreArchivedPackMembers(archive.path, archive.revision, skillIds.map((id) => ({
+          skillId: originalId(id),
+          destinationId: copyId ?? id,
+        })))
+        archiveErrors = new Map(Object.entries(errors))
+      }
+      for (const skillId of skillIds) {
+        if (!isPackRuntimeCurrent(runtime)) return
+        setRestoringMember({ runtime, skillId })
+        try {
+          const restoreManifest = copyId ? replacePackMemberId(manifest, skillId, copyId) : manifest
+          if (archiveErrors) {
+            const error = archiveErrors.get(originalId(skillId))
+            if (error !== undefined) throw error
+          } else {
+            await skillApiV2.restorePackMember(restoreManifest, copyId ?? skillId, runtime.selectedEnvironmentId)
+          }
+          restoreErrors.delete(skillId)
+          if (copyId) {
+            const restoredFrom = new Map(packImport.restoredFrom)
+            restoredFrom.set(copyId, restoredFrom.get(skillId) ?? skillId)
+            restoredFrom.delete(skillId)
+            nextImport = { ...packImport, manifest: restoreManifest, restoredFrom, copyDraft: undefined }
+          }
+        } catch (error) {
+          restoreErrors.set(skillId, String(error))
+        }
+      }
       if (!isPackRuntimeCurrent(runtime)) return
-      const reviewed = await skillApiV2.getPackFingerprints(manifest.skillIds, runtime.selectedEnvironmentId)
+      const reviewed = await getPackReview(nextImport.manifest, runtime, archive)
       if (isPackRuntimeCurrent(runtime)) {
-        setPackImport({ manifest, runtime, reviewed, acceptLocalCopies: false })
+        setPackImport({ ...nextImport, reviewed, restoreErrors, acceptLocalCopies: false })
         await state.loadOverview(true)
       }
     } catch (error) {
-      if (isPackRuntimeCurrent(runtime)) setPackImportError(String(error))
+      if (isPackRuntimeCurrent(runtime)) {
+        setPackImport({ ...nextImport, reviewed: null, restoreErrors, acceptLocalCopies: false })
+        setPackImportError(String(error))
+      }
     } finally {
-      setRestoringMember((current) => current === operation ? null : current)
+      if (restoreRuntime.current === runtime) restoreRuntime.current = null
+      setRestoringMember((current) => current?.runtime === runtime ? null : current)
     }
   }
 
   const importPackManifest = async () => {
     if (packImportBusy || !packImport || packImportBlocked) return
-    const { manifest, runtime, reviewed, acceptLocalCopies } = packImport
+    const { manifest, runtime, reviewed, acceptLocalCopies, archive } = packImport
     if (!isPackRuntimeCurrent(runtime)) {
       setPackImport(null)
       return
@@ -275,20 +474,28 @@ export function SkillPackPage() {
     setPackImportError(null)
     try {
       const pack = reviewed
-        ? await skillApiV2.importReviewedPack(manifest, reviewed, acceptLocalCopies, runtime.selectedEnvironmentId)
+        ? archive
+          ? await skillApiV2.importReviewedArchivePack(
+              manifest, reviewed, acceptLocalCopies, Object.fromEntries(expectedExecutableFingerprints(packImport)),
+            )
+          : await skillApiV2.importReviewedPack(manifest, reviewed, acceptLocalCopies, runtime.selectedEnvironmentId)
         : await skillApiV2.upsertPack({
             id: '',
             name: manifest.name,
             description: manifest.description,
             tags: manifest.tags,
             skillIds: manifest.skillIds,
-          }, { deferSync: true })
+          }, { deferSync: true, environmentId: runtime.selectedEnvironmentId })
       if (!isPackRuntimeCurrent(runtime)) return
       setPackImport(null)
       setPackQuery('')
       useSkillStoreV2.setState({ selectedPackId: pack.id, selectedPackDetail: pack })
       setSyncNotice(t('skills.packManifest.imported', { name: pack.name }))
       await state.loadOverview(true)
+      if (chooseAgentsAfterImport && isPackRuntimeCurrent(runtime)
+        && useSkillStoreV2.getState().selectedPackId === pack.id) {
+        setApplyDraft({ pack, runtime, suggestedAgentIds: importAgentIds })
+      }
     } catch (error) {
       if (isPackRuntimeCurrent(runtime)) setPackImportError(String(error))
     } finally {
@@ -296,19 +503,42 @@ export function SkillPackPage() {
     }
   }
 
-  const exportPackManifest = async (pack: SkillPackDetail, includeSources = false) => {
+  const exportPackManifest = async (pack: SkillPackDetail, mode: PackExportMode) => {
     const runtime = useRuntimeEnvironmentStore.getState()
     if (busy || !isPackRuntimeCurrent(runtime)) return
+    const archive = mode === 'archive'
+    if (archive && runtime.selectedEnvironmentId !== LOCAL_RUNTIME_ENVIRONMENT_ID) return
+    const includeSources = mode === 'sources' || mode === 'migration'
+    const appliedAgentIds = new Set(pack.appliedAgents.map((agent) => agent.agentId))
+    const suggestedAgentIds = mode === 'migration' || archive
+      ? state.agents.filter((agent) => agent.isCustom === false
+          && agent.id !== SHARED_SKILLS_AGENT_ID && appliedAgentIds.has(agent.id)).map((agent) => agent.id)
+      : []
     setBusy(true)
     state.setError(null)
     setSyncNotice(null)
     try {
       const path = await save({
-        defaultPath: 'skill-pack.agentbro-pack.json',
-        filters: [{ name: 'JSON', extensions: ['json'] }],
+        defaultPath: archive ? 'skill-pack.agentbro-pack.zip' : 'skill-pack.agentbro-pack.json',
+        filters: archive ? [{ name: 'ZIP', extensions: ['zip'] }] : [{ name: 'JSON', extensions: ['json'] }],
       })
       if (!path || !isPackRuntimeCurrent(runtime)) return
       const skillIds = pack.members.map((member) => member.skillId)
+      const manifest: SkillPackManifest = {
+        format: 'agentbro-skill-pack',
+        version: suggestedAgentIds.length ? 4 : 2,
+        name: pack.name,
+        description: pack.description,
+        tags: pack.tags,
+        skillIds,
+        ...(suggestedAgentIds.length ? { suggestedAgentIds } : {}),
+      }
+      if (archive) {
+        await skillApiV2.writePackArchive(path, manifest)
+        if (isPackRuntimeCurrent(runtime)) setSyncNotice(t('skills.packManifest.exportedArchive'))
+        return
+      }
+      if (includeSources) setSyncNotice(t('skills.packManifest.verifyingSources'))
       const fingerprints = includeSources
         ? await skillApiV2.getPackFingerprints(skillIds, runtime.selectedEnvironmentId, true)
         : await skillApiV2.getPackFingerprints(skillIds, runtime.selectedEnvironmentId)
@@ -316,83 +546,133 @@ export function SkillPackPage() {
       const sources = includeSources ? Object.fromEntries(fingerprints.flatMap(({ skillId, source }) =>
         source ? [[skillId, source]] : [],
       )) : {}
-      const hasSources = Object.keys(sources).length > 0
+      const sourceCount = Object.keys(sources).length
       await skillApiV2.writePackManifest(path, {
-        format: 'agentbro-skill-pack',
-        version: hasSources ? 3 : 2,
-        name: pack.name,
-        description: pack.description,
-        tags: pack.tags,
-        skillIds,
+        ...manifest,
+        version: suggestedAgentIds.length ? 4 : sourceCount ? 3 : 2,
         skillFingerprints: Object.fromEntries(fingerprints.flatMap(({ skillId, fingerprint }) =>
           fingerprint ? [[skillId, fingerprint]] : [],
         )),
-        ...(hasSources ? { skillSources: sources } : {}),
+        ...(sourceCount ? { skillSources: sources } : {}),
       })
       if (isPackRuntimeCurrent(runtime)) {
-        setSyncNotice(t(includeSources && !hasSources ? 'skills.packManifest.exportedWithoutSources' : 'skills.packManifest.exported'))
+        if (includeSources) {
+          setSyncNotice(sourceCount
+            ? t('skills.packManifest.exportedWithVerifiedSources', { verifiedCount: sourceCount, totalCount: skillIds.length })
+            : t('skills.packManifest.exportedWithoutSources'))
+        } else {
+          setSyncNotice(t('skills.packManifest.exported'))
+        }
       }
     } catch (error) {
-      if (isPackRuntimeCurrent(runtime)) state.setError(String(error))
+      if (isPackRuntimeCurrent(runtime)) {
+        setSyncNotice(null)
+        state.setError(String(error))
+      }
     } finally {
       setBusy(false)
     }
   }
 
-  const openDelete = async (packId: string) => {
-    setBusy(true)
+  const refreshSelectedPack = async (packId: string, runtime: PackRuntime) => {
+    if (!isPackRuntimeCurrent(runtime)) return
+    await state.loadOverview(true)
+    if (isPackRuntimeCurrent(runtime) && useSkillStoreV2.getState().selectedPackId === packId) {
+      await state.selectPack(packId)
+    }
+  }
+
+  const reviewPackRemoval = async (packId: string, load: (environmentId: string) => Promise<PackRemoval>) => {
+    const runtime = useRuntimeEnvironmentStore.getState()
+    if (busy || !isPackRuntimeCurrent(runtime)) return
+    const operation = { runtime }
+    const isReviewCurrent = () => isPackRuntimeCurrent(runtime) && useSkillStoreV2.getState().selectedPackId === packId
+    setRemovalOperation(operation)
     try {
-      setDeletePreview(await skillApiV2.previewDeletePack(packId))
-    } catch (e) {
-      state.setError(String(e))
+      const removal = await load(runtime.selectedEnvironmentId)
+      if (isReviewCurrent()) setRemovalReview({ ...removal, runtime })
+    } catch (error) {
+      if (isReviewCurrent()) state.setError(String(error))
     } finally {
-      setBusy(false)
+      setRemovalOperation((current) => current === operation ? null : current)
     }
   }
 
-  const openRemoveSkill = async (packId: string, skillId: string) => {
-    setBusy(true)
+  const executePackRemoval = async (review: PackRemovalReview, alsoRemoveTargets = false) => {
+    const { runtime } = review
+    const { packId } = review.preview
+    const environmentId = runtime.selectedEnvironmentId
+    const isSelected = () => useSkillStoreV2.getState().selectedPackId === packId
+    if (busy || !isPackRuntimeCurrent(runtime) || !isSelected()) return
+    const operation = { runtime }
+    setRemovalOperation(operation)
     try {
-      setRemoveSkillPreview(await skillApiV2.previewRemoveSkillFromPack(packId, skillId))
-    } catch (e) {
-      state.setError(String(e))
+      switch (review.kind) {
+        case 'delete':
+          await skillApiV2.deletePack(packId, environmentId)
+          break
+        case 'member':
+          await skillApiV2.removeSkillFromPack(packId, review.preview.skillId, alsoRemoveTargets, environmentId, review.preview)
+          break
+        case 'revoke':
+          await skillApiV2.removePackFromAgent(packId, review.preview.agentId, environmentId, review.preview)
+          break
+      }
+      if (!isPackRuntimeCurrent(runtime)) return
+      setRemovalReview((current) => current === review ? null : current)
+      if (review.kind === 'delete') {
+        await state.loadOverview(true)
+        if (isPackRuntimeCurrent(runtime) && isSelected()) await state.selectPack(null)
+        return
+      }
+      await refreshSelectedPack(packId, runtime)
+      if (review.kind === 'revoke' && isPackRuntimeCurrent(runtime)
+        && useSkillStoreV2.getState().selectedAgentId === review.preview.agentId) {
+        await state.loadAgentDetail(review.preview.agentId, true)
+      }
+    } catch (error) {
+      if (isPackRuntimeCurrent(runtime) && isSelected()) state.setError(String(error))
     } finally {
-      setBusy(false)
+      setRemovalOperation((current) => current === operation ? null : current)
     }
   }
 
-  const openRevoke = async (packId: string, agentId: string) => {
-    setBusy(true)
-    try {
-      setRevokePreview(await skillApiV2.previewRemovePackFromAgent(packId, agentId))
-    } catch (e) {
-      state.setError(String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const syncPack = async (packId: string, agentIds: string[] = [], options: SyncPackOptions = {}) => {
+  const syncPack = async (
+    packId: string,
+    agentIds: string[] = [],
+    options: SyncPackOptions = {},
+    runtime: PackRuntime = useRuntimeEnvironmentStore.getState(),
+  ) => {
+    if (!isPackRuntimeCurrent(runtime)) return
+    const request = { runtime }
+    const revision = ++syncRequest.current
+    const isLatest = () => revision === syncRequest.current && isPackRuntimeCurrent(runtime)
+    const isSelected = () => useSkillStoreV2.getState().selectedPackId === packId
     if (options.background) {
-      setSyncNotice(`“${options.packName || '技能包'}”已保存，正在后台同步到 Agent…`)
+      setSyncNotice(`“${options.packName || '技能包'}”已保存，正在后台同步到 Agent…`, packId)
     } else {
-      setBusy(true)
+      setForegroundSync(request)
       setSyncNotice(null)
     }
     try {
-      const result = await skillApiV2.syncPackToAgents(packId, agentIds)
+      const result = await skillApiV2.syncPackToAgents(packId, agentIds, runtime.selectedEnvironmentId)
+      if (!isLatest()) {
+        await refreshSelectedPack(packId, runtime)
+        return
+      }
       const failedAgents = result.agents.filter((agent) => agent.status === 'failed')
-      if (failedAgents.length > 0) {
+      if (failedAgents.length > 0 && isSelected()) {
         const targetAgents = failedAgents.map((agent) => agent.agentId)
         const requestedMode = state.settings?.defaultDistributeMode || 'link'
-        const preview = await skillApiV2.previewApplyPack(packId, targetAgents, requestedMode)
-        if (preview.blockers.length > 0) {
-          const currentPack = useSkillStoreV2.getState().selectedPackDetail
-          const pack = currentPack?.id === packId ? currentPack : await skillApiV2.getPackDetail(packId)
-          setSyncConflict({ pack, targetAgents, requestedMode, preview })
-          setSyncNotice('同步遇到需要处理的冲突，请选择处理方式。')
-          await state.loadOverview(true)
-          await state.selectPack(packId)
+        const preview = await skillApiV2.previewApplyPack(packId, targetAgents, requestedMode, runtime.selectedEnvironmentId)
+        if (!isLatest()) {
+          await refreshSelectedPack(packId, runtime)
+          return
+        }
+        if (preview.blockers.length > 0 && isSelected()) {
+          setSyncConflict({ packId, runtime, targetAgents, requestedMode, preview })
+          setSyncNotice('同步遇到需要处理的冲突，请选择处理方式。', packId)
+          await refreshSelectedPack(packId, runtime)
           return
         }
       }
@@ -402,14 +682,15 @@ export function SkillPackPage() {
           : options.background
             ? `“${options.packName || '技能包'}”已保存，并同步到 ${result.agents.length} 个 Agent。`
           : t('skills.packSyncDoneNotice', { count: result.agents.length, defaultValue: '已同步 {{count}} 个 Agent。' }),
+        packId,
       )
-      await state.loadOverview(true)
-      await state.selectPack(packId)
+      await refreshSelectedPack(packId, runtime)
     } catch (e) {
-      state.setError(String(e))
-      if (options.background) setSyncNotice(`“${options.packName || '技能包'}”已保存，但后台同步失败。`)
+      if (!isLatest()) return
+      if (isSelected()) state.setError(String(e))
+      if (options.background) setSyncNotice(`“${options.packName || '技能包'}”已保存，但后台同步失败。`, packId)
     } finally {
-      if (!options.background) setBusy(false)
+      if (!options.background) setForegroundSync((current) => current === request ? null : current)
     }
   }
 
@@ -432,6 +713,9 @@ export function SkillPackPage() {
           <button className="sm2__btn sm2__btn--primary" onClick={startCreate}>＋ 新建技能包</button>
           <button className="sm2__btn" disabled={busy || state.loading} onClick={reviewPackManifest}>
             {t('skills.packManifest.import')}
+          </button>
+          <button className="sm2__btn" disabled={busy || state.loading} onClick={startPackLinkReview}>
+            {t('skills.packManifest.importFromLink')}
           </button>
           <button className="sm2__btn" onClick={() => state.loadOverview(true)} disabled={state.loading || busy}>
             {state.loading ? '刷新中…' : '刷新'}
@@ -474,7 +758,10 @@ export function SkillPackPage() {
                   pack={pack}
                   active={state.selectedPackId === pack.id && !builderMode}
                   onClick={() => {
-                    setBuilderMode(null)
+                    setBuilder(null)
+                    setApplyDraft(null)
+                    setSyncConflict(null)
+                    setRemovalReview(null)
                     state.selectPack(pack.id)
                   }}
                 />
@@ -491,14 +778,26 @@ export function SkillPackPage() {
               key={detail.id}
               detail={detail}
               busy={busy}
-              onApply={() => setApplyFor(detail)}
+              canExportArchive={state.runtimeEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID}
+              onApply={() => {
+                const runtime = useRuntimeEnvironmentStore.getState()
+                if (isPackRuntimeCurrent(runtime) && runtime.selectionRevision === runtimeRevision) {
+                  setApplyDraft({ pack: detail, runtime, suggestedAgentIds: [] })
+                }
+              }}
               onEdit={startEdit}
-              onExport={(withSources) => exportPackManifest(detail, withSources)}
+              onExport={(mode) => exportPackManifest(detail, mode)}
               onDuplicate={startDuplicate}
-              onDelete={() => openDelete(detail.id)}
-              onRemoveSkill={(skillId) => openRemoveSkill(detail.id, skillId)}
+              onDelete={() => reviewPackRemoval(detail.id, async (environmentId) => ({
+                kind: 'delete', preview: await skillApiV2.previewDeletePack(detail.id, environmentId),
+              }))}
+              onRemoveSkill={(skillId) => reviewPackRemoval(detail.id, async (environmentId) => ({
+                kind: 'member', preview: await skillApiV2.previewRemoveSkillFromPack(detail.id, skillId, environmentId),
+              }))}
               onOpenSkill={setDetailSkillId}
-              onRevoke={(agentId) => openRevoke(detail.id, agentId)}
+              onRevoke={(agentId) => reviewPackRemoval(detail.id, async (environmentId) => ({
+                kind: 'revoke', preview: await skillApiV2.previewRemovePackFromAgent(detail.id, agentId, environmentId),
+              }))}
               onSync={(agentIds) => syncPack(detail.id, agentIds)}
               membershipsBySkillId={packMemberships.membershipsBySkillId}
               membershipsLoading={packMemberships.loading}
@@ -513,10 +812,41 @@ export function SkillPackPage() {
         onClose={() => setDetailSkillId(null)}
       />
 
+      {packLink && (
+        <PreviewDialog
+          title={t('skills.packManifest.importFromLink')}
+          confirmLabel={t('skills.packManifest.reviewLink')}
+          cancelLabel={t('settings.cancel')}
+          busyLabel={t('skills.packManifest.readingLink')}
+          busy={packLink.loading}
+          disabled={!packLink.url.trim()}
+          onConfirm={reviewPackLink}
+          onCancel={() => setPackLink(null)}
+        >
+          <p id="sm2-pack-link-hint">{t('skills.packManifest.linkHint')}</p>
+          <div className="sm2__field">
+            <label htmlFor="sm2-pack-link">{t('skills.packManifest.link')}</label>
+            <input
+              id="sm2-pack-link"
+              type="url"
+              aria-describedby="sm2-pack-link-hint"
+              autoFocus
+              value={packLink.url}
+              disabled={packLink.loading}
+              onChange={(event) => setPackLink({ ...packLink, url: event.target.value, error: null })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) void reviewPackLink()
+              }}
+            />
+          </div>
+          {packLink.error && <div className="sm2__error" role="alert">{packLink.error}</div>}
+        </PreviewDialog>
+      )}
+
       {packImport && (
         <PreviewDialog
           title={t('skills.packManifest.import')}
-          confirmLabel={t('skills.packManifest.create')}
+          confirmLabel={t(chooseAgentsAfterImport ? 'skills.packManifest.createAndChooseAgents' : 'skills.packManifest.create')}
           cancelLabel={t('settings.cancel')}
           busyLabel={t(activeRestore ? 'skills.packManifest.restoring' : 'skills.packManifest.creating')}
           busy={packImportBusy}
@@ -525,38 +855,93 @@ export function SkillPackPage() {
           onCancel={() => { if (!packImportBusy) setPackImport(null) }}
         >
           <h4>{packImport.manifest.name}</h4>
+          {packImport.sourceUrl && (
+            <p className="sm2__pack-manifest-url">{t('skills.packManifest.linkSource')} <code>{packImport.sourceUrl}</code></p>
+          )}
           {packImport.manifest.description && <p>{packImport.manifest.description}</p>}
           {packImport.manifest.tags.length > 0 && <p>{packImport.manifest.tags.join(', ')}</p>}
-          <p>{t(packImport.manifest.version >= 3 ? 'skills.packManifest.pinnedReview' : 'skills.packManifest.review')}</p>
-          {hasMissingPackSkills && <div className="sm2__notice sm2__notice--warn">{t('skills.packManifest.missingHelp')}</div>}
+          <p>{t(packImport.archive ? 'skills.packManifest.archiveReview'
+            : Object.keys(packImport.manifest.skillSources ?? {}).length
+              ? 'skills.packManifest.pinnedReview' : 'skills.packManifest.review')}</p>
+          {importAgentIds.length > 0 && (
+            <p>{t('skills.packManifest.suggestedAgents', {
+              agents: suggestedAgentNames(importAgentIds, state.agents),
+            })}</p>
+          )}
+          {hasMissingPackSkills && !packImport.archive && <div className="sm2__notice sm2__notice--warn">{t('skills.packManifest.missingHelp')}</div>}
           {hasUnavailablePackSkills && <div className="sm2__notice sm2__notice--warn">{t('skills.packManifest.unavailableHelp')}</div>}
+          {restorableIds.length > 1 && (
+            <button className="sm2__btn" type="button" disabled={packImportBusy} onClick={() => void restorePackMembers(restorableIds)}>
+              {t('skills.packManifest.restoreMissing', { count: restorableIds.length })}
+            </button>
+          )}
           {packImport.manifest.skillIds.length ? (
             <ul className="sm2__pack-manifest-members">
               {packImport.manifest.skillIds.map((id) => {
                 const status = packMemberStatuses.get(id)
-                const source = status === 'missing' ? packImport.manifest.skillSources?.[id] : undefined
+                const canRestoreCopy = conflictingMembers.has(id)
+                const source = packImport.archive || status === 'missing' || canRestoreCopy ? pinnedSources.get(id) : undefined
+                const archived = packImport.archive && (status === 'missing' || canRestoreCopy)
+                const copyDraft = canRestoreCopy && packImport.copyDraft?.skillId === id ? packImport.copyDraft : undefined
+                const copyId = copyDraft?.destinationId.trim() ?? ''
+                const copyIdTaken = occupiedSkillIds.has(copyId.toLowerCase())
+                const originalId = packImport.restoredFrom.get(id)
+                const restoreError = status === 'match' ? undefined : packImport.restoreErrors.get(id)
                 return (
                   <li key={id} className="sm2__change">
                     <code>{id}</code>
+                    {originalId && <span className="sm2__muted">{t('skills.packManifest.restoredFrom', { name: originalId })}</span>}
                     {status && (
                       <span className={status === 'match' ? 'sm2__tag' : 'sm2__tag sm2__tag--warn'}>
-                        {t(`skills.packManifest.${status}`)}
+                        {status === 'occupied'
+                          ? t('skills.packManifest.occupiedBy', { id: occupiedBy.get(id) })
+                          : t(`skills.packManifest.${status}`)}
                       </span>
                     )}
-                    {source && (
+                    {(source || archived) && (
                       <div className="sm2__pack-manifest-source">
-                        <code title={source.commit}>{source.repository}@{source.commit.slice(0, 12)} · {source.skillPath}</code>
-                        <button
-                          className="sm2__btn"
-                          type="button"
-                          aria-label={t('skills.packManifest.restoreMember', { name: id })}
-                          disabled={packImportBusy}
-                          onClick={() => void restorePackMember(id)}
-                        >
-                          {t(activeRestore?.skillId === id ? 'skills.packManifest.restoring' : 'skills.packManifest.restore')}
-                        </button>
+                        {archived && <span>{t('skills.packManifest.archiveMember')}</span>}
+                        {source && (
+                          <>
+                            {packImport.archive && <span>{t('skills.packManifest.archiveRecordedSource')}</span>}
+                            <code title={source.commit}>{source.repository}@{source.commit.slice(0, 12)} · {source.skillPath}</code>
+                          </>
+                        )}
+                        {status === 'missing' && (
+                          <button className="sm2__btn" type="button" aria-label={t('skills.packManifest.restoreMember', { name: id })}
+                            disabled={packImportBusy} onClick={() => void restorePackMembers([id])}>
+                            {t(activeRestore?.skillId === id ? 'skills.packManifest.restoring' : 'skills.packManifest.restore')}
+                          </button>
+                        )}
+                        {canRestoreCopy && !copyDraft && (
+                          <button className="sm2__btn" type="button" aria-label={t('skills.packManifest.restoreCopyOf', { name: id })}
+                            disabled={packImportBusy} onClick={() => startPackCopy(id)}>
+                            {t('skills.packManifest.restoreAsCopy')}
+                          </button>
+                        )}
                       </div>
                     )}
+                    {copyDraft && (
+                      <div className="sm2__pack-manifest-copy">
+                        <label className="sm2__field">
+                          <span>{t('skills.packManifest.copyId')}</span>
+                          <input autoFocus value={copyDraft.destinationId} disabled={packImportBusy} aria-invalid={copyIdTaken || undefined}
+                            onChange={(event) => setPackImport({ ...packImport, copyDraft: { skillId: id, destinationId: event.target.value } })} />
+                        </label>
+                        <button className="sm2__btn" type="button" disabled={packImportBusy || !copyId || copyIdTaken}
+                          onClick={() => void restorePackMembers([id], copyId)}>
+                          {t(activeRestore?.skillId === id ? 'skills.packManifest.restoring' : 'skills.packManifest.restoreCopy')}
+                        </button>
+                        <button className="sm2__btn" type="button" disabled={packImportBusy}
+                          onClick={() => setPackImport({ ...packImport, copyDraft: undefined })}>
+                          {t('settings.cancel')}
+                        </button>
+                        {copyIdTaken && (
+                          <div className="sm2__error sm2__pack-manifest-member-error" role="alert">{t('skills.packManifest.copyIdInUse')}</div>
+                        )}
+                      </div>
+                    )}
+                    {restoreError && <div className="sm2__error sm2__pack-manifest-member-error" role="alert">{restoreError}</div>}
                   </li>
                 )
               })}
@@ -567,13 +952,13 @@ export function SkillPackPage() {
               <input
                 type="checkbox"
                 checked={packImport.acceptLocalCopies}
-                disabled={packImportBusy || hasMissingPackSkills || hasUnavailablePackSkills}
+                disabled={packImportBusy || hasMissingPackSkills || hasOccupiedPackSkills || hasUnavailablePackSkills}
                 onChange={(event) => setPackImport({ ...packImport, acceptLocalCopies: event.target.checked })}
               />
-              {t('skills.packManifest.useLocalCopies')}
+              {t(hasPermissionDifferences ? 'skills.packManifest.useLocalCopiesWithPermissions' : 'skills.packManifest.useLocalCopies')}
             </label>
           )}
-          {packImport.reviewed && (
+          {packImport.manifest.version >= 2 && (
             <button className="sm2__btn" type="button" disabled={packImportBusy} onClick={refreshPackComparison}>
               {t('skills.packManifest.recheck')}
             </button>
@@ -582,124 +967,79 @@ export function SkillPackPage() {
         </PreviewDialog>
       )}
 
-      {builderMode && (
+      {builder && (
         <PackBuilderDialog
-          mode={builderMode}
-          existing={builderMode === 'create' ? null : detail}
+          mode={builder.mode}
+          runtime={builder.runtime}
+          existing={builder.mode === 'create' ? null : detail}
           membershipsBySkillId={packMemberships.membershipsBySkillId}
           membershipsLoading={packMemberships.loading}
-          onCancel={() => setBuilderMode(null)}
+          onCancel={() => setBuilder(null)}
           onSaved={(saved, options) => {
-            setBuilderMode(null)
+            if (!isPackRuntimeCurrent(builder.runtime)) return
+            setBuilder((current) => current === builder ? null : current)
             useSkillStoreV2.setState({
               selectedPackId: saved.id,
               selectedPackDetail: saved,
             })
             if ((options.forceSync || state.settings?.autoSyncSkillPacks !== false) && packNeedsSync(saved)) {
-              void syncPack(saved.id, [], { background: true, packName: saved.name })
+              void syncPack(saved.id, [], { background: true, packName: saved.name }, builder.runtime)
               return
             }
-            setSyncNotice(`“${saved.name}”已保存。`)
-            void (async () => {
-              await state.loadOverview(true)
-              await state.selectPack(saved.id)
-            })()
+            setSyncNotice(`“${saved.name}”已保存。`, saved.id)
+            void refreshSelectedPack(saved.id, builder.runtime)
           }}
         />
       )}
 
-      {applyFor && (
+      {application && (
         <ApplyPackDialog
-          key={applyFor.id}
-          pack={applyFor}
+          key={application.pack.id}
+          pack={application.pack}
+          runtime={application.runtime}
+          suggestedAgentIds={application.suggestedAgentIds}
           agents={state.agents}
           defaultMode={state.settings?.defaultDistributeMode || 'link'}
-          onClose={() => setApplyFor(null)}
+          onClose={() => setApplyDraft((current) => current === application ? null : current)}
           onDone={async () => {
-            const packId = applyFor.id
-            const runtime = useRuntimeEnvironmentStore.getState()
-            setApplyFor(null)
-            await state.loadOverview(true)
-            if (isPackRuntimeCurrent(runtime)) await state.selectPack(packId)
+            setApplyDraft((current) => current === application ? null : current)
+            await refreshSelectedPack(application.pack.id, application.runtime)
           }}
         />
       )}
-      {deletePreview && (
+      {removalReview?.kind === 'delete' && (
         <DeletePackDialog
-          preview={deletePreview}
+          preview={removalReview.preview}
           busy={busy}
-          onClose={() => setDeletePreview(null)}
-          onDelete={async () => {
-            setBusy(true)
-            try {
-              await skillApiV2.deletePack(deletePreview.packId)
-              setDeletePreview(null)
-              await state.selectPack(null)
-              await state.loadOverview(true)
-            } catch (e) {
-              state.setError(String(e))
-            } finally {
-              setBusy(false)
-            }
-          }}
+          onClose={() => setRemovalReview(null)}
+          onDelete={() => executePackRemoval(removalReview)}
         />
       )}
-      {removeSkillPreview && (
+      {removalReview?.kind === 'member' && (
         <RemoveSkillFromPackDialog
-          preview={removeSkillPreview}
+          preview={removalReview.preview}
           busy={busy}
-          onClose={() => setRemoveSkillPreview(null)}
-          onExecute={async (alsoRemoveTargets) => {
-            setBusy(true)
-            try {
-              await skillApiV2.removeSkillFromPack(removeSkillPreview.packId, removeSkillPreview.skillId, alsoRemoveTargets)
-              const packId = removeSkillPreview.packId
-              setRemoveSkillPreview(null)
-              await state.selectPack(packId)
-              await state.loadOverview(true)
-            } catch (e) {
-              state.setError(String(e))
-            } finally {
-              setBusy(false)
-            }
-          }}
+          onClose={() => setRemovalReview(null)}
+          onExecute={(alsoRemoveTargets) => executePackRemoval(removalReview, alsoRemoveTargets)}
         />
       )}
-      {revokePreview && (
+      {removalReview?.kind === 'revoke' && (
         <RevokePackDialog
-          preview={revokePreview}
+          preview={removalReview.preview}
           busy={busy}
-          onClose={() => setRevokePreview(null)}
-          onExecute={async () => {
-            setBusy(true)
-            try {
-              await skillApiV2.removePackFromAgent(revokePreview.packId, revokePreview.agentId)
-              const packId = revokePreview.packId
-              const agentId = revokePreview.agentId
-              setRevokePreview(null)
-              await state.selectPack(packId)
-              await state.loadOverview(true)
-              if (useSkillStoreV2.getState().selectedAgentId === agentId) {
-                await state.loadAgentDetail(agentId, true)
-              }
-            } catch (e) {
-              state.setError(String(e))
-            } finally {
-              setBusy(false)
-            }
-          }}
+          onClose={() => setRemovalReview(null)}
+          onExecute={() => executePackRemoval(removalReview)}
         />
       )}
       {syncConflict && (
         <PackSyncConflictDialog
-          key={`${syncConflict.pack.id}:${syncConflict.targetAgents.join(',')}`}
+          key={`${syncConflict.packId}:${syncConflict.targetAgents.join(',')}`}
           conflict={syncConflict}
           onClose={() => setSyncConflict(null)}
           onDone={async () => {
-            const packId = syncConflict.pack.id
-            setSyncConflict(null)
-            await state.loadOverview(true)
-            await state.selectPack(packId)
+            setSyncConflict((current) => current === syncConflict ? null : current)
+            setSyncNotice(null)
+            await refreshSelectedPack(syncConflict.packId, syncConflict.runtime)
           }}
         />
       )}
@@ -709,6 +1049,7 @@ export function SkillPackPage() {
 
 function PackBuilderDialog({
   mode,
+  runtime,
   existing,
   membershipsBySkillId,
   membershipsLoading,
@@ -716,6 +1057,7 @@ function PackBuilderDialog({
   onSaved,
 }: {
   mode: BuilderMode
+  runtime: PackRuntime
   existing: SkillPackDetail | null
   membershipsBySkillId: SkillPackMembershipsBySkillId
   membershipsLoading: boolean
@@ -745,6 +1087,7 @@ function PackBuilderDialog({
       >
         <PackBuilderPanel
           mode={mode}
+          runtime={runtime}
           existing={existing}
           membershipsBySkillId={membershipsBySkillId}
           membershipsLoading={membershipsLoading}
@@ -824,6 +1167,7 @@ function PackLanding({ onCreate }: { onCreate: () => void }) {
 function PackDetail({
   detail,
   busy,
+  canExportArchive,
   membershipsBySkillId,
   membershipsLoading,
   onApply,
@@ -838,11 +1182,12 @@ function PackDetail({
 }: {
   detail: SkillPackDetail
   busy: boolean
+  canExportArchive: boolean
   membershipsBySkillId: SkillPackMembershipsBySkillId
   membershipsLoading: boolean
   onApply: () => void
   onEdit: () => void
-  onExport: (withSources: boolean) => void
+  onExport: (mode: PackExportMode) => void
   onDuplicate: () => void
   onDelete: () => void
   onRemoveSkill: (skillId: string) => void
@@ -895,8 +1240,12 @@ function PackDetail({
           <details className="sm2__pack-more">
             <summary aria-label="更多操作">•••</summary>
             <div role="menu">
-              <button role="menuitem" onClick={() => onExport(false)} disabled={busy}>{t('skills.packManifest.export')}</button>
-              <button role="menuitem" onClick={() => onExport(true)} disabled={busy}>{t('skills.packManifest.exportWithSources')}</button>
+              <button role="menuitem" onClick={() => onExport('definition')} disabled={busy}>{t('skills.packManifest.export')}</button>
+              <button role="menuitem" onClick={() => onExport('sources')} disabled={busy}>{t('skills.packManifest.exportWithSources')}</button>
+              <button role="menuitem" onClick={() => onExport('migration')} disabled={busy}>{t('skills.packManifest.exportForMigration')}</button>
+              {canExportArchive && (
+                <button role="menuitem" onClick={() => onExport('archive')} disabled={busy || missing.length > 0}>{t('skills.packManifest.exportArchive')}</button>
+              )}
               {!isDefault && (
                 <>
                   <button role="menuitem" onClick={onDuplicate} disabled={busy}>复制技能包</button>
@@ -1080,6 +1429,7 @@ function packSyncStatusLabel(status: string) {
 
 function PackBuilderPanel({
   mode,
+  runtime,
   existing,
   membershipsBySkillId,
   membershipsLoading,
@@ -1087,6 +1437,7 @@ function PackBuilderPanel({
   onSaved,
 }: {
   mode: BuilderMode
+  runtime: PackRuntime
   existing: SkillPackDetail | null
   membershipsBySkillId: SkillPackMembershipsBySkillId
   membershipsLoading: boolean
@@ -1155,6 +1506,7 @@ function PackBuilderPanel({
   }
 
   const save = async () => {
+    if (!isPackRuntimeCurrent(runtime)) return
     if (!name.trim()) {
       setError('技能包名称必填。')
       return
@@ -1168,13 +1520,13 @@ function PackBuilderPanel({
         {
           id: mode === 'edit' ? existing?.id || '' : '',
           name: name.trim(),
-          description: '',
-          tags: [],
+          description: existing?.description ?? '',
+          tags: existing?.tags ?? [],
           skillIds,
         },
-        { deferSync: true },
+        { deferSync: true, environmentId: runtime.selectedEnvironmentId },
       )
-      onSaved(saved, { forceSync: removedExistingMember })
+      if (isPackRuntimeCurrent(runtime)) onSaved(saved, { forceSync: removedExistingMember })
     } catch (e) {
       setError(String(e))
     } finally {
@@ -1517,6 +1869,9 @@ function PackSyncConflictDialog({
   const unresolvedBlockers = preview.blockers.filter((blocker) => !blockerDecisions[blockerKey(blocker)]).length
 
   const execute = async () => {
+    const isCurrent = () => isPackRuntimeCurrent(conflict.runtime)
+      && useSkillStoreV2.getState().selectedPackId === conflict.packId
+    if (!isCurrent()) return
     setBusy(true)
     setError(null)
     try {
@@ -1527,12 +1882,14 @@ function PackSyncConflictDialog({
         })
         .filter((item): item is DistributionBlockerDecision => Boolean(item))
       const result = await skillApiV2.executeApplyPack(
-        conflict.pack.id,
+        conflict.packId,
         conflict.targetAgents,
         conflict.requestedMode,
         blockerDecisionsPayload,
         preview,
+        conflict.runtime.selectedEnvironmentId,
       )
+      if (!isCurrent()) return
       if (result.blockers.length > 0) {
         setPreview(result)
         setBlockerDecisions({})
@@ -1569,6 +1926,7 @@ function PackSyncConflictDialog({
           {change.action === 'create'
             ? `新增 ${change.agentId} / ${change.skillId} (${skillModeLabel(t, change.actualMode)})`
             : `复用 ${change.agentId} / ${change.skillId}`}
+          <div className="sm2-distribute__path-row"><code>{change.targetPath}</code></div>
         </div>
       ))}
       {preview.blockers.map((blocker, index) => (
@@ -1579,9 +1937,9 @@ function PackSyncConflictDialog({
           {blocker.existingPath && (
             <div className="sm2-distribute__path-row" style={{ marginTop: 8 }}>
               <code>{blocker.existingPath}</code>
-              <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(blocker.existingPath!)}>
+              <SkillPathButton path={blocker.existingPath} className="sm2__btn sm2__btn--ghost">
                 打开
-              </button>
+              </SkillPathButton>
             </div>
           )}
           <div className="sm2-distribute__decision-row" role="radiogroup" aria-label={`${blocker.agentId} 同步冲突处理方式`}>
@@ -1628,11 +1986,6 @@ function distributionBlockerMessage(blocker: ConflictBlocker) {
   return blocker.reason
 }
 
-type PackApplicationReview = {
-  preview: DistributionPreview
-  runtime: PackRuntime
-}
-
 function isPackRuntimeCurrent(runtime: PackRuntime) {
   const current = useRuntimeEnvironmentStore.getState()
   return current.selectedEnvironmentId === runtime.selectedEnvironmentId
@@ -1642,28 +1995,58 @@ function isPackRuntimeCurrent(runtime: PackRuntime) {
 
 function ApplyPackDialog({
   pack,
+  runtime,
+  suggestedAgentIds,
   agents,
   defaultMode,
   onClose,
   onDone,
 }: {
   pack: SkillPackDetail
-  agents: { id: string; displayName: string; iconKey: string; installed: boolean }[]
+  runtime: PackRuntime
+  suggestedAgentIds: string[]
+  agents: AgentSummary[]
   defaultMode: 'link' | 'copy'
   onClose: () => void
   onDone: () => void | Promise<void>
 }) {
   const { t } = useTranslation()
-  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [selection, setSelection] = useState<Set<string> | null>(null)
   const [mode, setMode] = useState<'link' | 'copy'>(defaultMode)
-  const [review, setReview] = useState<PackApplicationReview | null>(null)
+  const [preview, setPreview] = useState<DistributionPreview | null>(null)
   const [blockerDecisions, setBlockerDecisions] = useState<Record<string, BlockerDecision>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [detectedAgentIds, setDetectedAgentIds] = useState<Set<string> | null>(null)
   const previewRequest = useRef(0)
-  const preview = review?.preview
+  const detectWindowsPrograms = runtime.selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID && isWindowsPlatform()
+  const checkingPrograms = detectWindowsPrograms && detectedAgentIds === null
+  useEffect(() => {
+    if (!detectWindowsPrograms) return
+    let closed = false
+    void agentApi.list(runtime.selectedEnvironmentId).then((programs) => {
+      if (!closed && isPackRuntimeCurrent(runtime)) {
+        setDetectedAgentIds(new Set(programs.filter(isAgentProgramInstalled).map((program) => program.id)))
+      }
+    }).catch((error) => {
+      if (!closed && isPackRuntimeCurrent(runtime)) {
+        setDetectedAgentIds(new Set())
+        setError(String(error))
+      }
+    })
+    return () => { closed = true }
+  }, [detectWindowsPrograms, runtime])
 
-  const installedAgents = agents.filter((agent) => agent.installed && agent.id !== SHARED_SKILLS_AGENT_ID)
+  const installedAgents = agents.filter((agent) => agent.id !== SHARED_SKILLS_AGENT_ID
+    && (agent.installed || detectedAgentIds?.has(agent.id)))
+  const suggestions = new Set(installedAgents.filter((agent) =>
+    agent.isCustom === false && suggestedAgentIds.includes(agent.id),
+  ).map((agent) => agent.id))
+  const unavailable = suggestedAgentIds.filter((id) => !suggestions.has(id))
+  const selected = selection ?? suggestions
+  const targetAgents = Array.from(selected).filter((id) => installedAgents.some((agent) => agent.id === id))
+  const isCurrentApplication = () => isPackRuntimeCurrent(runtime)
+    && useSkillStoreV2.getState().selectedPackId === pack.id
   const changesByAction = useMemo(() => {
     const grouped = { create: 0, reuse: 0, other: 0 }
     if (!preview) return grouped
@@ -1677,7 +2060,7 @@ function ApplyPackDialog({
 
   const resetPreview = () => {
     previewRequest.current += 1
-    setReview(null)
+    setPreview(null)
     setBlockerDecisions({})
     setBusy(false)
     setError(null)
@@ -1685,8 +2068,8 @@ function ApplyPackDialog({
 
   const toggle = (id: string) => {
     resetPreview()
-    setSelected((prev) => {
-      const next = new Set(prev)
+    setSelection((prev) => {
+      const next = new Set(prev ?? suggestions)
       if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
@@ -1694,17 +2077,14 @@ function ApplyPackDialog({
   }
 
   const runPreview = async () => {
-    if (busy || !selected.size) return
-    const { selectedEnvironmentId, selectionRevision } = useRuntimeEnvironmentStore.getState()
-    const runtime = { selectedEnvironmentId, selectionRevision }
-    if (!isPackRuntimeCurrent(runtime)) return
+    if (busy || !targetAgents.length || !isCurrentApplication()) return
     const requestId = ++previewRequest.current
-    const isCurrent = () => requestId === previewRequest.current && isPackRuntimeCurrent(runtime)
+    const isCurrent = () => requestId === previewRequest.current && isCurrentApplication()
     setBusy(true)
     setError(null)
     try {
-      const result = await skillApiV2.previewApplyPack(pack.id, Array.from(selected), mode)
-      if (isCurrent()) setReview({ preview: result, runtime })
+      const result = await skillApiV2.previewApplyPack(pack.id, targetAgents, mode, runtime.selectedEnvironmentId)
+      if (isCurrent()) setPreview(result)
     } catch (e) {
       if (isCurrent()) setError(String(e))
     } finally {
@@ -1713,12 +2093,7 @@ function ApplyPackDialog({
   }
 
   const execute = async () => {
-    if (!review || busy) return
-    const { preview, runtime } = review
-    if (!isPackRuntimeCurrent(runtime)) {
-      resetPreview()
-      return
-    }
+    if (!preview || busy || !isCurrentApplication()) return
     setBusy(true)
     setError(null)
     try {
@@ -1729,20 +2104,17 @@ function ApplyPackDialog({
         })
         .filter((item): item is DistributionBlockerDecision => Boolean(item))
       const result = await skillApiV2.executeApplyPack(
-        pack.id, preview.targetAgents, preview.requestedMode, blockerDecisionsPayload, preview,
+        pack.id, preview.targetAgents, preview.requestedMode, blockerDecisionsPayload, preview, runtime.selectedEnvironmentId,
       )
-      if (!isPackRuntimeCurrent(runtime)) {
-        resetPreview()
-        return
-      }
+      if (!isCurrentApplication()) return
       if (result.blockers.length > 0) {
-        setReview({ preview: result, runtime })
+        setPreview(result)
         setBlockerDecisions({})
         return
       }
       await onDone()
     } catch (e) {
-      if (isPackRuntimeCurrent(runtime)) setError(String(e))
+      if (isCurrentApplication()) setError(String(e))
     } finally {
       setBusy(false)
     }
@@ -1755,7 +2127,7 @@ function ApplyPackDialog({
         confirmLabel="预览影响"
         modalClassName="sm2__modal--pack-apply"
         busy={busy}
-        disabled={selected.size === 0}
+        disabled={targetAgents.length === 0}
         onConfirm={runPreview}
         onCancel={onClose}
       >
@@ -1783,6 +2155,7 @@ function ApplyPackDialog({
                 <button
                   key={agent.id}
                   type="button"
+                  aria-pressed={selected.has(agent.id)}
                   className={`sm2__agent-choice${selected.has(agent.id) ? ' sm2__agent-choice--active' : ''}`}
                   onClick={() => toggle(agent.id)}
                 >
@@ -1792,7 +2165,13 @@ function ApplyPackDialog({
               ))}
             </div>
           </div>
-          {installedAgents.length === 0 && <div className="sm2__empty sm2__empty--compact">没有可用 Agent</div>}
+          {checkingPrograms && <div className="sm2__empty sm2__empty--compact" role="status">{t('settings.detecting')}</div>}
+          {!checkingPrograms && unavailable.length > 0 && (
+            <p className="sm2__notice sm2__notice--warn">{t('skills.packManifest.unavailableAgents', {
+              agents: suggestedAgentNames(unavailable, agents),
+            })}</p>
+          )}
+          {!checkingPrograms && installedAgents.length === 0 && <div className="sm2__empty sm2__empty--compact">没有可用 Agent</div>}
           {error && <div className="sm2__error" style={{ margin: 0 }}>{error}</div>}
         </div>
       </PreviewDialog>
@@ -1825,6 +2204,7 @@ function ApplyPackDialog({
           {change.action === 'create'
             ? `新增 ${change.agentId} / ${change.skillId} (${skillModeLabel(t, change.actualMode)})`
             : `复用 ${change.agentId} / ${change.skillId}`}
+          <div className="sm2-distribute__path-row"><code>{change.targetPath}</code></div>
         </div>
       ))}
       {preview.blockers.map((blocker, index) => (
@@ -1835,9 +2215,9 @@ function ApplyPackDialog({
           {blocker.existingPath && (
             <div className="sm2-distribute__path-row" style={{ marginTop: 8 }}>
               <code>{blocker.existingPath}</code>
-              <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(blocker.existingPath!)}>
+              <SkillPathButton path={blocker.existingPath} className="sm2__btn sm2__btn--ghost">
                 打开
-              </button>
+              </SkillPathButton>
             </div>
           )}
           <div className="sm2-distribute__decision-row" role="radiogroup" aria-label={`${blocker.agentId} 阻止项处理方式`}>

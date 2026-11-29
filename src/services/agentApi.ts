@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { isTauri as isTauriRuntime } from './tauriApi'
+import { isWindowsPlatform } from '../utils/platform'
 import {
   LOCAL_RUNTIME_ENVIRONMENT_ID,
   useRuntimeEnvironmentStore,
@@ -11,6 +12,20 @@ const remoteHookCommands = new Map([
   ['uninstall_agent_hook', 'uninstall_remote_agent_hooks'],
   ['get_remote_agent_hook_status', 'get_remote_agent_hook_status'],
 ])
+
+export function isAgentPackageOperationBusy(error: unknown) {
+  return (error instanceof Error ? error.message : error) === 'agent_package_operation_in_progress'
+}
+
+export function usesSharedAntigravityHook(agentId: string) {
+  return !isWindowsPlatform() && (agentId === 'gemini-desktop' || agentId === 'antigravity')
+}
+
+export interface AgentPackageOutput {
+  agentId: string
+  revision: number
+  lines: Pick<AgentOutputEvent, 'stream' | 'line'>[]
+}
 
 async function invoke<T = void>(
   command: string,
@@ -40,7 +55,23 @@ async function invoke<T = void>(
 
 export type AgentProgramKind = 'cli' | 'app'
 export type AgentProgramStatus = 'installed' | 'notInstalled' | 'updateAvailable' | 'unavailable'
+export type AgentUpdateOutcome = 'completed' | 'noNewerVersion' | null
 export type RemoteAgentHookStatus = 'unsupported' | 'notInstalled' | 'installed' | 'needsReinstall' | 'settingsCorrupted'
+
+export interface ProgramUninstallTarget {
+  path: string
+  identity: string
+}
+
+export interface AgentSkillDirectory {
+  path: string
+  resolvedPath: string | null
+}
+
+export interface AgentSkillCleanupReview {
+  agentId: string
+  directories: AgentSkillDirectory[]
+}
 
 export interface AgentProgramInfo {
   id: string
@@ -55,12 +86,15 @@ export interface AgentProgramInfo {
   binaryPath: string | null
   configDir: string | null
   appPath: string | null
+  appUninstall?: ProgramUninstallTarget | null
+  aiderUninstall?: ProgramUninstallTarget | null
   downloadUrl: string | null
   installCommand: string | null
   updateCommand: string | null
   uninstallCommand: string | null
   hooksInstalled: boolean
   skillsDir?: string | null
+  skillDirectories?: AgentSkillDirectory[]
   isCustom?: boolean
 }
 
@@ -174,6 +208,27 @@ const baseAgentPrograms: AgentProgramInfo[] = [
     isCustom: false,
   },
   {
+    id: 'gemini-desktop',
+    displayName: 'Gemini Desktop',
+    icon: 'gemini',
+    kind: 'app',
+    status: 'notInstalled',
+    packageManager: 'app',
+    packageName: null,
+    installedVersion: null,
+    latestVersion: null,
+    binaryPath: null,
+    configDir: macAppPath('~/.gemini/config'),
+    appPath: macAppPath('/Applications/Gemini.app'),
+    downloadUrl: 'https://gemini.google/desktop/',
+    installCommand: null,
+    updateCommand: null,
+    uninstallCommand: null,
+    hooksInstalled: false,
+    skillsDir: macAppPath('~/.gemini/config/skills'),
+    isCustom: false,
+  },
+  {
     id: 'cursor',
     displayName: 'Cursor',
     icon: 'cursor',
@@ -219,7 +274,8 @@ const baseAgentPrograms: AgentProgramInfo[] = [
   { id: 'copilot', displayName: 'GitHub Copilot', icon: 'copilot', kind: 'cli', status: 'notInstalled', packageManager: 'npm', packageName: '@github/copilot', installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.copilot', appPath: null, downloadUrl: 'https://docs.github.com/copilot/how-tos/set-up/install-copilot-cli', installCommand: 'npm install -g @github/copilot', updateCommand: 'npm install -g @github/copilot@latest', uninstallCommand: 'npm uninstall -g @github/copilot', hooksInstalled: false, skillsDir: '~/.copilot/skills', isCustom: false },
   { id: 'cline', displayName: 'Cline', icon: 'cline', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/Documents/Cline', appPath: macAppPath('/Applications/Visual Studio Code.app'), downloadUrl: 'https://cline.bot', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: null, isCustom: false },
   { id: 'qoder-cli', displayName: 'Qoder CLI', icon: 'qoder', kind: 'cli', status: 'notInstalled', packageManager: 'vendor', packageName: 'qoder-cli', installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.qoder', appPath: null, downloadUrl: 'https://qoder.com', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.qoder/skills', isCustom: false },
-  { id: 'qoder', displayName: 'Qoder', icon: 'qoder', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.qoder', appPath: macAppPath('/Applications/Qoder.app'), downloadUrl: 'https://qoder.com', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.qoder/skills', isCustom: false },
+  { id: 'qoder', displayName: 'Qoder IDE', icon: 'qoder', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.qoder', appPath: macAppPath('/Applications/Qoder IDE.app'), downloadUrl: 'https://qoder.com', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.qoder/skills', isCustom: false },
+  { id: 'qoder-desktop', displayName: 'Qoder Desktop', icon: 'qoder', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.qoder', appPath: macAppPath('/Applications/Qoder.app'), downloadUrl: 'https://qoder.com', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.qoder/skills', isCustom: false },
   { id: 'hermes', displayName: 'Hermes', icon: 'hermes', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.hermes', appPath: macAppPath('/Applications/Hermes.app'), downloadUrl: 'https://hermes.ai', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.hermes/skills', isCustom: false },
   { id: 'antigravity', displayName: 'Antigravity', icon: 'antigravity', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.gemini/config', appPath: macAppPath('/Applications/Antigravity.app'), downloadUrl: 'https://antigravity.google/download', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.gemini/config/skills', isCustom: false },
   { id: 'qwen', displayName: 'Qwen Code', icon: 'qwen', kind: 'app', status: 'notInstalled', packageManager: 'app', packageName: null, installedVersion: null, latestVersion: null, binaryPath: null, configDir: '~/.qwen', appPath: macAppPath('/Applications/Qwen Code.app'), downloadUrl: 'https://qwenlm.github.io', installCommand: null, updateCommand: null, uninstallCommand: null, hooksInstalled: false, skillsDir: '~/.qwen/skills', isCustom: false },
@@ -255,8 +311,8 @@ export function seedAgentPrograms() {
 }
 
 export const agentApi = {
-  list: () => isTauriRuntime()
-    ? invoke<AgentProgramInfo[]>('agent_list')
+  list: (environmentId?: string) => isTauriRuntime()
+    ? invoke<AgentProgramInfo[]>('agent_list', undefined, environmentId)
     : Promise.resolve(seedAgentPrograms()),
 
   refresh: (environmentId?: string) => isTauriRuntime()
@@ -267,12 +323,16 @@ export const agentApi = {
     ? invoke('agent_install', { agentId }, environmentId)
     : Promise.resolve(),
 
-  update: (agentId: string, environmentId?: string) => isTauriRuntime()
-    ? invoke('agent_update', { agentId }, environmentId)
+  update: (agentId: string, environmentId?: string, expectedBinaryPath?: string) => isTauriRuntime()
+    ? invoke<AgentUpdateOutcome | void>('agent_update', expectedBinaryPath ? { agentId, expectedBinaryPath } : { agentId }, environmentId)
     : Promise.resolve(),
 
-  uninstall: (agentId: string, environmentId?: string) => isTauriRuntime()
-    ? invoke('agent_uninstall', { agentId }, environmentId)
+  uninstall: (agentId: string, environmentId?: string, expectedBinaryPath?: string, target?: ProgramUninstallTarget) => isTauriRuntime()
+    ? invoke('agent_uninstall', {
+        agentId,
+        ...(expectedBinaryPath ? { expectedBinaryPath } : {}),
+        ...(target ? { [agentId === 'aider' ? 'expectedAider' : 'expectedApp']: target } : {}),
+      }, environmentId)
     : Promise.resolve(),
 
   openDownload: (agentId: string) => isTauriRuntime()
@@ -354,5 +414,14 @@ export const agentApi = {
   onOutput: async (handler: (event: AgentOutputEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {}
     return listen<AgentOutputEvent>('agent-output', (event) => handler(event.payload))
+  },
+
+  packageOutput: (agentId: string) => isTauriRuntime()
+    ? invoke<AgentPackageOutput | null>('agent_package_output', { agentId }, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    : Promise.resolve(null),
+
+  onPackageOutput: async (handler: (output: AgentPackageOutput) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {}
+    return listen<AgentPackageOutput>('agent-package-output', (event) => handler(event.payload))
   },
 }

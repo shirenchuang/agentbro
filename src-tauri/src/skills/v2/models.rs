@@ -110,6 +110,8 @@ pub struct ProjectSummary {
     pub created_at: String,
     pub updated_at: String,
     pub last_scanned_at: Option<String>,
+    pub pinned: bool,
+    pub detected_agents: BTreeMap<String, String>,
     pub detected_agent_count: usize,
     pub skill_count: usize,
     pub mcp_count: usize,
@@ -325,6 +327,7 @@ pub struct AgentSummary {
     pub id: String,
     pub display_name: String,
     pub icon_key: String,
+    pub is_custom: bool,
     pub enabled: bool,
     pub skills_dir: Option<String>,
     pub version: Option<String>,
@@ -405,6 +408,31 @@ pub struct SkillPackManifest {
     pub skill_fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub skill_sources: BTreeMap<String, SkillPackGitHubSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_agent_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedSkillPackManifest {
+    pub manifest: SkillPackManifest,
+    pub source_url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedSkillPackArchive {
+    pub manifest: SkillPackManifest,
+    pub revision: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub executable_fingerprints: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillPackArchiveRestoreMember {
+    pub skill_id: String,
+    pub destination_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +449,10 @@ pub struct SkillPackFingerprint {
     pub skill_id: String,
     pub missing: bool,
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupied_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SkillPackGitHubSource>,
 }
@@ -811,6 +843,12 @@ pub struct Snapshot {
     pub targets: Vec<serde_json::Value>,
     pub claims: Vec<serde_json::Value>,
     pub packs: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub pack_members: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub pack_agent_syncs: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub settings: Option<SkillManagerSettings>,
     pub projects: Vec<serde_json::Value>,
     pub diagnosis_summary: serde_json::Value,
 }

@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { AnimatePresence, motion } from 'framer-motion'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { HoverList } from '../components/notch/HoverList'
 import { useConfigStore } from '../stores/configStore'
@@ -57,10 +58,16 @@ function session(overrides: Partial<SessionState> = {}): SessionState {
   }
 }
 
+function renderInlineQuestion(pendingQuestion: NonNullable<SessionState['pendingQuestion']>, onSessionClick = vi.fn()) {
+  const pending = session({ phase: 'waiting_input', pendingQuestion })
+  useSessionStore.setState({ sessions: { s1: pending }, sessionList: [pending], questionReplies: new Map() })
+  return render(<HoverList sessions={[pending]} onSessionClick={onSessionClick} />)
+}
+
 describe('HoverList interactions', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    useSessionStore.setState({ activeOverlay: null })
+    useSessionStore.setState({ activeOverlay: null, permissionReplies: new Map() })
     useConfigStore.setState({ hoverSpeed: 'instant', maxVisibleSessions: 5, showCacheTTL: false })
   })
 
@@ -70,7 +77,38 @@ describe('HoverList interactions', () => {
 
     fireEvent.click(screen.getByText('agentbro · Fix island interactions'))
 
-    expect(onSessionClick).toHaveBeenCalledWith('s1')
+    expect(onSessionClick).toHaveBeenCalledWith('s1', { fromKeyboard: true })
+  })
+
+  it('opens Qoder Desktop for an approval that left the Island', () => {
+    const onJumpToTerminal = vi.fn()
+    const desktop = session({
+      agentType: 'qoder-desktop',
+      phase: 'waiting_input',
+      permissionInHostApp: true,
+      pid: undefined,
+      terminal: '',
+    })
+    const { rerender } = render(
+      <HoverList sessions={[desktop]} onSessionClick={vi.fn()} onJumpToTerminal={onJumpToTerminal} />,
+    )
+
+    expect(screen.getByText('Qoder Desktop')).toBeInTheDocument()
+    expect(screen.getByText('Check the approval in Qoder')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Open app' }))
+    expect(onJumpToTerminal).toHaveBeenCalledExactlyOnceWith('s1')
+
+    rerender(
+      <HoverList
+        sessions={[{ ...desktop, permissionInHostApp: false, termBundleId: 'com.qoder.app.helper.Renderer' }]}
+        onSessionClick={vi.fn()}
+        onJumpToTerminal={onJumpToTerminal}
+      />,
+    )
+    expect(screen.getByText('Qoder Desktop')).toBeInTheDocument()
+    expect(screen.queryByText('Check the approval in Qoder')).not.toBeInTheDocument()
+    expect(screen.queryByText('Renderer')).not.toBeInTheDocument()
   })
 
   it('falls back to the real prompt when a Codex title is environment context', () => {
@@ -676,6 +714,87 @@ describe('HoverList interactions', () => {
     expect(onSessionClick).not.toHaveBeenCalled()
   })
 
+  it('leaves candidate navigation keys with the input method', () => {
+    const onJumpToTerminal = vi.fn()
+    render(<HoverList sessions={[session()]} onSessionClick={vi.fn()} onJumpToTerminal={onJumpToTerminal} />)
+
+    expect(fireEvent.keyDown(window, { key: 'ArrowDown', isComposing: true })).toBe(true)
+    expect(fireEvent.keyDown(window, { key: 'ArrowUp', keyCode: 229 })).toBe(true)
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(onJumpToTerminal).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(onJumpToTerminal).toHaveBeenCalledExactlyOnceWith('s1')
+  })
+
+  it('keeps the keyboard selection when a live update reorders the rows', () => {
+    const onSessionClick = vi.fn()
+    const onJumpToTerminal = vi.fn()
+    const working = session({ id: 'working', sessionTitle: 'Working session' })
+    const idle = session({ id: 'idle', phase: 'idle', sessionTitle: 'Other session' })
+    const list = (sessions: SessionState[]) => (
+      <HoverList sessions={sessions} onSessionClick={onSessionClick} onJumpToTerminal={onJumpToTerminal} />
+    )
+    const { rerender } = render(list([working, idle]))
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    rerender(list([working, { ...idle, phase: 'waiting_approval' }]))
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(onJumpToTerminal).toHaveBeenCalledExactlyOnceWith('working')
+    expect(screen.getByRole('group', { name: /Working session/ })).toHaveClass('hover-list__card--selected')
+    expect(screen.getByRole('group', { name: /Other session/ })).not.toHaveClass('hover-list__card--selected')
+
+    fireEvent.keyDown(window, { key: 'ArrowUp' })
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(onJumpToTerminal).toHaveBeenNthCalledWith(2, 'idle')
+    expect(onSessionClick).not.toHaveBeenCalled()
+  })
+
+  it('leaves Enter unhandled when the selected session moves outside the visible limit', () => {
+    useConfigStore.setState({ maxVisibleSessions: 1 })
+    const onJumpToTerminal = vi.fn()
+    const onSessionClick = vi.fn()
+    const working = session({ id: 'working', sessionTitle: 'Working session' })
+    const idle = session({ id: 'idle', phase: 'idle', sessionTitle: 'Other session' })
+    const list = (sessions: SessionState[]) => (
+      <HoverList sessions={sessions} onSessionClick={onSessionClick} onJumpToTerminal={onJumpToTerminal} />
+    )
+    const { rerender } = render(list([working, idle]))
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    rerender(list([working, { ...idle, phase: 'waiting_approval' }]))
+    expect(fireEvent.keyDown(window, { key: 'Enter' })).toBe(true)
+    expect(onJumpToTerminal).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(onJumpToTerminal).toHaveBeenCalledExactlyOnceWith('idle')
+  })
+
+  it('does not route the Enter key through the exiting session list', () => {
+    const onSessionClick = vi.fn()
+    const onJumpToTerminal = vi.fn()
+    const list = (visible: boolean) => (
+      <AnimatePresence>
+        {visible && (
+          <motion.div key="hover" exit={{ opacity: 0 }} transition={{ duration: 1 }}>
+            <HoverList sessions={[session()]} onSessionClick={onSessionClick} onJumpToTerminal={onJumpToTerminal} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+    )
+    const { rerender } = render(list(true))
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    rerender(list(false))
+    expect(screen.getByText('agentbro · Fix island interactions')).toBeInTheDocument()
+    expect(fireEvent.keyDown(window, { key: 'Enter' })).toBe(true)
+    expect(onJumpToTerminal).not.toHaveBeenCalled()
+    expect(onSessionClick).not.toHaveBeenCalled()
+  })
+
   it('opens a focused row with Enter or Space without jumping to the terminal', async () => {
     const onSessionClick = vi.fn()
     const onJumpToTerminal = vi.fn()
@@ -685,7 +804,7 @@ describe('HoverList interactions', () => {
 
     screen.getByRole('button', { name: /Fix island interactions/ }).focus()
     await user.keyboard('{Enter}')
-    expect(onSessionClick).toHaveBeenCalledExactlyOnceWith('s1')
+    expect(onSessionClick).toHaveBeenCalledExactlyOnceWith('s1', { fromKeyboard: true })
     await user.keyboard(' ')
     expect(onSessionClick).toHaveBeenCalledTimes(2)
     expect(onJumpToTerminal).not.toHaveBeenCalled()
@@ -695,9 +814,12 @@ describe('HoverList interactions', () => {
     const onSessionClick = vi.fn()
     const onJumpToTerminal = vi.fn()
     const user = userEvent.setup()
-    render(
+    const denied = session({ phase: 'waiting_approval', pendingPermission: { toolName: 'Bash', toolInput: 'pnpm test' } })
+    const allowed = session({ phase: 'waiting_approval', pendingPermission: { toolName: 'Bash', toolInput: 'pnpm build' } })
+    useSessionStore.setState({ sessions: { s1: denied } })
+    const { rerender } = render(
       <HoverList
-        sessions={[session({ phase: 'waiting_approval', pendingPermission: { toolName: 'Bash', toolInput: 'pnpm test' } })]}
+        sessions={[denied]}
         onSessionClick={onSessionClick}
         onJumpToTerminal={onJumpToTerminal}
       />,
@@ -706,6 +828,8 @@ describe('HoverList interactions', () => {
 
     screen.getByRole('button', { name: '拒绝' }).focus()
     await user.keyboard('{Enter}')
+    act(() => useSessionStore.setState({ sessions: { s1: allowed } }))
+    rerender(<HoverList sessions={[allowed]} onSessionClick={onSessionClick} onJumpToTerminal={onJumpToTerminal} />)
     screen.getByRole('button', { name: '允许一次' }).focus()
     await user.keyboard(' ')
     expect(tauriMocks.respondPermission).toHaveBeenNthCalledWith(1, 's1', false, undefined, undefined)
@@ -715,29 +839,28 @@ describe('HoverList interactions', () => {
     expect(onJumpToTerminal).not.toHaveBeenCalled()
   })
 
-  it('routes inline permission actions without opening the row', () => {
+  it.each([
+    { button: '允许一次', allowed: true, always: undefined },
+    { button: /始终允许/, allowed: true, always: true },
+    { button: '自动批准', allowed: 'auto', always: undefined },
+    { button: '拒绝', allowed: false, always: undefined },
+  ])('routes inline permission action $button without opening the row', async ({ button, allowed, always }) => {
     const onSessionClick = vi.fn()
+    const pending = session({
+      agentType: 'claude-code',
+      phase: 'waiting_approval',
+      pendingPermission: { toolName: 'Bash', toolInput: 'pnpm test' },
+    })
+    useSessionStore.setState({ sessions: { s1: pending } })
     render(
-      <HoverList
-        sessions={[session({
-          agentType: 'claude-code',
-          phase: 'waiting_approval',
-          pendingPermission: { toolName: 'Bash', toolInput: 'pnpm test' },
-        })]}
-        onSessionClick={onSessionClick}
-      />,
+      <HoverList sessions={[pending]} onSessionClick={onSessionClick} />,
     )
 
     const permissionCard = document.querySelector('.hover-list__inline-perm') as HTMLElement
-    fireEvent.click(within(permissionCard).getByRole('button', { name: '允许一次' }))
-    fireEvent.click(within(permissionCard).getByRole('button', { name: /始终允许/ }))
-    fireEvent.click(within(permissionCard).getByRole('button', { name: '自动批准' }))
-    fireEvent.click(within(permissionCard).getByRole('button', { name: '拒绝' }))
+    await act(async () => { fireEvent.click(within(permissionCard).getByRole('button', { name: button })) })
 
-    expect(tauriMocks.respondPermission).toHaveBeenNthCalledWith(1, 's1', true, undefined, undefined)
-    expect(tauriMocks.respondPermission).toHaveBeenNthCalledWith(2, 's1', true, true, undefined)
-    expect(tauriMocks.respondAutoApprove).toHaveBeenCalledWith('s1', undefined)
-    expect(tauriMocks.respondPermission).toHaveBeenNthCalledWith(3, 's1', false, undefined, undefined)
+    if (allowed === 'auto') expect(tauriMocks.respondAutoApprove).toHaveBeenCalledExactlyOnceWith('s1', undefined)
+    else expect(tauriMocks.respondPermission).toHaveBeenCalledExactlyOnceWith('s1', allowed, always, undefined)
     expect(onSessionClick).not.toHaveBeenCalled()
   })
 
@@ -1052,20 +1175,31 @@ describe('HoverList interactions', () => {
 
   it('routes inline question options without opening the row', async () => {
     const onSessionClick = vi.fn()
-    render(
-      <HoverList
-        sessions={[session({
-          phase: 'waiting_input',
-          pendingQuestion: { question: 'Pick a target', options: ['Preview', 'Ship'] },
-        })]}
-        onSessionClick={onSessionClick}
-      />,
-    )
+    renderInlineQuestion({ question: 'Pick a target', options: ['Preview', 'Ship'] }, onSessionClick)
 
     fireEvent.mouseDown(screen.getByText('Ship').closest('button')!)
 
     expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'Ship')
     expect(onSessionClick).not.toHaveBeenCalled()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
+  })
+
+  it('waits for an ordinary Enter before sending an inline custom answer', async () => {
+    renderInlineQuestion({ toolUseId: 'inline-question-ime', question: 'Which target?', options: ['Preview'] })
+    fireEvent.click(screen.getByRole('button', { name: /Other/ }))
+    const field = screen.getByPlaceholderText('Type your response...')
+    fireEvent.change(field, { target: { value: '使用测试环境' } })
+
+    fireEvent.keyDown(field, { key: 'Escape', keyCode: 229 })
+    fireEvent.keyDown(field, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 })
+    expect(field).toBeInTheDocument()
+    expect(field).toHaveValue('使用测试环境')
+    expect(tauriMocks.respondQuestion).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', '使用测试环境', 'inline-question-ime')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
   it('renders inline question options as compact question cards with descriptions', () => {
@@ -1089,52 +1223,37 @@ describe('HoverList interactions', () => {
     expect(screen.getByText('Expanded detail')).toHaveClass('hover-list__inline-question-opt-desc')
   })
 
-  it('routes inline multi-select question answers as joined text', () => {
-    render(
-      <HoverList
-        sessions={[session({
-          phase: 'waiting_input',
-          pendingQuestion: {
-            question: 'Pick targets',
-            options: ['Preview', 'Docs', 'Production'],
-            multiSelect: true,
-          },
-        })]}
-        onSessionClick={vi.fn()}
-      />,
-    )
+  it('routes inline multi-select question answers as joined text', async () => {
+    renderInlineQuestion({
+      question: 'Pick targets',
+      options: ['Preview', 'Docs', 'Production'],
+      multiSelect: true,
+    })
 
     fireEvent.mouseDown(screen.getByText('Preview').closest('button')!)
     fireEvent.mouseDown(screen.getByText('Production').closest('button')!)
     fireEvent.mouseDown(screen.getByRole('button', { name: '确认 (2)' }))
 
     expect(tauriMocks.respondQuestion).toHaveBeenCalledWith('s1', 'Preview, Production')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes inline multi-question answers as JSON', () => {
-    render(
-      <HoverList
-        sessions={[session({
-          phase: 'waiting_input',
-          pendingQuestion: {
-            question: '[Deploy] Choose options',
-            options: ['Preview', 'Ship'],
-            questions: [
-              {
-                question: 'Which target?',
-                options: [{ label: 'Preview' }, { label: 'Ship' }],
-                multiSelect: true,
-              },
-              {
-                question: 'Notify channel?',
-                options: [{ label: 'Yes' }, { label: 'No' }],
-              },
-            ],
-          },
-        })]}
-        onSessionClick={vi.fn()}
-      />,
-    )
+  it('routes inline multi-question answers as JSON', async () => {
+    renderInlineQuestion({
+      question: '[Deploy] Choose options',
+      options: ['Preview', 'Ship'],
+      questions: [
+        {
+          question: 'Which target?',
+          options: [{ label: 'Preview' }, { label: 'Ship' }],
+          multiSelect: true,
+        },
+        {
+          question: 'Notify channel?',
+          options: [{ label: 'Yes' }, { label: 'No' }],
+        },
+      ],
+    })
 
     fireEvent.mouseDown(screen.getByText('Preview').closest('button')!)
     fireEvent.mouseDown(screen.getByText('Ship').closest('button')!)
@@ -1148,60 +1267,48 @@ describe('HoverList interactions', () => {
         'Notify channel?': 'No',
       }),
     )
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes inline plan actions without opening the row', () => {
+  it('routes inline plan actions without opening the row', async () => {
     const onSessionClick = vi.fn()
-    render(
-      <HoverList
-        sessions={[session({
-          phase: 'waiting_approval',
-          planTitle: 'Implementation plan',
-          planContent: '1. Fix the island',
-        })]}
-        onSessionClick={onSessionClick}
-      />,
-    )
+    const pending = session({
+      phase: 'waiting_approval',
+      planRequestId: 'inline-plan',
+      planTitle: 'Implementation plan',
+      planContent: '1. Fix the island',
+    })
+    useSessionStore.setState({ sessions: { s1: pending }, sessionList: [pending], planReplies: new Map() })
+    render(<HoverList sessions={[pending]} onSessionClick={onSessionClick} />)
 
     fireEvent.mouseDown(screen.getByRole('button', { name: 'Accept Edits' }))
 
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'acceptEdits', undefined)
+    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'acceptEdits', undefined, 'inline-plan')
     expect(onSessionClick).not.toHaveBeenCalled()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.planRequestId).toBeUndefined())
   })
 
-  it('accepts an inline plan once per native keyboard or primary pointer activation', async () => {
+  it('accepts an inline plan by keyboard and ignores repeats after delivery', async () => {
     const onSessionClick = vi.fn()
     const user = userEvent.setup()
-    render(
-      <HoverList
-        sessions={[session({ phase: 'waiting_approval', planTitle: 'Implementation plan' })]}
-        onSessionClick={onSessionClick}
-      />,
-    )
+    const pending = session({ phase: 'waiting_approval', planRequestId: 'inline-keyboard', planTitle: 'Implementation plan' })
+    useSessionStore.setState({ sessions: { s1: pending }, sessionList: [pending], planReplies: new Map() })
+    render(<HoverList sessions={[pending]} onSessionClick={onSessionClick} />)
 
     const accept = screen.getByRole('button', { name: 'Accept Edits' })
     accept.focus()
     await user.keyboard('{Enter}')
-    expect(tauriMocks.respondPlan).toHaveBeenCalledExactlyOnceWith('s1', 'acceptEdits', undefined)
-    fireEvent.mouseDown(accept, { button: 2 })
-    expect(tauriMocks.respondPlan).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.respondPlan).toHaveBeenCalledExactlyOnceWith('s1', 'acceptEdits', undefined, 'inline-keyboard')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.planRequestId).toBeUndefined())
     await user.click(accept)
-    expect(tauriMocks.respondPlan).toHaveBeenCalledTimes(2)
+    expect(tauriMocks.respondPlan).toHaveBeenCalledTimes(1)
     expect(onSessionClick).not.toHaveBeenCalled()
   })
 
   it('selects and submits an inline multi-select reply with the keyboard', async () => {
     const onSessionClick = vi.fn()
     const user = userEvent.setup()
-    render(
-      <HoverList
-        sessions={[session({
-          phase: 'waiting_input',
-          pendingQuestion: { question: 'Pick a target', options: ['Preview', 'Ship'], multiSelect: true },
-        })]}
-        onSessionClick={onSessionClick}
-      />,
-    )
+    renderInlineQuestion({ question: 'Pick a target', options: ['Preview', 'Ship'], multiSelect: true }, onSessionClick)
 
     screen.getByRole('button', { name: /Preview$/ }).focus()
     await user.keyboard(' ')
@@ -1209,28 +1316,44 @@ describe('HoverList interactions', () => {
     await user.keyboard('{Enter}')
     expect(tauriMocks.respondQuestion).toHaveBeenCalledExactlyOnceWith('s1', 'Preview')
     expect(onSessionClick).not.toHaveBeenCalled()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('sends inline plan feedback from the input row without opening the row', () => {
+  it('waits for an ordinary Enter before sending inline plan feedback', async () => {
+    const pending = session({ phase: 'waiting_approval', planRequestId: 'inline-plan-ime', planTitle: 'Implementation plan' })
+    useSessionStore.setState({ sessions: { s1: pending }, sessionList: [pending], planReplies: new Map() })
+    render(<HoverList sessions={[pending]} onSessionClick={vi.fn()} />)
+
+    const input = screen.getByPlaceholderText('Tell Claude what to change...')
+    fireEvent.change(input, { target: { value: '请再检查一次' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+    expect(tauriMocks.respondPlan).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(tauriMocks.respondPlan).toHaveBeenCalledExactlyOnceWith('s1', 'feedback', '请再检查一次', 'inline-plan-ime')
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.planRequestId).toBeUndefined())
+  })
+
+  it('sends inline plan feedback from the input row without opening the row', async () => {
     const onSessionClick = vi.fn()
-    render(
-      <HoverList
-        sessions={[session({
-          phase: 'waiting_approval',
-          planTitle: 'Implementation plan',
-          planContent: '1. Fix the island',
-        })]}
-        onSessionClick={onSessionClick}
-      />,
-    )
+    const pending = session({
+      phase: 'waiting_approval',
+      planRequestId: 'inline-feedback',
+      planTitle: 'Implementation plan',
+      planContent: '1. Fix the island',
+    })
+    useSessionStore.setState({ sessions: { s1: pending }, sessionList: [pending], planReplies: new Map() })
+    render(<HoverList sessions={[pending]} onSessionClick={onSessionClick} />)
 
     const input = screen.getByPlaceholderText('Tell Claude what to change...')
     fireEvent.mouseDown(input)
     fireEvent.change(input, { target: { value: 'Please revise the scope' } })
     fireEvent.mouseDown(screen.getByRole('button', { name: 'Send Feedback' }))
 
-    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'feedback', 'Please revise the scope')
+    expect(tauriMocks.respondPlan).toHaveBeenCalledWith('s1', 'feedback', 'Please revise the scope', 'inline-feedback')
     expect(onSessionClick).not.toHaveBeenCalled()
+    await waitFor(() => expect(useSessionStore.getState().sessions.s1.planRequestId).toBeUndefined())
   })
 
   it('only displays cache TTL when the setting is enabled', () => {

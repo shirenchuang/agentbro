@@ -522,6 +522,31 @@
 
 .sm2__btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 
+.sm2__path-action {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sm2__path-action > button[aria-busy='true'] {
+  cursor: progress;
+  opacity: 0.65;
+}
+
+.sm2__path-action-feedback {
+  color: var(--text-secondary, #64748b);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sm2__path-action-feedback--error {
+  color: var(--error, #dc2626);
+}
+
 .sm2__view-toggle {
   display: inline-flex;
   border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
@@ -592,6 +617,19 @@
   font-family: inherit;
 }
 
+.sm2__modal-overlay {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+}
+
+.sm2__modal-overlay:not([open]) { display: none; }
+.sm2__modal-overlay::backdrop { background: transparent; }
+
 .sm2__modal {
   background: var(--sm2-modal-surface, #fff);
   color: var(--text-primary, #17191f);
@@ -628,6 +666,10 @@
 
 .sm2__change--blocked { background: rgba(255, 59, 48, 0.1); }
 
+.sm2__change .sm2-distribute__path-row code {
+  overflow-wrap: anywhere;
+}
+
 .sm2__pack-manifest-members {
   padding: 0;
   list-style: none;
@@ -641,12 +683,33 @@
   overflow-wrap: anywhere;
 }
 
+.sm2__pack-manifest-url { overflow-wrap: anywhere; }
+
 .sm2__pack-manifest-source {
   display: flex;
   flex-basis: 100%;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.sm2__pack-manifest-copy {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.sm2__pack-manifest-copy .sm2__field {
+  flex: 1 1 12rem;
+  min-width: 0;
+  margin: 0;
+}
+
+.sm2__pack-manifest-members .sm2__pack-manifest-member-error {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .sm2__issue {
@@ -5518,14 +5581,31 @@
   padding: 14px 18px 18px;
 }
 
-.sm2__project-sidebar > .sm2__search {
+.sm2__project-sidebar > .sm2__search,
+.sm2__project-agent-filter {
   flex: none;
+}
+
+.sm2__project-star {
+  color: var(--accent, #007aff);
+  font-style: normal;
 }
 
 .sm2__project-import {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.sm2__project-import--dragging {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+.sm2__project-import-actions {
+  flex-wrap: wrap;
+  margin-bottom: 4px;
 }
 
 .sm2__project-import label,
@@ -5567,8 +5647,12 @@
   background: var(--accent-bg, rgba(0, 122, 255, 0.08));
 }
 
+.sm2__project-item:focus-visible {
+  outline: 2px solid var(--accent, #007aff);
+  outline-offset: -2px;
+}
+
 .sm2__project-item strong,
-.sm2__project-item code,
 .sm2__project-item span {
   min-width: 0;
   overflow: hidden;
@@ -5581,23 +5665,104 @@
 }
 
 .sm2__project-item code,
+.sm2__project-remove-dialog h3 {
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-item code,
 .sm2__project-item span {
   color: var(--text-secondary, #64748b);
   font-size: 11px;
 }
 
-.sm2__project-empty {
-  display: grid;
-  gap: 5px;
-  padding: 12px;
-  border: 1px dashed var(--border, rgba(15, 23, 42, 0.16));
-  border-radius: 8px;
-  color: var(--text-secondary, #64748b);
+.sm2__project-candidates {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.sm2__project-candidates li {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-candidates label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.sm2__project-candidates label code,
+.sm2__project-candidates label strong {
+  display: block;
+}
+
+.sm2__project-candidates time {
+  margin-inline-start: 8px;
+}
+
+.sm2__project-candidates p,
+.sm2__project-candidates time {
+  color: var(--text-secondary);
   font-size: 12px;
 }
 
-.sm2__project-empty strong {
-  color: var(--text-primary, #0f172a);
+.sm2__project-activity {
+  margin-bottom: 14px;
+}
+
+.sm2__project-activity-git {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0 0 12px;
+}
+
+.sm2__project-activity-git dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-directory dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-recent-conversations {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sm2__project-recent-conversations li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-recent-conversations li code,
+.sm2__project-recent-conversations li strong {
+  display: block;
+}
+
+.sm2__project-conversation-history article {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.sm2__project-conversation-history article p {
+  white-space: pre-wrap;
+}
+
+.sm2__project-conversation-history time {
+  margin-inline-start: 8px;
 }
 
 .sm2__project-workspace {
@@ -5634,10 +5799,8 @@
 .sm2__project-hero-main span {
   display: block;
   min-width: 0;
-  overflow: hidden;
   color: var(--text-secondary, #64748b);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .sm2__project-hero-main code {
@@ -5648,6 +5811,10 @@
 .sm2__project-hero-main span {
   margin-top: 3px;
   font-size: 11px;
+}
+
+.sm2__project-hero-main .sm2__project-copy-error {
+  color: var(--error, #dc2626);
 }
 
 .sm2__project-agent-chips {
@@ -5679,6 +5846,11 @@
 
 .sm2__project-actions {
   margin: 0;
+}
+
+.sm2__project-actions .sm2__btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .sm2__project-stat-grid {
@@ -8371,7 +8543,7 @@
 .sm2-sidebar__subgroup-label { display: flex; align-items: center; gap: 6px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--settings-text-tertiary, rgba(104,113,129,0.72)); padding: 0 10px 6px; }
 .sm2-sidebar__subgroup-label span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sm2-sidebar__subgroup-add {
-  width: calc(100% - 12px);
+  max-width: calc(100% - 12px);
   min-height: 30px;
   display: flex;
   align-items: center;
@@ -11779,6 +11951,7 @@
 .sm2--agents .sm2__agent-hero {
   position: relative;
   align-items: center;
+  flex-wrap: wrap;
   min-height: 72px;
   border: 1px solid var(--sm2-agent-border);
   border-radius: 12px;
@@ -11788,6 +11961,10 @@
     var(--sm2-agent-card);
   box-shadow: 0 1px 2px rgba(31, 41, 71, 0.04);
   overflow: hidden;
+}
+
+.sm2--agents .sm2__agent-hero-main {
+  flex-basis: 180px;
 }
 
 .sm2--agents .sm2__agent-hero::before {

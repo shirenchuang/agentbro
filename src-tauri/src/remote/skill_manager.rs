@@ -1,10 +1,11 @@
-use super::installer::{base64_encode, run_ssh, run_ssh_with_input};
+use super::installer::{
+    base64_encode, run_ssh, run_ssh_with_input, REMOTE_HOOK_SETTINGS, REMOTE_RUNNER_COMMAND,
+};
 use super::manager::RemoteHost;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const RESPONSE_MARKER: &str = "__AGENTBRO_REMOTE_SKILL_MANAGER__";
-const REMOTE_RUNNER_COMMAND: &str = "\"${SHELL:-/bin/bash}\" -lc 'python3 -'";
 
 pub async fn invoke(host: &RemoteHost, command: &str, mut args: Value) -> Result<Value, String> {
     let staged = stage_local_skill_source(host, command, &mut args).await?;
@@ -17,14 +18,10 @@ pub async fn invoke(host: &RemoteHost, command: &str, mut args: Value) -> Result
 }
 
 async fn invoke_remote(host: &RemoteHost, command: &str, args: Value) -> Result<Value, String> {
+    let timeout = command_timeout(command, &args);
     let script = render_script(command, args)?;
-    let result = run_ssh_with_input(
-        host,
-        REMOTE_RUNNER_COMMAND,
-        script.into_bytes(),
-        command_timeout(command),
-    )
-    .await;
+    let result =
+        run_ssh_with_input(host, REMOTE_RUNNER_COMMAND, script.into_bytes(), timeout).await;
     if result.exit_code != 0 {
         let detail = if result.stderr.trim().is_empty() {
             result.stdout.trim()
@@ -48,8 +45,9 @@ fn render_script(command: &str, args: Value) -> Result<String, String> {
         "args": args,
     });
     let payload = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    Ok(include_str!("skill_manager.py")
-        .replace("__AGENTBRO_REQUEST_B64__", &base64_encode(&payload)))
+    let script = include_str!("skill_manager.py")
+        .replace("__AGENTBRO_REQUEST_B64__", &base64_encode(&payload));
+    Ok(format!("{REMOTE_HOOK_SETTINGS}\n{script}"))
 }
 
 struct StagedLocalSource {
@@ -129,8 +127,9 @@ async fn stage_local_skill_source(
     Ok(Some(StagedLocalSource { upload_id }))
 }
 
-fn command_timeout(command: &str) -> u64 {
+fn command_timeout(command: &str, args: &Value) -> u64 {
     match command {
+        "get_skill_pack_fingerprints" if args["includeSources"].as_bool() == Some(true) => 360,
         "execute_marketplace_skill_batch"
         | "import_github_repo_skills"
         | "restore_skill_pack_member"
@@ -156,8 +155,17 @@ mod tests {
 
     #[test]
     fn install_commands_receive_a_longer_timeout() {
-        assert_eq!(command_timeout("execute_add_center_skill"), 360);
-        assert_eq!(command_timeout("skill_manager_overview"), 35);
+        let empty = serde_json::json!({});
+        assert_eq!(command_timeout("execute_add_center_skill", &empty), 360);
+        assert_eq!(command_timeout("skill_manager_overview", &empty), 35);
+        assert_eq!(command_timeout("get_skill_pack_fingerprints", &empty), 35);
+        assert_eq!(
+            command_timeout(
+                "get_skill_pack_fingerprints",
+                &serde_json::json!({"includeSources": true})
+            ),
+            360
+        );
         assert_eq!(
             REMOTE_RUNNER_COMMAND,
             "\"${SHELL:-/bin/bash}\" -lc 'python3 -'"
@@ -195,6 +203,146 @@ mod unix_tests {
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn remote_npm_operations_use_the_reviewed_installation() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("isolated remote home");
+        let home = fixture.path().canonicalize().unwrap();
+        let selected = home.join("selected 工具链");
+        let default = home.join("npm default");
+        let package = |prefix: &Path| prefix.join("lib/node_modules/@openai/codex/package.json");
+        let binary = |prefix: &Path| prefix.join("bin/codex");
+        for (prefix, version) in [(&selected, "1.0.0"), (&default, "9.0.0")] {
+            let manifest = package(prefix);
+            std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            std::fs::write(
+                &manifest,
+                serde_json::json!({
+                    "name": "@openai/codex",
+                    "version": version,
+                    "bin": {"codex": "./cli.js"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let entry = manifest.with_file_name("cli.js");
+            std::fs::write(&entry, "#!/bin/sh\necho unexpected-version-probe\n").unwrap();
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::create_dir_all(prefix.join("bin")).unwrap();
+            std::os::unix::fs::symlink(entry, binary(prefix)).unwrap();
+        }
+        std::fs::create_dir_all(home.join(".codex/skills")).unwrap();
+        let tools = home.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let npm = tools.join("npm");
+        std::fs::write(
+            &npm,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+home = pathlib.Path.home()
+prefix = pathlib.Path(args[args.index("--prefix") + 1] if "--prefix" in args else os.environ["npm_config_prefix"])
+manifest = prefix / "lib/node_modules/@openai/codex/package.json"
+if args[0] == "view":
+    print(json.dumps(home.joinpath("registry-version").read_text()))
+    sys.exit(0)
+home.joinpath("npm-args.json").write_text(json.dumps(args))
+if args[0] == "uninstall":
+    prefix.joinpath("bin/codex").unlink()
+    manifest.unlink()
+elif args[2] != "@openai/codex":
+    updated = json.loads(manifest.read_text())
+    updated["version"] = args[2].rsplit("@", 1)[-1]
+    manifest.write_text(json.dumps(updated))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(home.join("registry-version"), "2.0.0").unwrap();
+        let current = home.join("current");
+        std::os::unix::fs::symlink(&selected, &current).unwrap();
+        let path =
+            std::env::join_paths([current.join("bin"), tools, "/usr/bin".into(), "/bin".into()])
+                .unwrap();
+        let run = |command, args| {
+            let script = format!(
+                "import os\nos.environ['PATH'] = {}\nos.environ['npm_config_prefix'] = {}\n{}",
+                serde_json::json!(path.to_str().unwrap()),
+                serde_json::json!(default),
+                render_script(command, args).unwrap(),
+            );
+            parse_script_output(execute_rendered_script(&home, &script))
+        };
+        let codex = || {
+            run("agent_list", serde_json::json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == "codex")
+                .unwrap()
+                .clone()
+        };
+        let arguments =
+            serde_json::json!({"agentId": "codex", "expectedBinaryPath": binary(&selected)});
+        let original_default = std::fs::read(package(&default)).unwrap();
+        assert_eq!(codex()["binaryPath"], arguments["expectedBinaryPath"]);
+        assert_eq!(codex()["installedVersion"], "1.0.0");
+
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(&default, &current).unwrap();
+        assert!(run("agent_uninstall", arguments.clone())
+            .unwrap_err()
+            .contains("selected a different Agent launcher"));
+        assert!(!home.join("npm-args.json").exists());
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(&selected, &current).unwrap();
+
+        run("agent_update", arguments.clone()).unwrap();
+        assert_eq!(codex()["installedVersion"], "2.0.0");
+        let trace = home.join("npm-args.json");
+        let argv: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        assert_eq!(
+            argv,
+            serde_json::json!(["install", "-g", "@openai/codex@2.0.0", "--prefix", selected])
+        );
+        std::fs::remove_file(&trace).unwrap();
+        for older in ["1.9.0", "2.0.0-rc.9", "2.0.0+build"] {
+            std::fs::write(home.join("registry-version"), older).unwrap();
+            run("agent_update", arguments.clone()).unwrap();
+            assert_eq!(codex()["installedVersion"], "2.0.0");
+            assert!(!trace.exists());
+        }
+        run("agent_uninstall", arguments).unwrap();
+        let residual = codex();
+        assert_eq!(residual["status"], "installed");
+        assert!(residual["binaryPath"].is_null());
+        assert!(residual["uninstallCommand"].is_null());
+        assert!(!binary(&selected).exists());
+        assert!(binary(&default).exists());
+        assert_eq!(std::fs::read(package(&default)).unwrap(), original_default);
+        run("agent_install", serde_json::json!({"agentId": "codex"})).unwrap();
+        let argv: Value =
+            serde_json::from_slice(&std::fs::read(home.join("npm-args.json")).unwrap()).unwrap();
+        assert_eq!(argv, serde_json::json!(["install", "-g", "@openai/codex"]));
+
+        std::fs::write(binary(&selected), "#!/bin/sh\necho standalone\n").unwrap();
+        std::fs::set_permissions(binary(&selected), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let external = codex();
+        assert_eq!(external["status"], "installed");
+        assert_eq!(external["installedVersion"], "standalone");
+        assert!(external["updateCommand"].is_null());
+        assert!(external["uninstallCommand"].is_null());
+        assert!(
+            run("agent_uninstall", serde_json::json!({"agentId": "codex"}))
+                .unwrap_err()
+                .contains("Could not identify the npm installation")
+        );
+        assert!(binary(&selected).exists());
+        assert_eq!(std::fs::read(package(&default)).unwrap(), original_default);
+    }
 
     #[test]
     fn remote_snapshot_refresh_and_write_failure_preserve_complete_files() {
@@ -442,6 +590,59 @@ json.dump = fail_snapshot_write
             contents
         );
         assert!(!filtered.join("output").exists());
+
+        let edited_path = home.path().join(".agentbro/skills/demo/SKILL.md");
+        std::fs::write(&edited_path, format!("{contents}\nEdited on this host.\n")).unwrap();
+        let edited_export = run_script(
+            home.path(),
+            "get_skill_pack_fingerprints",
+            serde_json::json!({ "skillIds": ["demo", "restored"], "includeSources": true }),
+        );
+        assert!(edited_export[0]["fingerprint"].is_string());
+        assert_ne!(
+            edited_export[0]["fingerprint"],
+            fingerprints[0]["fingerprint"]
+        );
+        assert!(edited_export[0].get("source").is_none());
+        assert_eq!(edited_export[1]["source"], fingerprints[0]["source"]);
+    }
+
+    #[test]
+    fn remote_custom_agent_names_keep_legacy_ids_and_distinguish_unicode_names() {
+        let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary remote home");
+        let command = "add_custom_agent";
+        let args = |name: &str, id: Option<&str>| {
+            serde_json::json!({ "config": {
+                "id": id,
+                "displayName": name,
+                "globalSkillsDir": "~/skills"
+            } })
+        };
+        let legacy = run_script(
+            home.path(),
+            command,
+            args("研发 Claude", Some("custom-claude")),
+        );
+        assert_eq!(legacy["id"], "custom-claude");
+        let sibling = run_script(home.path(), command, args("运维 Claude", None));
+        assert_ne!(sibling["id"], legacy["id"]);
+        let other = run_script(home.path(), command, args("测试 Claude", None));
+        assert_ne!(other["id"], sibling["id"]);
+        let unicode = run_script(home.path(), command, args(" 研发助手 ", None));
+        assert_eq!(unicode["displayName"], "研发助手");
+        assert_eq!(
+            unicode["id"],
+            "custom-unicode-1b18e79ddcc903d4cdd035e65afe757205a1b412f9e0ac2bd6103993d816edfa"
+        );
+        for name in ["研发 Claude", "研发助手"] {
+            let error = run_script_error(home.path(), command, args(name, None));
+            assert!(error.contains("Agent already exists"), "{error}");
+        }
+        let agents = run_script(home.path(), "agent_list", serde_json::json!({}));
+        assert!(agents.as_array().unwrap().iter().any(|agent| {
+            agent["id"] == unicode["id"] && agent["displayName"] == "研发助手"
+        }));
     }
 
     #[test]
@@ -487,6 +688,7 @@ json.dump = fail_snapshot_write
             serde_json::json!({ "config": config }),
         );
         let id = added["id"].as_str().expect("custom Agent identity");
+        assert_eq!(id, "custom-company-claude");
         let agents = run_script(path, "list_managed_agents_v2", serde_json::json!({}));
         let agent = agents
             .as_array()
@@ -553,6 +755,421 @@ json.dump = fail_snapshot_write
     }
 
     #[test]
+    fn remote_project_scans_preserve_the_last_completion_for_a_missing_directory() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("project");
+        let other = home.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let registered = run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({ "rootPath": &root }),
+        );
+        run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({ "rootPath": &other }),
+        );
+        let id = registered["id"].as_str().unwrap();
+        let state_path = home.path().join(".agentbro/skill-manager-remote.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let previous = "2000-01-01T00:00:00Z";
+        state["projects"][id]["lastScannedAt"] = serde_json::json!(previous);
+        let before = serde_json::to_vec(&state).unwrap();
+        std::fs::write(&state_path, &before).unwrap();
+
+        let args = serde_json::json!({ "projectId": id });
+        let detail = run_script(home.path(), "get_skill_project_detail_v2", args.clone());
+        assert_eq!(detail["lastScannedAt"], previous);
+        let moved = root.with_file_name("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        let missing = run_script(home.path(), "scan_skill_project_v2", args.clone());
+        assert_eq!(missing["lastScannedAt"], previous);
+        assert_eq!(missing["health"][0]["kind"], "project_missing");
+        let projects = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        assert_eq!(projects.as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+        std::fs::rename(moved, root).unwrap();
+        let recovered = run_script(home.path(), "scan_skill_project_v2", args);
+        assert_ne!(recovered["lastScannedAt"], previous);
+        assert_eq!(recovered["issueCount"], 0);
+    }
+
+    #[test]
+    fn remote_project_inventory_reports_scoped_resources_and_instruction_owners() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("Project with spaces");
+        let other = home.path().join("Other project");
+        let write = |root: &Path, relative: &str, content: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            &root,
+            ".claude/settings.json",
+            r#"{"enabledPlugins":{"review@team":true,"shared@team":true}}"#,
+        );
+        write(
+            &root,
+            ".claude/settings.local.json",
+            r#"{"enabledPlugins":{"review@team":false}}"#,
+        );
+        write(
+            &root,
+            ".mcp.json",
+            r#"{"mcpServers":{"project-tools":{"command":"unused-mcp-fixture","args":["--stdio"],"env":{"API_TOKEN":"fixture-env-value"}}}}"#,
+        );
+        write(
+            &root,
+            ".codex/project-settings",
+            r#"[mcp_servers.remote]
+url = "https://example.invalid/mcp?token=fixture-query-value"
+http_headers = { Authorization = "Bearer fixture-header-value" }
+[plugins."extra@team"]
+enabled = false
+"#,
+        );
+        std::os::unix::fs::symlink("project-settings", root.join(".codex/config.toml")).unwrap();
+        for relative in [
+            "AGENTS.md",
+            "AGENTS.override.md",
+            ".claude/CLAUDE.md",
+            ".github/copilot-instructions.md",
+        ] {
+            write(&root, relative, "# Work in this project\n");
+        }
+        write_remote_skill(&root.join(".agents/skills/demo"), "Demo", "Project skill");
+        write(
+            &other,
+            ".kimi-code/mcp.json",
+            r#"{"mcp_servers":{"another-project":{"command":"unused-other-fixture"}}}"#,
+        );
+        write(
+            home.path(),
+            ".claude/settings.json",
+            r#"{"enabledPlugins":{"home-only@team":true}}"#,
+        );
+        let add = |root: &Path| {
+            run_script(
+                home.path(),
+                "add_skill_project_v2",
+                serde_json::json!({"rootPath": root}),
+            )
+        };
+
+        let detail = add(&root);
+        assert_eq!(detail["detectedAgentCount"], 3);
+        assert_eq!(detail["skillCount"], 1);
+        assert_eq!(detail["instructionCount"], 4);
+        let canonical = root.canonicalize().unwrap();
+        let owners: std::collections::BTreeMap<_, _> = detail["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| {
+                let relative = Path::new(file["path"].as_str().unwrap())
+                    .strip_prefix(&canonical)
+                    .unwrap();
+                (
+                    relative.to_str().unwrap(),
+                    file["agentId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            owners,
+            std::collections::BTreeMap::from([
+                ("AGENTS.md", "codex"),
+                ("AGENTS.override.md", "codex"),
+                (".claude/CLAUDE.md", "claude-code"),
+                (".github/copilot-instructions.md", "copilot"),
+            ])
+        );
+        let agents = detail["agents"].as_array().unwrap();
+        for agent in agents {
+            for role in [
+                "skillsDirs",
+                "configPaths",
+                "mcpConfigPaths",
+                "pluginConfigPaths",
+            ] {
+                assert!(agent[role]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|path| Path::new(path.as_str().unwrap()).exists()));
+            }
+        }
+        let agent = |id| agents.iter().find(|agent| agent["agentId"] == id).unwrap();
+        let claude = agent("claude-code");
+        assert_eq!(claude["mcpServers"][0]["name"], "project-tools");
+        assert_eq!(
+            claude["mcpServers"][0]["args"],
+            serde_json::json!(["--stdio"])
+        );
+        assert_eq!(claude["mcpServers"][0]["valid"], true);
+        assert_eq!(claude["plugins"].as_array().unwrap().len(), 2);
+        assert_eq!(claude["plugins"][0]["id"], "review@team");
+        assert_eq!(claude["plugins"][0]["enabled"], false);
+        let codex = agent("codex");
+        let parser_available = execute_rendered_script(
+            home.path(),
+            "try:\n    import tomllib\nexcept ImportError:\n    import tomli\n",
+        )
+        .status
+        .success();
+        if parser_available {
+            assert_eq!(detail["issueCount"], 0);
+            assert_eq!(detail["mcpCount"], 2);
+            assert_eq!(detail["pluginCount"], 3);
+            assert_eq!(
+                codex["mcpServers"][0]["command"],
+                "https://example.invalid/mcp"
+            );
+            assert_eq!(codex["plugins"][0]["id"], "extra@team");
+            assert_eq!(codex["plugins"][0]["enabled"], false);
+        } else {
+            assert_eq!(detail["issueCount"], 1);
+            assert_eq!(detail["mcpCount"], 1);
+            assert_eq!(detail["pluginCount"], 2);
+            assert!(codex["health"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Python 3.11"));
+        }
+        assert!(!detail.to_string().contains("fixture-env-value"));
+        assert!(!detail.to_string().contains("fixture-query-value"));
+        assert!(!detail.to_string().contains("fixture-header-value"));
+
+        let other_detail = add(&other);
+        assert_eq!(other_detail["detectedAgentCount"], 1);
+        assert_eq!(other_detail["mcpCount"], 1);
+        assert_eq!(other_detail["pluginCount"], 0);
+        assert_eq!(other_detail["instructionCount"], 0);
+        assert_eq!(other_detail["agents"][0]["agentId"], "kimi");
+        assert_eq!(
+            other_detail["agents"][0]["mcpServers"][0]["name"],
+            "another-project"
+        );
+
+        let list = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        let summary = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == detail["id"])
+            .unwrap();
+        for key in ["mcpCount", "pluginCount", "instructionCount", "issueCount"] {
+            assert_eq!(summary[key], detail[key]);
+        }
+    }
+
+    #[test]
+    fn remote_project_inventory_keeps_partial_results_after_resource_errors() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("workspace");
+        let claude = root.join(".claude");
+        let kimi = root.join(".kimi-code");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&kimi).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"malformed": "#).unwrap();
+        std::fs::write(
+            claude.join("settings.local.json"),
+            r#"{"enabledPlugins":{"working@team":true,"invalid@team":"not a boolean"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"valid":{"command":"unused-mcp-fixture"},"invalid":17}}"#,
+        )
+        .unwrap();
+        let outside = home.path().join("outside.json");
+        std::fs::write(
+            &outside,
+            r#"{"mcpServers":{"outside":{"command":"do-not-read"}}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, kimi.join("mcp.json")).unwrap();
+        let detail = run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({"rootPath": root}),
+        );
+        assert_eq!(detail["detectedAgentCount"], 2);
+        assert_eq!(detail["issueCount"], 4);
+        let agents = detail["agents"].as_array().unwrap();
+        let claude = &agents[0];
+        assert_eq!(claude["agentId"], "claude-code");
+        assert_eq!(claude["health"].as_array().unwrap().len(), 3);
+        assert_eq!(claude["mcpServers"][0]["name"], "valid");
+        assert_eq!(claude["plugins"][0]["id"], "working@team");
+        let kimi = &agents[1];
+        assert_eq!(kimi["agentId"], "kimi");
+        assert_eq!(kimi["health"][0]["agentId"], "kimi");
+        assert_eq!(kimi["mcpConfigPaths"], serde_json::json!([]));
+        assert_eq!(kimi["mcpServers"], serde_json::json!([]));
+        assert!(!detail.to_string().contains("do-not-read"));
+    }
+
+    #[test]
+    fn remote_project_favorites_persist_without_scanning_and_return_agent_names() {
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = home.path().join("project");
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::write(root.join(".codex/config.toml"), "").unwrap();
+        let project = run_script(
+            home.path(),
+            "add_skill_project_v2",
+            serde_json::json!({ "rootPath": root }),
+        );
+        assert_eq!(project["pinned"], false);
+        assert_eq!(project["detectedAgents"]["codex"], "Codex");
+        let command = "set_skill_project_pinned_v2";
+        let args = |pinned| serde_json::json!({ "projectId": project["id"], "pinned": pinned });
+
+        run_script(home.path(), command, args(true));
+        let list = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        let updated = &list[0];
+        assert_eq!(updated["id"], project["id"]);
+        assert_eq!(updated["pinned"], true);
+        assert_eq!(updated["lastScannedAt"], project["lastScannedAt"]);
+        assert_eq!(updated["updatedAt"], project["updatedAt"]);
+        assert_eq!(updated["detectedAgents"], project["detectedAgents"]);
+
+        run_script(home.path(), command, args(false));
+        let detail = run_script(
+            home.path(),
+            "get_skill_project_detail_v2",
+            serde_json::json!({ "projectId": project["id"] }),
+        );
+        assert_eq!(detail["pinned"], false);
+        run_script(
+            home.path(),
+            "remove_skill_project_v2",
+            serde_json::json!({ "projectId": project["id"] }),
+        );
+        assert!(run_script_error(home.path(), command, args(true)).contains("Project not found"));
+    }
+
+    #[test]
+    fn remote_project_relocation_keeps_legacy_registration_and_persists_the_new_path() {
+        const LEGACY_ID: &str = "0123456789abcdef";
+        const CREATED: &str = "2000-01-01T00:00:00Z";
+        let home =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let old = home.path().join("old");
+        let new = home.path().join("项目 with spaces");
+        let other = home.path().join("other");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(old.join("AGENTS.md"), "# Project instructions\n").unwrap();
+
+        let add = |root: &Path| {
+            run_script(
+                home.path(),
+                "add_skill_project_v2",
+                serde_json::json!({ "rootPath": root }),
+            )
+        };
+        let original = add(&old);
+        add(&other);
+        let state_path = home.path().join(".agentbro/skill-manager-remote.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut registration = state["projects"]
+            .as_object_mut()
+            .unwrap()
+            .remove(original["id"].as_str().unwrap())
+            .unwrap();
+        registration["id"] = serde_json::json!(LEGACY_ID);
+        registration["createdAt"] = serde_json::json!(CREATED);
+        registration["pinned"] = serde_json::json!(true);
+        state["projects"][LEGACY_ID] = registration;
+        let before = serde_json::to_vec(&state).unwrap();
+        std::fs::write(&state_path, &before).unwrap();
+        assert_eq!(add(&old)["id"], LEGACY_ID);
+        let before = std::fs::read(&state_path).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+
+        let command = "update_skill_project_path_v2";
+        let relocate = |root: &Path| {
+            serde_json::json!({
+                "projectId": LEGACY_ID,
+                "expectedRootPath": original["rootPath"],
+                "rootPath": root,
+            })
+        };
+        let error = run_script_error(home.path(), command, relocate(&other));
+        assert!(
+            error.contains("already registered as another project"),
+            "{error}"
+        );
+        let error = run_script_error(home.path(), command, relocate(&old));
+        assert!(
+            error.contains("Project directory does not exist"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+        let updated = run_script(home.path(), command, relocate(&new));
+        let canonical = new.canonicalize().unwrap();
+        assert_eq!(updated["id"], LEGACY_ID);
+        assert_eq!(updated["createdAt"], CREATED);
+        assert_eq!(updated["rootPath"], canonical.to_str().unwrap());
+        assert_eq!(
+            updated["instructions"][0]["path"],
+            canonical.join("AGENTS.md").to_str().unwrap()
+        );
+        assert_eq!(updated["health"], serde_json::json!([]));
+        assert!(updated["lastScannedAt"].is_string());
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(state["projects"][LEGACY_ID]["pinned"], true);
+        assert_eq!(
+            state["projects"][LEGACY_ID]["rootPath"],
+            updated["rootPath"]
+        );
+        let error = run_script_error(home.path(), command, relocate(&new));
+        assert!(error.contains("The project path changed"), "{error}");
+        let error = run_script_error(
+            home.path(),
+            "install_center_skills_to_project_v2",
+            serde_json::json!({
+                "projectId": LEGACY_ID,
+                "expectedRootPath": original["rootPath"],
+                "agentId": "codex",
+                "skillIds": ["unavailable"],
+                "requestedMode": "copy"
+            }),
+        );
+        assert!(error.contains("The project path changed"), "{error}");
+        assert_eq!(add(&new)["id"], LEGACY_ID);
+        std::fs::create_dir(&old).unwrap();
+        assert_ne!(add(&old)["id"], LEGACY_ID);
+        let remove = "remove_skill_project_v2";
+        let remove_args =
+            |root: &Value| serde_json::json!({ "projectId": LEGACY_ID, "expectedRootPath": root });
+        let error = run_script_error(home.path(), remove, remove_args(&original["rootPath"]));
+        assert!(error.contains("The project path changed"), "{error}");
+        for _ in 0..2 {
+            run_script(home.path(), remove, remove_args(&updated["rootPath"]));
+        }
+        let rows = run_script(home.path(), "list_skill_projects_v2", serde_json::json!({}));
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(new.join("AGENTS.md")).unwrap(),
+            "# Project instructions\n"
+        );
+    }
+
+    #[test]
     fn remote_project_skill_install_keeps_writes_inside_the_registered_project() {
         let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
             .expect("temporary remote home");
@@ -567,6 +1184,7 @@ json.dump = fail_snapshot_write
         let install_args = |agent: &Value| {
             serde_json::json!({
                 "projectId": registered["id"],
+                "expectedRootPath": registered["rootPath"],
                 "agentId": agent,
                 "skillIds": ["demo"],
                 "requestedMode": "copy"
@@ -818,6 +1436,219 @@ json.dump = fail_snapshot_write
     }
 
     #[test]
+    fn remote_reviewed_pack_requires_current_members_and_targets() {
+        let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary remote home");
+        let home = home.path();
+        let center = home.join(".agentbro/skills");
+        let agent = home.join(".claude/skills");
+        write_remote_skill(&center.join("review"), "Review", "Review instructions");
+        write_remote_skill(&center.join("release"), "Release", "Release checklist");
+        let save = |ids: &[&str]| {
+            run_script(
+                home,
+                "execute_upsert_skill_pack",
+                serde_json::json!({
+                    "pack": {"id": "team", "name": "Team", "skillIds": ids},
+                }),
+            )
+        };
+        save(&["review"]);
+        let args = serde_json::json!({
+            "packId": "team", "targetAgents": ["claude-code"], "requestedMode": "copy",
+        });
+        let preview = run_script(home, "preview_apply_skill_pack", args.clone());
+        let mut reviewed = args.clone();
+        reviewed["reviewedPreview"] = preview;
+        for (key, changed) in [
+            ("targetAgents", serde_json::json!(["codex"])),
+            ("requestedMode", serde_json::json!("link")),
+        ] {
+            let mut mismatch = reviewed.clone();
+            mismatch[key] = changed;
+            let error = run_script_error(home, "execute_apply_skill_pack", mismatch);
+            assert!(error.contains("Preview distribution again"), "{error}");
+        }
+        assert!(!home.join(".codex/skills").exists());
+        save(&["review", "release"]);
+        let error = run_script_error(home, "execute_apply_skill_pack", reviewed);
+        assert!(error.contains("Preview distribution again"), "{error}");
+        assert!(!agent.exists());
+
+        let applied = run_script(home, "execute_apply_skill_pack", args);
+        assert_eq!(applied["changes"].as_array().unwrap().len(), 2);
+        assert!(agent.join("release/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn remote_reviewed_distribution_rejects_changed_sources_and_resolved_paths() {
+        let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary remote home");
+        let home = home.path();
+        let source = home.join(".agentbro/skills/review");
+        write_remote_skill(&source, "Review", "Original instructions");
+        let first = home.join("first-profile");
+        let second = home.join("second-profile");
+        let skills = home.join(".claude/skills");
+        for dir in [first.as_path(), second.as_path(), skills.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&first, &skills).unwrap();
+        let args = serde_json::json!({
+            "skillIds": ["review"], "targetAgents": ["claude-code"], "requestedMode": "copy",
+        });
+        let preview = || run_script(home, "preview_distribute_skill", args.clone());
+        let stale_source = preview();
+        write_remote_skill(&source, "Review", "Updated instructions");
+        let execute = "execute_distribute_skill";
+        let error = run_script_error(home, execute, serde_json::json!({"preview": stale_source}));
+        assert!(error.contains("Preview distribution again"), "{error}");
+        assert!(!first.join("review").exists());
+
+        let stale_path = preview();
+        std::fs::remove_file(&skills).unwrap();
+        std::os::unix::fs::symlink(&second, &skills).unwrap();
+        let error = run_script_error(home, execute, serde_json::json!({"preview": stale_path}));
+        assert!(error.contains("Preview distribution again"), "{error}");
+        assert!(!second.join("review").exists());
+        run_script(home, execute, serde_json::json!({"preview": preview()}));
+        assert_eq!(
+            std::fs::read(second.join("review/SKILL.md")).unwrap(),
+            std::fs::read(source.join("SKILL.md")).unwrap(),
+        );
+    }
+
+    #[test]
+    fn remote_reviewed_pack_keeps_conflicts_until_all_choices_are_current() {
+        let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary remote home");
+        let home = home.path();
+        let center = home.join(".agentbro/skills");
+        let agent = home.join(".claude/skills");
+        for id in ["review", "skip", "clean"] {
+            write_remote_skill(&center.join(id), id, "Center version");
+        }
+        write_remote_skill(&agent.join("review"), "Review", "Agent version");
+        write_remote_skill(&agent.join("skip"), "Skip", "Keep this version");
+        run_script(
+            home,
+            "execute_upsert_skill_pack",
+            serde_json::json!({
+                "pack": {"id": "team", "name": "Team", "skillIds": ["review", "skip", "clean"]},
+            }),
+        );
+        let args = serde_json::json!({
+            "packId": "team", "targetAgents": ["claude-code"], "requestedMode": "copy",
+        });
+        let execute = "execute_apply_skill_pack";
+        let initial = run_script(home, execute, args.clone());
+        assert_eq!(initial["blockers"].as_array().unwrap().len(), 2);
+        assert!(!agent.join("clean").exists());
+        let pack = || {
+            run_script(
+                home,
+                "get_skill_pack_detail",
+                serde_json::json!({"packId": "team"}),
+            )
+        };
+        assert_eq!(pack()["appliedAgents"], serde_json::json!([]));
+
+        let sync = run_script(
+            home,
+            "execute_sync_skill_pack_to_agents",
+            serde_json::json!({
+                "packId": "team", "targetAgents": ["claude-code", "codex"],
+            }),
+        );
+        assert_eq!(sync["status"], "partial");
+        assert_eq!(sync["agents"][0]["status"], "failed");
+        assert_eq!(sync["agents"][1]["status"], "synced");
+        assert!(!agent.join("clean").exists());
+
+        let mut reviewed = args.clone();
+        reviewed["reviewedPreview"] = initial;
+        reviewed["blockerDecisions"] = serde_json::json!([
+            {"skillId": "review", "agentId": "claude-code", "action": "overwrite"},
+            {"skillId": "skip", "agentId": "claude-code", "action": "skip"},
+        ]);
+        write_remote_skill(&agent.join("review"), "Review", "Latest Agent edit");
+        let error = run_script_error(home, execute, reviewed.clone());
+        assert!(error.contains("Preview distribution again"), "{error}");
+        assert!(!agent.join("clean").exists());
+        assert!(std::fs::read_to_string(agent.join("review/SKILL.md"))
+            .unwrap()
+            .contains("Latest Agent edit"));
+
+        reviewed["reviewedPreview"] = run_script(home, "preview_apply_skill_pack", args);
+        let error = run_script_error_with_prelude(
+            home,
+            execute,
+            reviewed.clone(),
+            r#"
+_copytree = shutil.copytree
+def copytree_with_concurrent_edit(source, destination, *args, **kwargs):
+    result = _copytree(source, destination, *args, **kwargs)
+    if pathlib.Path(destination).name == "staged":
+        (HOME / ".claude/skills/review/SKILL.md").write_text("Edited while the replacement was staged")
+    return result
+shutil.copytree = copytree_with_concurrent_edit
+"#,
+        );
+        assert!(error.contains("Preview distribution again"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(agent.join("review/SKILL.md")).unwrap(),
+            "Edited while the replacement was staged",
+        );
+        assert!(!agent.join("clean").exists());
+
+        reviewed["reviewedPreview"] =
+            run_script(home, "preview_apply_skill_pack", reviewed.clone());
+        let failure = run_script_error_with_prelude(
+            home,
+            execute,
+            reviewed.clone(),
+            r#"
+_replace = os.replace
+def fail_to_activate_staged_skill(source, destination):
+    if pathlib.Path(source).name == "staged":
+        raise OSError("Fixture could not activate the replacement")
+    return _replace(source, destination)
+os.replace = fail_to_activate_staged_skill
+"#,
+        );
+        assert!(failure.contains("Fixture could not activate the replacement"));
+        assert_eq!(
+            std::fs::read_to_string(agent.join("review/SKILL.md")).unwrap(),
+            "Edited while the replacement was staged",
+        );
+        assert!(!agent.join("clean").exists());
+
+        let result = run_script(home, execute, reviewed);
+        assert_eq!(result["blockers"], serde_json::json!([]));
+        assert_eq!(
+            std::fs::read(agent.join("review/SKILL.md")).unwrap(),
+            std::fs::read(center.join("review/SKILL.md")).unwrap(),
+        );
+        assert!(std::fs::read_to_string(agent.join("skip/SKILL.md"))
+            .unwrap()
+            .contains("Keep this version"));
+        let detail = run_script(
+            home,
+            "get_agent_detail_v2",
+            serde_json::json!({"agentId": "claude-code"}),
+        );
+        let skipped = detail["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["skillId"] == "skip")
+            .unwrap();
+        assert_eq!(skipped["claims"][0]["claimType"], "direct");
+        assert_eq!(detail["appliedPacks"][0]["memberCount"], 2);
+        assert_eq!(pack()["appliedAgents"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn remote_one_click_takeover_preserves_center_and_links_matching_agent_copies() {
         let home = std::env::temp_dir().join(format!(
             "agentbro-remote-center-takeover-{}",
@@ -960,6 +1791,19 @@ os.replace = _agentbro_fail_link_activation
         let imported = run_script(home.path(), command, args(reviewed.clone(), false));
         assert_eq!(imported["members"][0]["skillId"], "review");
         assert_eq!(imported["appliedAgents"], serde_json::json!([]));
+
+        let mut migration = args(reviewed.clone(), false);
+        migration["manifest"]["version"] = serde_json::json!(4);
+        migration["manifest"]["suggestedAgentIds"] =
+            serde_json::json!(["claude-code", "future-agent"]);
+        let migrated = run_script(home.path(), command, migration.clone());
+        assert_eq!(migrated["members"][0]["skillId"], "review");
+        assert_eq!(migrated["appliedAgents"], serde_json::json!([]));
+        assert!(!home.path().join(".claude/skills/review").exists());
+
+        migration["manifest"]["suggestedAgentIds"] = serde_json::json!(["../claude-code"]);
+        let error = run_script_error(home.path(), command, migration);
+        assert!(error.contains("Suggested Agent IDs"));
 
         text[0] = b'y';
         std::fs::write(docs.join("notes.txt"), &text).unwrap();
@@ -1136,6 +1980,260 @@ os.replace = _agentbro_fail_link_activation
             .expect("preserved target");
         assert_eq!(selected["claims"].as_array().unwrap().len(), 1);
         assert_eq!(selected["claims"][0]["packId"], "partner");
+        std::fs::remove_dir_all(home).expect("remove test home");
+    }
+
+    #[test]
+    fn remote_claude_program_status_reads_hook_commands_in_the_active_profile() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("temporary remote home");
+        let home = fixture.path().canonicalize().unwrap();
+        let profiles = home.join("Claude profiles");
+        let active = profiles.join("Active profile");
+        let default = home.join(".claude");
+        let bridge = home.join(".agentbro/remote");
+        for directory in [&active, &default, &bridge] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(bridge.join("hook.py"), "# shared bridge").unwrap();
+        std::fs::write(
+            default.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"python3 ~/.agentbro/remote/hook.py"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            active.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo ~/.agentbro/remote/hook.py"}]}]}}"#,
+        )
+        .unwrap();
+
+        let query = |configured| {
+            let programs = run_script_in_claude_profile(
+                &home,
+                configured,
+                "agent_list",
+                serde_json::json!({}),
+            )
+            .unwrap();
+            programs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|program| program["id"] == "claude-code")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(query(None)["hooksInstalled"], true);
+        let configured = query(Some("~/Claude profiles/Active profile"));
+        assert_eq!(configured["configDir"], active.to_str().unwrap());
+        assert_eq!(configured["hooksInstalled"], false);
+    }
+
+    #[test]
+    fn remote_claude_pack_claims_and_removals_follow_the_reviewed_profile() {
+        let home =
+            std::env::temp_dir().join(format!("agentbro-remote-claude-{}", uuid::Uuid::new_v4()));
+        write_remote_skill(&home.join(".agentbro/skills/ship"), "ship", "center\n");
+        let home = home.canonicalize().expect("canonical test home");
+        let profile_a = home.join("Claude team A");
+        let profile_b = home.join("Claude team B");
+        std::fs::create_dir(&profile_a).expect("create configured profile");
+        std::fs::write(
+            profile_a.join("settings.json"),
+            r#"{"enabledPlugins":{"tools@team":true}}"#,
+        )
+        .expect("write profile settings");
+        write_remote_skill(
+            &home.join(".claude/skills/local-only"),
+            "local-only",
+            "default\n",
+        );
+        write_remote_skill(
+            &profile_b.join("skills/local-only"),
+            "local-only",
+            "team B\n",
+        );
+        write_remote_skill(&profile_b.join("skills/ship"), "ship", "center\n");
+
+        let a = profile_a.to_str();
+        let b = profile_b.to_str();
+        let request =
+            |profile, command, args| run_script_in_claude_profile(&home, profile, command, args);
+        let call = |profile, command, args| {
+            request(profile, command, args).expect("remote request succeeds")
+        };
+        let agent = serde_json::json!({"agentId": "claude-code"});
+        let pack = serde_json::json!({"packId": "team"});
+        let apply = serde_json::json!({"packId": "team", "targetAgents": ["claude-code"], "requestedMode": "copy"});
+        let revoke = serde_json::json!({"packId": "team", "agentId": "claude-code"});
+        let member =
+            serde_json::json!({"packId": "team", "skillId": "ship", "alsoRemoveTargets": true});
+        for id in ["team", "legacy"] {
+            call(
+                None,
+                "execute_upsert_skill_pack",
+                serde_json::json!({"pack": {"id": id, "skillIds": ["ship"]}}),
+            );
+        }
+        call(None, "execute_apply_skill_pack", apply.clone());
+        let state_path = home.join(".agentbro/skill-manager-remote.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        state["packs"]["legacy"]["appliedAgents"] = serde_json::json!(["claude-code"]);
+        std::fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let default = call(None, "get_agent_detail_v2", agent.clone());
+        assert_eq!(default["skills"][0]["id"], "claude-code::ship");
+        assert_eq!(default["skills"][0]["claims"].as_array().unwrap().len(), 2);
+
+        let detail_a = call(a, "get_agent_detail_v2", agent.clone());
+        assert_eq!(
+            detail_a["skillsDir"],
+            profile_a.join("skills").to_str().unwrap()
+        );
+        assert_eq!(
+            detail_a["configPath"],
+            profile_a.join("settings.json").to_str().unwrap()
+        );
+        assert_eq!(
+            detail_a["pluginDir"],
+            profile_a.join("plugins/cache").to_str().unwrap()
+        );
+        assert_eq!(
+            detail_a["mcpConfigPath"],
+            home.join(".claude.json").to_str().unwrap()
+        );
+        assert_eq!(detail_a["plugins"][0]["id"], "tools@team");
+        assert_eq!(detail_a["appliedPacks"], serde_json::json!([]));
+        let programs = call(a, "agent_list", serde_json::json!({}));
+        let claude = programs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "claude-code")
+            .unwrap();
+        assert_eq!(claude["status"], "installed");
+        assert_eq!(claude["skillsDir"], detail_a["skillsDir"]);
+
+        let preview_a = call(a, "preview_apply_skill_pack", apply.clone());
+        assert_eq!(
+            preview_a["changes"][0]["targetPath"],
+            profile_a.join("skills/ship").to_str().unwrap()
+        );
+        let mut apply_a = apply.clone();
+        apply_a["reviewedPreview"] = preview_a;
+        let failure = request(b, "execute_apply_skill_pack", apply_a.clone()).unwrap_err();
+        assert!(failure.contains("Preview distribution again"), "{failure}");
+        call(a, "execute_apply_skill_pack", apply_a);
+        let applied_a = call(a, "get_agent_detail_v2", agent.clone());
+        let id_a = &applied_a["skills"][0]["id"];
+        assert_ne!(id_a, &default["skills"][0]["id"]);
+        assert_eq!(applied_a["appliedPacks"][0]["memberCount"], 1);
+        let alias = home.join("team alias");
+        std::os::unix::fs::symlink(&profile_a, &alias).unwrap();
+        let via_alias = call(alias.to_str(), "get_agent_detail_v2", agent.clone());
+        assert_eq!(via_alias["skills"][0]["id"], *id_a);
+        assert_eq!(via_alias["appliedPacks"], applied_a["appliedPacks"]);
+
+        let detail_b = call(b, "get_agent_detail_v2", agent.clone());
+        assert_eq!(detail_b["skills"][0]["claims"][0]["claimType"], "direct");
+        assert_eq!(detail_b["appliedPacks"], serde_json::json!([]));
+        let picker = call(b, "skill_pack_picker_data", serde_json::json!({}));
+        assert_eq!(
+            picker["appliedByAgent"]["claude-code"],
+            serde_json::json!([])
+        );
+        let failure = request(
+            b,
+            "delete_skill_target_distribution",
+            serde_json::json!({"targetId": id_a}),
+        )
+        .unwrap_err();
+        assert!(failure.contains("Target not found"), "{failure}");
+        let failure = request(
+            b,
+            "delete_unmanaged_agent_skill",
+            serde_json::json!({"agentId": "claude-code", "unmanagedId": "claude-code::local-only"}),
+        )
+        .unwrap_err();
+        assert!(failure.contains("Unmanaged Skill not found"), "{failure}");
+        call(b, "execute_apply_skill_pack", apply);
+
+        let mut revoke_a = revoke.clone();
+        revoke_a["reviewedPreview"] =
+            call(a, "preview_remove_skill_pack_from_agent", revoke.clone());
+        let failure = request(b, "execute_remove_skill_pack_from_agent", revoke_a).unwrap_err();
+        assert!(failure.contains("Preview the removal again"), "{failure}");
+        let mut stale_toggle = revoke.clone();
+        stale_toggle["reviewedPreview"] =
+            serde_json::json!({"targetScope": applied_a["targetScope"]});
+        let failure = request(b, "execute_remove_skill_pack_from_agent", stale_toggle).unwrap_err();
+        assert!(failure.contains("Preview the removal again"), "{failure}");
+        let mut stale_member = member.clone();
+        stale_member["reviewedPreview"] = call(a, "preview_remove_skill_from_pack", member);
+        let failure = request(b, "execute_remove_skill_from_pack", stale_member).unwrap_err();
+        assert!(failure.contains("Preview the removal again"), "{failure}");
+        let mut stale_delete = serde_json::json!({"skillId": "ship", "removeLinked": true});
+        stale_delete["reviewedPreview"] =
+            call(a, "preview_delete_center_skill", stale_delete.clone());
+        let failure = request(b, "execute_delete_center_skill", stale_delete).unwrap_err();
+        assert!(failure.contains("Preview the removal again"), "{failure}");
+        assert!(home.join(".agentbro/skills/ship/SKILL.md").is_file());
+        assert!(profile_b.join("skills/ship/SKILL.md").is_file());
+        assert!(profile_b.join("skills/local-only/SKILL.md").is_file());
+
+        let mut revoke_b = revoke.clone();
+        revoke_b["reviewedPreview"] = call(b, "preview_remove_skill_pack_from_agent", revoke);
+        let revoked = call(b, "execute_remove_skill_pack_from_agent", revoke_b);
+        assert_eq!(revoked["removedTargets"], 1);
+        assert!(!profile_b.join("skills/ship").exists());
+        assert!(profile_a.join("skills/ship/SKILL.md").is_file());
+        assert!(home.join(".claude/skills/ship/SKILL.md").is_file());
+        let pack_a = call(a, "get_skill_pack_detail", pack.clone());
+        assert_eq!(pack_a["appliedAgents"][0]["agentId"], "claude-code");
+        let pack_b = call(b, "get_skill_pack_detail", pack.clone());
+        assert_eq!(pack_b["appliedAgents"], serde_json::json!([]));
+        let pack_default = call(None, "get_skill_pack_detail", pack);
+        assert_eq!(pack_default["appliedAgents"][0]["memberCount"], 1);
+        std::fs::remove_dir_all(home).expect("remove test home");
+    }
+
+    #[test]
+    fn remote_claude_profile_requires_one_usable_directory() {
+        let home = std::env::temp_dir().join(format!(
+            "agentbro-remote-claude-input-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let agent = serde_json::json!({"agentId": "claude-code"});
+        for profile in [" ", "relative/config", "/one,/two"] {
+            let detail = run_script_in_claude_profile(
+                &home,
+                Some(profile),
+                "get_agent_detail_v2",
+                agent.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                detail["skillsDir"],
+                home.join(".claude/skills").to_str().unwrap()
+            );
+            assert_eq!(
+                detail["configPath"],
+                home.join(".claude/settings.json").to_str().unwrap()
+            );
+        }
+        let detail = run_script_in_claude_profile(
+            &home,
+            Some(" ~/Claude profile "),
+            "get_agent_detail_v2",
+            agent,
+        )
+        .unwrap();
+        assert_eq!(
+            detail["skillsDir"],
+            home.join("Claude profile/skills").to_str().unwrap()
+        );
         std::fs::remove_dir_all(home).expect("remove test home");
     }
 
@@ -1542,6 +2640,78 @@ os.replace = _agentbro_fail_link_activation
         assert!(overlap_error.contains("unsafe center root"));
         assert!(overlap_shared.is_dir());
         std::fs::remove_dir_all(overlap_home).expect("remove overlap test home");
+    }
+
+    #[test]
+    fn remote_agent_cleanup_preserves_an_aliased_skill_directory() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = fixture.path();
+        let root = home.join(".claude/skills");
+        let managed = root.join("managed");
+        let unmanaged = root.join("unmanaged");
+        write_remote_skill(&home.join(".agentbro/skills/managed"), "Center", "center");
+        write_remote_skill(&managed, "Managed", "managed");
+        write_remote_skill(&unmanaged, "Unmanaged", "unmanaged");
+
+        let programs = || run_script(home, "agent_list", serde_json::json!({}));
+        let directories = |programs: &Value, id: &str| {
+            programs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == id)
+                .unwrap()["skillDirectories"]
+                .clone()
+        };
+        let reviewed = directories(&programs(), "claude-code");
+        let remote_agent = run_script(
+            home,
+            "get_agent_detail_v2",
+            serde_json::json!({ "agentId": "claude-code" }),
+        );
+        let remote_unmanaged = run_script(home, "list_unmanaged_v2", serde_json::json!({}));
+        let unmanaged_id = remote_unmanaged
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["agentId"] == "claude-code" && item["inferredSkillId"] == "unmanaged")
+            .unwrap()["id"]
+            .clone();
+        let target_id = &remote_agent["skills"][0]["id"];
+
+        let alias = home.join(".codex/skills");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let current = programs();
+        assert_eq!(
+            directories(&current, "codex")[0]["resolvedPath"],
+            reviewed[0]["resolvedPath"]
+        );
+        let review = serde_json::json!({ "agentId": "claude-code", "directories": reviewed });
+        let managed_args = serde_json::json!({ "targetIds": [target_id], "cleanupReview": review });
+        let unmanaged_args = serde_json::json!({
+            "agentId": "claude-code", "unmanagedId": unmanaged_id, "cleanupReview": review,
+        });
+        for (command, args) in [
+            ("delete_skill_target_distributions", managed_args.clone()),
+            ("delete_unmanaged_agent_skill", unmanaged_args.clone()),
+        ] {
+            let error = run_script_error(home, command, args);
+            assert!(
+                error.contains("SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED"),
+                "{error}"
+            );
+        }
+        assert!(managed.join("SKILL.md").is_file());
+        assert!(unmanaged.join("SKILL.md").is_file());
+
+        std::fs::remove_file(&alias).unwrap();
+        let result = run_script(home, "delete_skill_target_distributions", managed_args);
+        assert_eq!(result["deleted"], 1);
+        run_script(home, "delete_unmanaged_agent_skill", unmanaged_args);
+        assert!(!managed.exists());
+        assert!(!unmanaged.exists());
     }
 
     #[test]
@@ -2324,6 +3494,102 @@ os.fsync = retarget_after_staging"#,
     }
 
     #[test]
+    fn remote_opencode_mcp_inventory_reads_both_formats_from_user_config() {
+        let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("test home");
+        let config = std::fs::canonicalize(home.path())
+            .unwrap()
+            .join("xdg/opencode");
+        std::fs::create_dir_all(&config).expect("config directory");
+        let json = config.join("opencode.json");
+        let jsonc = config.join("opencode.jsonc");
+        let legacy = r#"{
+            "mcpServers": {"phantom": {"command": "wrong-format"}},
+            "mcp": {
+                "demo": {"type": "local", "command": ["fixture", "secret-in-arguments"], "enabled": false},
+                "override": {"type": "local", "command": ["old"]}
+            }
+        }"#;
+        let native = r#"{
+            // These settings belong to OpenCode.
+            "mcp": {"servers": {
+                "override": {"type": "remote", "url": "https://example.invalid/mcp?token=secret-in-url",
+                    "headers": {"Auth": "secret-in-header"}, "disabled": true,
+                },
+            }},
+        }"#;
+        std::fs::write(&json, legacy).expect("legacy config");
+        std::fs::write(&jsonc, native).expect("native config");
+
+        let xdg_script = |command: &str, args| {
+            render_script(command, args).unwrap().replace(
+                "HOME = pathlib.Path.home().resolve()",
+                "HOME = pathlib.Path.home().resolve()\nos.environ['XDG_CONFIG_HOME'] = str(HOME / 'xdg')",
+            )
+        };
+        let listed = run_rendered_script(
+            home.path(),
+            &xdg_script(
+                "list_mcp_inventory_cmd",
+                serde_json::json!({"agent": "opencode"}),
+            ),
+        );
+        assert_eq!(listed["capabilities"]["editable"], false);
+        let servers = listed["servers"].as_array().expect("server list");
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["name"], "demo");
+        assert_eq!(servers[0]["command"], "fixture");
+        assert_eq!(servers[0]["transport"], "stdio");
+        assert_eq!(servers[0]["enabled"], false);
+        assert_eq!(servers[0]["configPath"], json.to_string_lossy().as_ref());
+        assert_eq!(servers[1]["name"], "override");
+        assert_eq!(servers[1]["transport"], "http");
+        assert_eq!(servers[1]["enabled"], false);
+        assert_eq!(servers[1]["configPath"], jsonc.to_string_lossy().as_ref());
+        assert!(!listed.to_string().contains("secret-in-"));
+        let detail = run_rendered_script(
+            home.path(),
+            &xdg_script(
+                "get_agent_detail_v2",
+                serde_json::json!({"agentId": "opencode"}),
+            ),
+        );
+        assert_eq!(detail["mcpConfigPath"], listed["configPath"]);
+        assert_eq!(detail["mcpServers"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(json).expect("legacy config"),
+            legacy
+        );
+        assert_eq!(
+            std::fs::read_to_string(jsonc).expect("native config"),
+            native
+        );
+    }
+
+    #[test]
+    fn remote_opencode_mcp_rejects_generic_config_writes() {
+        let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("test home");
+        let path = home.path().join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(path.parent().expect("config parent")).expect("config directory");
+        let before = r#"{"mcp":{"demo":{"type":"local","command":["fixture"]}}}"#;
+        std::fs::write(&path, before).expect("original config");
+        let listed = run_script(
+            home.path(),
+            "list_mcp_inventory_cmd",
+            serde_json::json!({"agent": "opencode"}),
+        );
+        let error = run_script_error(
+            home.path(),
+            "save_mcp_server_cmd",
+            serde_json::json!({"agent":"opencode", "revision":listed["revision"],
+                "server":{"name":"extra","transport":"stdio","command":"fixture"}}),
+        );
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).expect("config"), before);
+    }
+
+    #[test]
     fn remote_mcp_mutations_reject_stale_revisions() {
         let home =
             std::env::temp_dir().join(format!("agentbro-remote-mcp-{}", uuid::Uuid::new_v4()));
@@ -2896,7 +4162,7 @@ for line in sys.stdin:
         )
         .expect("render tool call");
         let mut call = start_rendered_script(&home, &script);
-        let running = wait_for_fixture(|| started.exists());
+        let running = wait_for_fixture(10, || started.exists());
         let unrelated = run_script(
             &home,
             "cancel_mcp_operation_cmd",
@@ -2908,7 +4174,7 @@ for line in sys.stdin:
             "cancel_mcp_operation_cmd",
             serde_json::json!({"operationId": operation_id}),
         );
-        let stopped = wait_for_fixture(|| call.try_wait().expect("poll tool call").is_some());
+        let stopped = wait_for_fixture(2, || call.try_wait().expect("poll tool call").is_some());
         std::fs::write(release, "").expect("release fixture");
         let output = call.wait_with_output().expect("finish fixture");
         let pid = std::fs::read_to_string(&started)
@@ -3189,7 +4455,7 @@ server.serve_forever()
         )
         .expect("render inspection");
         let mut inspection = start_rendered_script(&home, &script);
-        let waiting = wait_for_fixture(|| home.join("waiting-http").is_file());
+        let waiting = wait_for_fixture(2, || home.join("waiting-http").is_file());
         run_script(
             &home,
             "cancel_mcp_operation_cmd",
@@ -3201,9 +4467,10 @@ server.serve_forever()
             "cancel_mcp_inspection_cmd",
             serde_json::json!({"inspectionId": inspection_id}),
         );
-        let stopped =
-            wait_for_fixture(|| inspection.try_wait().expect("poll inspection").is_some());
-        let closed = wait_for_fixture(|| home.join("closed-http").is_file());
+        let stopped = wait_for_fixture(2, || {
+            inspection.try_wait().expect("poll inspection").is_some()
+        });
+        let closed = wait_for_fixture(2, || home.join("closed-http").is_file());
         let tried_to_terminate = home.join("terminating-http").is_file();
         http.kill().expect("stop HTTP fixture");
         http.wait_with_output().expect("finish HTTP fixture");
@@ -3359,8 +4626,8 @@ server.serve_forever()
         );
     }
 
-    fn wait_for_fixture(mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    fn wait_for_fixture(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
         while std::time::Instant::now() < deadline {
             if condition() {
                 return true;
@@ -3455,19 +4722,33 @@ try:
     }
 
     fn run_rendered_script(home: &Path, script: &str) -> Value {
-        let output = execute_rendered_script(home, script);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        parse_script_output(execute_rendered_script(home, script)).expect("remote script succeeds")
+    }
+
+    fn run_script_in_claude_profile(
+        home: &Path,
+        profile: Option<&str>,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let script = render_script(command, args).expect("render remote script");
+        let output = start_script_in_claude_profile(home, &script, profile)
+            .wait_with_output()
+            .expect("run remote script");
+        parse_script_output(output)
+    }
+
+    fn parse_script_output(output: std::process::Output) -> Result<Value, String> {
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let payload = stdout
             .lines()
             .rev()
             .find_map(|line| line.strip_prefix(RESPONSE_MARKER))
             .expect("marked response");
-        serde_json::from_str(payload).expect("response JSON")
+        Ok(serde_json::from_str(payload).expect("response JSON"))
     }
 
     fn execute_rendered_script(home: &Path, script: &str) -> std::process::Output {
@@ -3477,16 +4758,29 @@ try:
     }
 
     fn start_rendered_script(home: &Path, script: &str) -> std::process::Child {
-        let mut child = Command::new("python3")
+        start_script_in_claude_profile(home, script, None)
+    }
+
+    fn start_script_in_claude_profile(
+        home: &Path,
+        script: &str,
+        profile: Option<&str>,
+    ) -> std::process::Child {
+        let mut command = Command::new("python3");
+        command
             .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("HOME", home)
             .env("TMPDIR", home)
-            .env("PATH", "/usr/bin:/bin")
-            .spawn()
-            .expect("start remote script");
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("PATH", "/usr/bin:/bin");
+        if let Some(profile) = profile {
+            command.env("CLAUDE_CONFIG_DIR", profile);
+        }
+        let mut child = command.spawn().expect("start remote script");
         child
             .stdin
             .take()

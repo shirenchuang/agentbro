@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { parseMcpTool, humanize } from '../utils/mcp'
-import { getToolActivityLabel } from '../utils/toolLabels'
+import { getPendingPermissionLabel, getToolActivityLabel } from '../utils/toolLabels'
 
 describe('humanize', () => {
   it('capitalizes words separated by dashes', () => {
@@ -84,4 +84,18 @@ describe('getToolActivityLabel', () => {
   it('maps MCP state tools while preserving the server label', () => {
     expect(getToolActivityLabel(t, 'mcp__memory__state_write')).toBe('Memory — Saving state')
   })
+})
+
+it('keeps permission labels distinct from running activity and preserves the tool identity', () => {
+  const t = (key: string, options?: Record<string, unknown>) => {
+    if (key === 'notch.needsApprovalTool') return `Needs approval: ${options?.tool}`
+    if (key === 'notch.needsApproval') return 'Needs approval'
+    if (key === 'notch.tool.running') return 'Running'
+    return key
+  }
+
+  expect(getToolActivityLabel(t, 'Bash')).toBe('Running')
+  expect(getPendingPermissionLabel(t, 'Bash')).toBe('Needs approval: Bash')
+  expect(getPendingPermissionLabel(t, 'mcp__context7__query-docs')).toBe('Needs approval: Context7 — Query Docs')
+  expect(getPendingPermissionLabel(t, ' ')).toBe('Needs approval')
 })

@@ -140,40 +140,40 @@ fn ensure_destination_not_inside_source(src: &Path, dst: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Open a path or URL in the OS-default app. Best-effort.
+/// Open a path or URL in the OS-default app.
 pub fn open_path(target: &str) -> Result<(), String> {
-    let target = target.trim();
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("open: target path is empty".to_string());
+    }
+    let target = if is_url(trimmed) { trimmed } else { target };
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(expand_tilde(target));
-        c
-    };
+    {
+        macos_path_action(&expand_tilde(target), false)
+    }
     #[cfg(target_os = "windows")]
     {
-        return open_path_windows(target);
+        open_path_windows(target)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(expand_tilde(target));
-        c
-    };
-    #[cfg(not(target_os = "windows"))]
-    cmd.spawn().map(|_| ()).map_err(|e| format!("open: {}", e))
+    {
+        std::process::Command::new("xdg-open")
+            .arg(expand_tilde(target))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("open: {error}"))
+    }
 }
 
 /// Reveal a path in the file manager without resolving symlinks to their destination.
 pub fn reveal_path(target: &str) -> Result<(), String> {
+    if target.trim().is_empty() {
+        return Err("reveal: target path is empty".to_string());
+    }
     let target = expand_tilde(target);
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("reveal: {}", e))
+        macos_path_action(&target, true)
     }
     #[cfg(target_os = "windows")]
     {
@@ -185,12 +185,32 @@ pub fn reveal_path(target: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_path_action(path: &Path, reveal: bool) -> Result<(), String> {
+    let action = if reveal { "reveal" } else { "open" };
+    let mut command = std::process::Command::new("/usr/bin/open");
+    if reveal {
+        command.arg("-R");
+    }
+    let output = command
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|error| format!("{action} {}: {error}", path.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!("{action} {}: {}", path.display(), output.status))
+    } else {
+        Err(detail.to_owned())
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn open_path_windows(target: &str) -> Result<(), String> {
-    if target.is_empty() {
-        return Err("open: target path is empty".to_string());
-    }
-
     if is_url(target) {
         return std::process::Command::new("rundll32.exe")
             .args(["url.dll,FileProtocolHandler", target])
@@ -204,11 +224,11 @@ fn open_path_windows(target: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod windows_shell {
+    use crate::platform::windows_shell::{ordinary_path, ShellApartment};
     use std::collections::HashSet;
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Component, Path, PathBuf, Prefix};
-    use std::ptr::null;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use windows::core::{Interface, BSTR};
     use windows::Win32::System::Com::{CoCreateInstance, IDispatch, CLSCTX_LOCAL_SERVER};
@@ -217,27 +237,24 @@ mod windows_shell {
         Folder, Folder2, IShellFolderViewDual, IShellWindows, IWebBrowserApp, ShellWindows,
         SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT,
     };
-    use windows_sys::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
-    use windows_sys::Win32::UI::Shell::{
-        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     pub(super) fn open(path: &Path) -> Result<(), String> {
         let target =
             prepare_path(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-        let _apartment = ShellApartment::initialize()?;
-        open_in_shell(&target).map_err(|error| format!("open {}: {error}", path.display()))
+        let apartment = ShellApartment::initialize()?;
+        apartment
+            .open(target.as_os_str())
+            .map_err(|error| format!("open {}: {error}", path.display()))
     }
 
     pub(super) fn reveal(path: &Path) -> Result<(), String> {
         let target =
             prepare_path(path).map_err(|error| format!("reveal {}: {error}", path.display()))?;
-        let _apartment = ShellApartment::initialize()?;
+        let apartment = ShellApartment::initialize()?;
         let Some(parent) = target.parent() else {
-            return open_in_shell(&target)
+            return apartment
+                .open(target.as_os_str())
                 .map_err(|error| format!("reveal {}: {error}", path.display()));
         };
         let filename = BSTR::from_wide(
@@ -253,7 +270,9 @@ mod windows_shell {
         let existing_windows: HashSet<_> = explorer_windows(&shell)
             .filter_map(|window| unsafe { window.HWND() }.ok().map(|id| id.0))
             .collect();
-        open_in_shell(parent).map_err(|error| format!("open {}: {error}", parent.display()))?;
+        apartment
+            .open(parent.as_os_str())
+            .map_err(|error| format!("open {}: {error}", parent.display()))?;
 
         let start = Instant::now();
         loop {
@@ -326,43 +345,6 @@ mod windows_shell {
                 }))
     }
 
-    fn open_in_shell(path: &Path) -> io::Result<()> {
-        let target: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut execute = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpFile: target.as_ptr(),
-            nShow: SW_SHOWNORMAL,
-            ..Default::default()
-        };
-        if unsafe { ShellExecuteExW(&mut execute) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    struct ShellApartment;
-
-    impl ShellApartment {
-        fn initialize() -> Result<Self, String> {
-            let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
-            let result = unsafe { CoInitializeEx(null(), flags) };
-            if result < 0 {
-                return Err(format!(
-                    "initialize Windows Shell: {}",
-                    io::Error::from_raw_os_error(result)
-                ));
-            }
-            Ok(Self)
-        }
-    }
-
-    impl Drop for ShellApartment {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-
     fn prepare_path(path: &Path) -> io::Result<PathBuf> {
         let path = std::path::absolute(path)?;
         std::fs::symlink_metadata(&path)?;
@@ -372,26 +354,6 @@ mod windows_shell {
                 .is_ok_and(|target| path.canonicalize().is_ok_and(|original| target == original))
         });
         Ok(ordinary.unwrap_or(path))
-    }
-
-    fn ordinary_path(path: &Path) -> Option<PathBuf> {
-        let mut components = path.components();
-        let Component::Prefix(prefix) = components.next()? else {
-            return None;
-        };
-        let mut base = match prefix.kind() {
-            Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", char::from(drive))),
-            Prefix::VerbatimUNC(server, share) => {
-                let mut base = std::ffi::OsString::from(r"\\");
-                base.push(server);
-                base.push(r"\");
-                base.push(share);
-                PathBuf::from(base)
-            }
-            _ => return None,
-        };
-        base.push(components.as_path());
-        Some(base)
     }
 
     #[cfg(test)]
@@ -420,7 +382,6 @@ mod windows_shell {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn is_url(target: &str) -> bool {
     target.starts_with("http://")
         || target.starts_with("https://")

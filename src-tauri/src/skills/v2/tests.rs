@@ -4,7 +4,7 @@
 
 use crate::skills::v2::models::*;
 use crate::skills::v2::service::{AdoptBatchItem, ClaimOrigin, Service, UpsertPackInput};
-use crate::skills::v2::{db, fsutil};
+use crate::skills::v2::{agent_meta, db, fsutil};
 use rusqlite::params;
 use std::fs;
 use std::io::{Read, Write};
@@ -95,6 +95,383 @@ fn add_center_test_skill(svc: &Service, source_dir: &str, skill_id: &str) -> Pat
 }
 
 #[test]
+fn offline_skill_pack_round_trips_custom_files_and_preserves_conflicting_skills() {
+    let transfer =
+        crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+    let path = transfer.path().join("技能包.agentbro-pack.zip");
+    let swapped = transfer.path().join("other.zip");
+    let source = SkillPackGitHubSource {
+        repository: "example/workflows".into(),
+        commit: "a".repeat(40),
+        skill_path: "skills/审阅 模板/SKILL.md".into(),
+    };
+    let manifest = SkillPackManifest {
+        format: "agentbro-skill-pack".into(),
+        version: 4,
+        name: "Portable local Skills".into(),
+        description: "Includes the author’s files".into(),
+        tags: vec!["migration".into()],
+        skill_ids: vec!["portable-clash".into(), "portable-missing".into()],
+        skill_fingerprints: Default::default(),
+        skill_sources: Default::default(),
+        suggested_agent_ids: vec!["claude-code".into(), "qoder-desktop".into()],
+    };
+    {
+        let (_home, sender, _lock) = fresh_service("pack-zip-sender");
+        let clash = add_center_test_skill(&sender, "bundle-clash", "portable-clash");
+        fs::write(clash.join("reference.md"), b"sender content\r\n").unwrap();
+        let missing = add_center_test_skill(&sender, "bundle-missing", "portable-missing");
+        fs::create_dir(missing.join("resources")).unwrap();
+        fs::write(missing.join("resources/示例.bin"), b"\0\r\n").unwrap();
+        sender.db().with_conn(|connection| {
+            let recorded_uri = source.source_uri()?;
+            for (id, uri) in [
+                ("portable-clash", recorded_uri.clone()),
+                ("portable-missing", format!("{recorded_uri}?query=private-fixture")),
+            ] {
+                connection.execute(
+                    "UPDATE skill_sources SET source_type = 'github', source_uri = ?1, source_ref = ?2 WHERE skill_id = ?3",
+                    params![uri, source.commit, id],
+                ).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }).unwrap();
+        sender.write_pack_archive(&path, manifest.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut changed = manifest.clone();
+        changed.description.push('!');
+        sender.write_pack_archive(&swapped, changed).unwrap();
+        let mut incomplete = manifest.clone();
+        incomplete.skill_ids.push("no-longer-in-library".into());
+        assert!(sender.write_pack_archive(&path, incomplete).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    let review = super::pack_archive::Archive::open(&path).unwrap().review;
+    #[cfg(not(unix))]
+    assert!(review.executable_fingerprints.is_empty());
+    assert_eq!(review.manifest.skill_ids, manifest.skill_ids);
+    assert_eq!(
+        review.manifest.suggested_agent_ids,
+        manifest.suggested_agent_ids
+    );
+    assert_eq!(review.manifest.skill_fingerprints.len(), 2);
+    assert_eq!(review.manifest.skill_sources.len(), 1);
+    assert_eq!(
+        review.manifest.skill_sources.get("portable-clash"),
+        Some(&source)
+    );
+    let (_home, target, _lock) = fresh_service("pack-zip-target");
+    let local = add_center_test_skill(&target, "target-local", "portable-clash");
+    let restore = |skill_id: &str, destination_id: &str| SkillPackArchiveRestoreMember {
+        skill_id: skill_id.into(),
+        destination_id: destination_id.into(),
+    };
+    let requested = [
+        restore("portable-clash", "portable-clash"),
+        restore("portable-missing", "portable-missing"),
+    ];
+    assert!(target
+        .restore_archived_pack_skills(&swapped, &review.revision, &requested)
+        .unwrap_err()
+        .contains("changed after preview"));
+    assert!(!target
+        .center_path()
+        .unwrap()
+        .join("portable-missing")
+        .exists());
+    let errors = target
+        .restore_archived_pack_skills(&path, &review.revision, &requested)
+        .unwrap();
+    assert_eq!(errors.keys().collect::<Vec<_>>(), vec!["portable-clash"]);
+    assert_eq!(fs::read(local.join("reference.md")).unwrap(), b"center");
+    let names = [restore("portable-clash", "portable-clash-restored")];
+    assert!(target
+        .restore_archived_pack_skills(&path, &review.revision, &names)
+        .unwrap()
+        .is_empty());
+    target.scan_center_into_db().unwrap();
+    let center = target.center_path().unwrap();
+    assert_eq!(
+        fs::read(center.join("portable-missing/resources/示例.bin")).unwrap(),
+        b"\0\r\n"
+    );
+    assert_eq!(
+        fs::read(center.join("portable-clash-restored/reference.md")).unwrap(),
+        b"sender content\r\n"
+    );
+    assert_eq!(fs::read(local.join("reference.md")).unwrap(), b"center");
+    let restored = target
+        .get_skill_detail("portable-clash-restored")
+        .unwrap()
+        .source
+        .unwrap();
+    assert_eq!(restored.source_type, "archive");
+    assert_eq!(restored.source_uri, Some(source.source_uri().unwrap()));
+    assert_eq!(restored.source_ref.as_deref(), Some(source.commit.as_str()));
+    assert!(target
+        .check_skill_source_update("portable-clash-restored", None)
+        .unwrap_err()
+        .contains("does not have a supported Git source"));
+    let missing_source = target
+        .get_skill_detail("portable-missing")
+        .unwrap()
+        .source
+        .unwrap();
+    assert_eq!(missing_source.source_uri, None);
+    assert_eq!(missing_source.source_ref, None);
+
+    let mut reexport = manifest.clone();
+    reexport.version = 2;
+    reexport.suggested_agent_ids.clear();
+    reexport.skill_ids = vec!["portable-clash-restored".into()];
+    let reexport_path = transfer.path().join("restored.zip");
+    target.write_pack_archive(&reexport_path, reexport).unwrap();
+    let reexported = super::pack_archive::Archive::open(&reexport_path)
+        .unwrap()
+        .review
+        .manifest;
+    assert_eq!(reexported.version, 3);
+    assert_eq!(
+        reexported.skill_sources.get("portable-clash-restored"),
+        Some(&source)
+    );
+
+    let mut imported = review.manifest;
+    imported.skill_ids[0] = "portable-clash-restored".into();
+    let hash = imported
+        .skill_fingerprints
+        .remove("portable-clash")
+        .unwrap();
+    imported
+        .skill_fingerprints
+        .insert(imported.skill_ids[0].clone(), hash);
+    let recorded_source = imported.skill_sources.remove("portable-clash").unwrap();
+    imported
+        .skill_sources
+        .insert(imported.skill_ids[0].clone(), recorded_source);
+    let reviewed = target
+        .archive_skill_pack_fingerprints(&imported.skill_ids)
+        .unwrap();
+    let detail = target
+        .import_reviewed_skill_pack(imported.clone(), &reviewed, false, true, None)
+        .unwrap();
+    assert_eq!(
+        detail
+            .members
+            .into_iter()
+            .map(|member| member.skill_id)
+            .collect::<Vec<_>>(),
+        imported.skill_ids
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_skill_pack_reviews_executable_permissions_and_restores_a_runnable_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let transfer =
+        crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+    let path = transfer.path().join("script-pack.zip");
+    let skill_id = "review-script";
+    let script_name = "审阅.sh";
+    let script_content = b"#!/bin/sh\nprintf 'ready\\n'\n";
+    let manifest = SkillPackManifest {
+        format: "agentbro-skill-pack".into(),
+        version: 2,
+        name: "Executable review".into(),
+        description: String::new(),
+        tags: vec![],
+        skill_ids: vec![skill_id.into()],
+        skill_fingerprints: Default::default(),
+        skill_sources: Default::default(),
+        suggested_agent_ids: vec![],
+    };
+    {
+        let (_home, sender, _lock) = fresh_service("pack-executable-sender");
+        let script = add_center_test_skill(&sender, skill_id, skill_id).join(script_name);
+        fs::write(&script, script_content).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        sender.write_pack_archive(&path, manifest).unwrap();
+    }
+
+    let review = super::pack_archive::Archive::open(&path).unwrap().review;
+    let (_home, target, _lock) = fresh_service("pack-executable-target");
+    let original = add_center_test_skill(&target, skill_id, skill_id).join(script_name);
+    fs::write(&original, script_content).unwrap();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o644)).unwrap();
+    let fingerprint = target
+        .archive_skill_pack_fingerprints(&review.manifest.skill_ids)
+        .unwrap();
+    assert_eq!(
+        fingerprint[0].fingerprint.as_ref(),
+        review.manifest.skill_fingerprints.get(skill_id)
+    );
+    assert_ne!(
+        fingerprint[0].executable_fingerprint.as_ref(),
+        review.executable_fingerprints.get(skill_id)
+    );
+    let create = |reviewed: &[SkillPackFingerprint], keep_local| {
+        target.import_reviewed_skill_pack(
+            review.manifest.clone(),
+            reviewed,
+            keep_local,
+            true,
+            Some(&review.executable_fingerprints),
+        )
+    };
+    assert!(create(&fingerprint, false)
+        .unwrap_err()
+        .contains("executable permissions differ"));
+    assert_eq!(
+        create(&fingerprint, true).unwrap().members[0].skill_id,
+        skill_id
+    );
+
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(create(&fingerprint, true)
+        .unwrap_err()
+        .contains("changed since review"));
+
+    let destination_id = "review-script-restored";
+    let restore = SkillPackArchiveRestoreMember {
+        skill_id: skill_id.into(),
+        destination_id: destination_id.into(),
+    };
+    assert!(target
+        .restore_archived_pack_skills(&path, &review.revision, &[restore])
+        .unwrap()
+        .is_empty());
+    let restored = target
+        .center_path()
+        .unwrap()
+        .join(destination_id)
+        .join(script_name);
+    assert_eq!(
+        fs::metadata(&restored).unwrap().permissions().mode() & 0o111,
+        0o111
+    );
+    assert_eq!(
+        fs::metadata(&original).unwrap().permissions().mode() & 0o111,
+        0o100
+    );
+    let result = std::process::Command::new(restored).output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"ready\n");
+}
+
+#[test]
+fn offline_skill_pack_protects_case_collisions_before_and_after_review() {
+    let transfer =
+        crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+    let path = transfer.path().join("case.agentbro-pack.zip");
+    let archive_id = "Portable-Skill";
+    let local_id = "portable-skill";
+    let missing_id = "second-skill";
+    let alias = "Portable-Skill-copy";
+    let archive_ids = vec![archive_id.into(), missing_id.into()];
+    {
+        let (_home, sender, _lock) = fresh_service("portable-case-sender");
+        let directory = add_center_test_skill(&sender, "portable-source", archive_id);
+        fs::write(directory.join("reference.md"), b"archived bytes").unwrap();
+        add_center_test_skill(&sender, "portable-second-source", missing_id);
+        sender
+            .write_pack_archive(
+                &path,
+                SkillPackManifest {
+                    format: "agentbro-skill-pack".into(),
+                    version: 2,
+                    name: "Case conflict fixture".into(),
+                    description: String::new(),
+                    tags: vec![],
+                    skill_ids: archive_ids.clone(),
+                    skill_fingerprints: Default::default(),
+                    skill_sources: Default::default(),
+                    suggested_agent_ids: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let archive = super::pack_archive::Archive::open(&path).unwrap().review;
+    let (_home, target, _lock) = fresh_service("portable-case-target");
+    let local = add_center_test_skill(&target, "portable-local", local_id);
+    let center = target.center_path().unwrap();
+    assert!(target.skill_pack_fingerprints(&archive_ids, false).unwrap()[0].missing);
+    let preview = target
+        .archive_skill_pack_fingerprints(&archive_ids)
+        .unwrap();
+    assert_eq!(preview[0].occupied_by.as_deref(), Some(local_id));
+    assert!(!preview[0].missing && preview[0].fingerprint.is_none());
+    assert!(preview[1].missing);
+
+    let restore = |skill_id: &str, destination_id: &str| SkillPackArchiveRestoreMember {
+        skill_id: skill_id.into(),
+        destination_id: destination_id.into(),
+    };
+    let occupied = target
+        .restore_archived_pack_skills(&path, &archive.revision, &[restore(archive_id, archive_id)])
+        .unwrap();
+    assert!(occupied[archive_id].contains(local_id));
+
+    let late_name = "SECOND-SKILL";
+    let late = write_skill(&center, late_name, late_name, Some("appeared after review"));
+    let occupied = target
+        .restore_archived_pack_skills(&path, &archive.revision, &[restore(missing_id, missing_id)])
+        .unwrap();
+    assert!(occupied[missing_id].contains(late_name));
+    let comparison = target
+        .archive_skill_pack_fingerprints(&archive_ids)
+        .unwrap();
+    assert_eq!(comparison[1].occupied_by.as_deref(), Some(late_name));
+    assert_eq!(
+        fs::read(late.join("reference.md")).unwrap(),
+        b"appeared after review"
+    );
+
+    let second_alias = "second-skill-copy";
+    assert!(target
+        .restore_archived_pack_skills(
+            &path,
+            &archive.revision,
+            &[
+                restore(archive_id, alias),
+                restore(missing_id, second_alias)
+            ],
+        )
+        .unwrap()
+        .is_empty());
+    assert_eq!(fs::read(local.join("reference.md")).unwrap(), b"center");
+    assert_eq!(
+        fs::read(center.join(alias).join("reference.md")).unwrap(),
+        b"archived bytes"
+    );
+    assert_eq!(
+        target.get_skill_detail(local_id).unwrap().summary.id,
+        local_id
+    );
+    let mut manifest = archive.manifest;
+    for (id, destination) in [(archive_id, alias), (missing_id, second_alias)] {
+        let hash = manifest.skill_fingerprints.remove(id).unwrap();
+        manifest.skill_fingerprints.insert(destination.into(), hash);
+    }
+    manifest.skill_ids = vec![alias.into(), second_alias.into()];
+    let reviewed = target
+        .archive_skill_pack_fingerprints(&manifest.skill_ids)
+        .unwrap();
+    let pack = target
+        .import_reviewed_skill_pack(manifest, &reviewed, false, true, None)
+        .unwrap();
+    assert_eq!(
+        pack.members
+            .into_iter()
+            .map(|member| member.skill_id)
+            .collect::<Vec<_>>(),
+        vec![alias, second_alias]
+    );
+}
+
+#[test]
 fn pack_manifest_verifies_live_skill_files_before_import() {
     let (_home, svc, _lock) = fresh_service("pack-content-review");
     let directory = add_center_test_skill(&svc, "sender-folder", "review");
@@ -120,6 +497,7 @@ fn pack_manifest_verifies_live_skill_files_before_import() {
         skill_ids: vec!["review".to_string()],
         skill_fingerprints: Default::default(),
         skill_sources: Default::default(),
+        suggested_agent_ids: Vec::new(),
     };
     let reviewed = svc
         .skill_pack_fingerprints(&manifest.skill_ids, false)
@@ -134,7 +512,7 @@ fn pack_manifest_verifies_live_skill_files_before_import() {
     text[0] = b'y';
     fs::write(docs.join("notes.txt"), &text).unwrap();
     let error = svc
-        .import_reviewed_skill_pack(manifest.clone(), &reviewed, true)
+        .import_reviewed_skill_pack(manifest.clone(), &reviewed, true, false, None)
         .unwrap_err();
     assert!(error.contains("changed since review"));
     let updated = svc
@@ -142,13 +520,13 @@ fn pack_manifest_verifies_live_skill_files_before_import() {
         .unwrap();
     assert_ne!(reviewed, updated);
     let error = svc
-        .import_reviewed_skill_pack(manifest.clone(), &updated, false)
+        .import_reviewed_skill_pack(manifest.clone(), &updated, false, false, None)
         .unwrap_err();
     assert!(error.contains("Confirm the local copy"));
     assert_eq!(svc.list_skill_packs().unwrap().len(), initial_packs);
 
     let pack = svc
-        .import_reviewed_skill_pack(manifest, &updated, true)
+        .import_reviewed_skill_pack(manifest, &updated, true, false, None)
         .unwrap();
     assert_eq!(pack.name, "Shared review");
     assert_eq!(pack.members[0].skill_id, "review");
@@ -187,6 +565,7 @@ fn pack_recheck_discovers_a_manually_copied_skill_in_a_cold_library() {
         skill_ids,
         skill_fingerprints: [(String::from("manual-review"), fingerprint.clone())].into(),
         skill_sources: Default::default(),
+        suggested_agent_ids: Vec::new(),
     };
 
     let reviewed = svc
@@ -198,7 +577,7 @@ fn pack_recheck_discovers_a_manually_copied_skill_in_a_cold_library() {
         Some(fingerprint.as_str())
     );
     let pack = svc
-        .import_reviewed_skill_pack(manifest, &reviewed, false)
+        .import_reviewed_skill_pack(manifest, &reviewed, false, false, None)
         .unwrap();
     assert_eq!(pack.members[0].skill_id, "manual-review");
     assert!(!pack.members[0].missing);
@@ -262,6 +641,7 @@ fn pack_restore_checks_the_pinned_git_content_before_installing() {
         skill_ids: vec![skill_id.clone()],
         skill_fingerprints: [(skill_id.clone(), "0".repeat(64))].into(),
         skill_sources: [(skill_id.clone(), pin.clone())].into(),
+        suggested_agent_ids: Vec::new(),
     };
     let fetch = |url: &str, revision: &str| {
         assert_eq!(url, "https://github.com/example/workflows.git");
@@ -300,7 +680,7 @@ fn pack_restore_checks_the_pinned_git_content_before_installing() {
     );
 
     let exported = svc
-        .skill_pack_fingerprints(&manifest.skill_ids, true)
+        .skill_pack_fingerprints_with(&manifest.skill_ids, true, fetch)
         .unwrap();
     assert_eq!(exported[0].source.as_ref(), Some(&pin));
     let reviewed = svc
@@ -308,10 +688,44 @@ fn pack_restore_checks_the_pinned_git_content_before_installing() {
         .unwrap();
     assert_eq!(reviewed[0].source, None);
     assert_eq!(reviewed[0].fingerprint.as_deref(), Some(expected.as_str()));
+    let unchanged = "unchanged-review".to_string();
+    let mut pair = manifest.clone();
+    pair.skill_ids.push(unchanged.clone());
+    pair.skill_fingerprints
+        .insert(unchanged.clone(), expected.clone());
+    pair.skill_sources.insert(unchanged.clone(), pin.clone());
+    svc.restore_pack_skill_with(&pair, &unchanged, fetch)
+        .unwrap();
     let pack = svc
-        .import_reviewed_skill_pack(manifest, &reviewed, false)
+        .import_reviewed_skill_pack(manifest, &reviewed, false, false, None)
         .unwrap();
     assert_eq!(pack.members[0].skill_id, skill_id);
+
+    fs::write(destination.join("reference.md"), "edited after restore").unwrap();
+    let mut fetch_count = 0;
+    let edited = svc
+        .skill_pack_fingerprints_with(&pair.skill_ids, true, |url, revision| {
+            fetch_count += 1;
+            fetch(url, revision)
+        })
+        .unwrap();
+    assert_ne!(edited[0].fingerprint.as_deref(), Some(expected.as_str()));
+    assert!(edited[0].source.is_none());
+    assert_eq!(edited[1].source.as_ref(), Some(&pin));
+    assert_eq!(fetch_count, 1);
+
+    let offline = svc
+        .skill_pack_fingerprints_with(&pair.skill_ids, true, |_, _| {
+            Err("Repository unavailable".to_string())
+        })
+        .unwrap();
+    assert_eq!(offline[0], edited[0]);
+    assert_eq!(offline[1].fingerprint, edited[1].fingerprint);
+    assert!(offline[1].source.is_none());
+    assert_eq!(
+        fs::read_to_string(destination.join("reference.md")).unwrap(),
+        "edited after restore"
+    );
 }
 
 fn insert_shared_managed_target(
@@ -1190,6 +1604,109 @@ fn windows_skill_paths_distribution_preserves_reviewed_pack_members_and_target_c
 }
 
 #[test]
+fn windows_skill_paths_use_the_configured_claude_profile() {
+    struct RestoreConfigDir(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreConfigDir {
+        fn drop(&mut self) {
+            match self.0.as_ref() {
+                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
+    }
+
+    let _lock = lock_home();
+    let home = TempHome::new("claude-profile");
+    let _restore_config = RestoreConfigDir(std::env::var_os("CLAUDE_CONFIG_DIR"));
+    let default_root = home.path.join(".claude");
+    std::env::set_var("CLAUDE_CONFIG_DIR", &default_root);
+    let svc = Service::new(&fsutil::default_sqlite_path(), fsutil::home()).unwrap();
+    svc.init().unwrap();
+    let source = add_center_test_skill(&svc, "source", "review");
+    let preview = || {
+        svc.preview_distribute_skill(
+            vec!["review".into()],
+            vec!["claude-code".into()],
+            "copy".into(),
+        )
+        .unwrap()
+    };
+    svc.apply_reviewed_skill_pack("default", preview(), vec![])
+        .unwrap();
+
+    let configured_root = home.path.join("Claude profile with spaces");
+    std::env::set_var("CLAUDE_CONFIG_DIR", &configured_root);
+    let skills_dir = configured_root.join("skills");
+    let target = skills_dir.join("review");
+    let settings = configured_root.join("settings.json");
+    let cache = configured_root.join("plugins/cache");
+    let agent = svc.get_agent_detail("claude-code").unwrap();
+    assert_eq!(
+        agent.skills_dir.map(PathBuf::from),
+        Some(skills_dir.clone())
+    );
+    assert_eq!(agent.config_path.map(PathBuf::from), Some(settings.clone()));
+    assert_eq!(agent.plugin_dir.map(PathBuf::from), Some(cache.clone()));
+    assert_eq!(
+        crate::skills::agent_paths::paths_for_agent("claude-code").skill_dirs,
+        vec![skills_dir.clone()]
+    );
+
+    let imported = write_skill(&skills_dir, "profile-local", "Profile local", None);
+    svc.scan_one_agent_into_db("claude-code").unwrap();
+    assert!(svc
+        .list_unmanaged()
+        .unwrap()
+        .iter()
+        .any(|item| item.agent_id.as_deref() == Some("claude-code")
+            && Path::new(&item.path) == imported));
+    let plan = preview();
+    assert_eq!(plan.changes[0].action, "create");
+    assert_eq!(Path::new(&plan.changes[0].target_path), target);
+    assert!(!target.exists());
+    svc.apply_reviewed_skill_pack("default", plan, vec![])
+        .unwrap();
+    let content = fs::read(source.join("SKILL.md")).unwrap();
+    assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), content);
+    assert_eq!(
+        fs::read(default_root.join("skills/review/SKILL.md")).unwrap(),
+        content
+    );
+    let installed = svc.get_agent_detail("claude-code").unwrap();
+    for expected in [default_root.join("skills/review"), target] {
+        assert!(installed
+            .skills
+            .iter()
+            .any(|skill| Path::new(&skill.target_path) == expected));
+    }
+
+    let manifest = cache.join("fixture/profile-tool/1.0/.claude-plugin/plugin.json");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::write(&manifest, r#"{"name":"profile-tool","version":"1.0"}"#).unwrap();
+    fs::write(&settings, r#"{"enabledPlugins":{"profile-tool":true}}"#).unwrap();
+    let inventory = crate::skills::plugin_management::list_plugins(&svc, "claude-code").unwrap();
+    assert_eq!(
+        inventory.config_path.map(PathBuf::from),
+        Some(settings.clone())
+    );
+    let plugin =
+        crate::skills::plugin_management::get_plugin_detail(&svc, "claude-code", "profile-tool")
+            .unwrap();
+    assert_eq!(plugin.manifest_path.map(PathBuf::from), Some(manifest));
+    let updated = crate::skills::plugin_management::set_plugin_enabled(
+        &svc,
+        "claude-code",
+        "profile-tool",
+        &inventory.revision,
+        false,
+    )
+    .unwrap();
+    assert!(!updated.plugins[0].enabled);
+    assert!(!default_root.join("settings.json").exists());
+}
+
+#[test]
 #[cfg(target_os = "windows")]
 fn windows_link_distribution_falls_back_to_copy_even_with_ask_policy() {
     let (_home, svc, _lock) = fresh_service("windows-link-fallback");
@@ -1970,6 +2487,78 @@ fn apply_pack_is_idempotent() {
     let detail = svc.get_skill_detail("skill-authoring").unwrap();
     assert_eq!(detail.targets.len(), 1);
     assert_eq!(detail.targets[0].claims.len(), 1, "no duplicate pack claim");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gemini_desktop_applies_a_pack_to_the_shared_antigravity_skills_directory() {
+    let (_home, svc, _lock) = fresh_service("gemini-desktop-skill-pack");
+    let skill_id = "skill-authoring";
+    let source = write_skill(&svc.home.join("sources"), "auth", skill_id, Some("v1"));
+    svc.execute_add_center_skill(
+        AddCenterSkillInput {
+            source_path: source.display().to_string(),
+            source_type: "local_folder".to_string(),
+            source_uri: None,
+            imported_from_agent: None,
+            imported_from_path: None,
+            multi: None,
+            import_mode: None,
+        },
+        vec![],
+    )
+    .unwrap();
+    let pack_id = "writing";
+    svc.upsert_skill_pack(UpsertPackInput {
+        id: pack_id.to_string(),
+        name: "Writing".to_string(),
+        description: String::new(),
+        tags: vec![],
+        skill_ids: vec![skill_id.to_string()],
+    })
+    .unwrap();
+
+    let skills_dir = svc.home.join(".gemini/config/skills");
+    let target = skills_dir.join(skill_id);
+    assert!(!skills_dir.exists());
+    let preview = svc
+        .preview_distribute_skill(
+            vec![skill_id.to_string()],
+            vec!["gemini-desktop".to_string(), "antigravity".to_string()],
+            "link".to_string(),
+        )
+        .unwrap();
+    assert!(preview.blockers.is_empty());
+    assert_eq!(preview.target_agents, ["gemini-desktop"]);
+    assert_eq!(preview.changes.len(), 1);
+    assert_eq!(preview.changes[0].target_path, target.display().to_string());
+    svc.apply_reviewed_skill_pack(pack_id, preview, vec![])
+        .unwrap();
+    assert!(target.is_symlink());
+    assert!(target.join("SKILL.md").is_file());
+    assert!(!svc.home.join(".gemini/skills").exists());
+
+    let antigravity = svc.get_agent_detail("antigravity").unwrap();
+    let gemini_desktop = svc.get_agent_detail("gemini-desktop").unwrap();
+    assert_eq!(gemini_desktop.skills_dir, antigravity.skills_dir);
+    assert_eq!(gemini_desktop.skills[0].id, antigravity.skills[0].id);
+    assert_eq!(gemini_desktop.applied_packs[0].pack_id, pack_id);
+    assert_eq!(gemini_desktop.applied_packs[0].sync_status, "synced");
+
+    let reapplied = svc
+        .apply_skill_pack(pack_id, vec!["antigravity".to_string()], "link".to_string())
+        .unwrap();
+    assert!(reapplied.blockers.is_empty());
+    let detail = svc.get_skill_detail(skill_id).unwrap();
+    assert_eq!(detail.targets.len(), 1);
+    assert_eq!(detail.targets[0].claims.len(), 1);
+    let removal = svc
+        .preview_remove_pack_from_agent(pack_id, "gemini-desktop")
+        .unwrap();
+    assert_eq!(removal.will_remove_targets, 1);
+    svc.remove_skill_pack_from_agent(pack_id, "gemini-desktop")
+        .unwrap();
+    assert!(!target.exists());
 }
 
 #[test]
@@ -3335,6 +3924,17 @@ fn delete_skill_target_distributions_removes_multiple_targets() {
     let second_path = Path::new(&second.target_path);
     assert!(first_path.exists());
     assert!(second_path.exists());
+
+    let targets = [first.id.clone(), second.id.clone()];
+    let reviewed = |agent_id: &str| agent_meta::AgentSkillCleanupReview {
+        agent_id: agent_id.to_string(),
+        directories: agent_meta::owned_skill_directories(&svc.home, agent_id),
+    };
+    svc.verify_managed_skill_cleanup(&reviewed("codex"), &targets)
+        .unwrap();
+    assert!(svc
+        .verify_managed_skill_cleanup(&reviewed("claude-code"), &targets)
+        .is_err());
 
     let result = svc
         .delete_skill_target_distributions(vec![first.id.clone(), second.id.clone()])
@@ -5079,6 +5679,23 @@ fn diagnosis_recommends_cleaning_managed_shared_agents_skill() {
     assert_eq!(issue.fix_kind, "auto");
     assert_eq!(issue.entity_id.as_deref(), Some("tgt-shared-dup"));
 
+    let edited = shared.join("local-notes.tmp");
+    fs::write(&edited, "local notes").unwrap();
+    assert!(
+        !crate::skills::v2::diagnosis::execute_fix(&svc, &issue.issue_type, "tgt-shared-dup")
+            .unwrap()
+    );
+    assert!(!crate::skills::v2::diagnosis::run(&svc)
+        .unwrap()
+        .iter()
+        .any(|issue| issue.issue_type == "agents_managed_duplicate"));
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "local notes");
+    assert_eq!(
+        svc.get_skill_detail("shared-skill").unwrap().targets.len(),
+        1
+    );
+    fs::remove_file(edited).unwrap();
+
     let fixed = crate::skills::v2::diagnosis::execute_safe_fixes(&svc).unwrap();
     assert!(fixed >= 1);
     assert!(
@@ -5410,6 +6027,54 @@ fn migrates_legacy_packs_and_sources() {
 // ── Diagnosis ────────────────────────────────────────────────────
 
 #[test]
+fn diagnosis_keeps_a_target_reinstalled_after_the_missing_target_report() {
+    use crate::skills::v2::diagnosis;
+
+    let (_home, svc, _lock) = fresh_service("diag-reinstalled-copy");
+    let skill_id = "repair-skill";
+    add_center_test_skill(&svc, skill_id, skill_id);
+    let preview = svc
+        .preview_distribute_skill(
+            vec![skill_id.to_string()],
+            vec!["claude-code".to_string()],
+            "copy".to_string(),
+        )
+        .unwrap();
+    svc.execute_distribute_skill(preview, ClaimOrigin::Direct)
+        .unwrap();
+    let detail = svc.get_skill_detail(skill_id).unwrap();
+    let target = &detail.targets[0];
+    assert_eq!(target.claims.len(), 1);
+    let path = Path::new(&target.target_path);
+    let file = path.join("SKILL.md");
+    fs::remove_dir_all(path).unwrap();
+    assert!(diagnosis::run(&svc)
+        .unwrap()
+        .iter()
+        .any(|issue| issue.issue_type == "target_missing"
+            && issue.entity_id.as_deref() == Some(&target.id)));
+
+    fs::create_dir(path).unwrap();
+    fs::write(&file, "---\nname: repair-skill\n---\nRestored locally").unwrap();
+    assert!(!diagnosis::execute_fix(&svc, "target_missing", &target.id).unwrap());
+    assert!(fs::read_to_string(&file)
+        .unwrap()
+        .contains("Restored locally"));
+    let retained = svc.get_skill_detail(skill_id).unwrap();
+    assert_eq!(retained.targets[0].claims[0].id, target.claims[0].id);
+
+    fs::remove_dir_all(path).unwrap();
+    assert!(diagnosis::execute_fix(&svc, "target_missing", &target.id).unwrap());
+    assert!(svc.get_skill_detail(skill_id).unwrap().targets.is_empty());
+    let snapshot_path = crate::skills::v2::snapshot::snapshot_path(&svc).unwrap();
+    let snapshot: Snapshot = serde_json::from_slice(&fs::read(snapshot_path).unwrap()).unwrap();
+    assert!(snapshot.targets.is_empty());
+    assert!(snapshot.claims.is_empty());
+    assert!(!diagnosis::execute_fix(&svc, "target_missing", &target.id).unwrap());
+}
+
+#[test]
+#[cfg(unix)]
 fn diagnosis_flags_broken_link_and_unmanaged() {
     let (_home, svc, _lock) = fresh_service("diag");
     let src = write_skill(&svc.home.join("s"), "rev", "release-checklist", Some("v1"));
@@ -5465,6 +6130,16 @@ fn diagnosis_flags_broken_link_and_unmanaged() {
         "found: {:?}",
         types
     );
+
+    let target = &svc.get_skill_detail("release-checklist").unwrap().targets[0];
+    fsutil::copy_dir_recursive(&src, &center).unwrap();
+    assert!(!crate::skills::v2::diagnosis::execute_fix(&svc, "broken_link", &target.id).unwrap());
+    let restored_link = Path::new(&target_path);
+    assert!(restored_link.is_symlink());
+    assert!(restored_link.join("SKILL.md").is_file());
+    let retained = svc.get_skill_detail("release-checklist").unwrap();
+    assert_eq!(retained.targets[0].claims[0].id, target.claims[0].id);
+    fs::remove_dir_all(&center).unwrap();
 
     // safe fixes clear broken link / orphan records
     let _fixed = crate::skills::v2::diagnosis::execute_safe_fixes(&svc).unwrap();
@@ -6512,6 +7187,24 @@ fn shared_agents_skills_dir_is_not_listed_as_a_managed_agent() {
 }
 
 #[test]
+fn qoder_products_are_listed_with_a_shared_skills_directory() {
+    let (_home, svc, _lock) = fresh_service("qoder-agents");
+    let skills_dir = svc.home.join(".qoder/skills").display().to_string();
+    let agents = svc.list_managed_agents().unwrap();
+
+    for (id, name) in [
+        ("qoder-desktop", "Qoder Desktop"),
+        ("qoder", "Qoder IDE"),
+        ("qoder-cli", "Qoder CLI"),
+    ] {
+        let agent = agents.iter().find(|agent| agent.id == id).unwrap();
+        assert_eq!(agent.display_name, name);
+        assert_eq!(agent.icon_key, "qoder");
+        assert_eq!(agent.skills_dir.as_deref(), Some(skills_dir.as_str()));
+    }
+}
+
+#[test]
 fn custom_agent_metadata_is_listed_and_uses_declared_paths() {
     let (_home, svc, _lock) = fresh_service("custom-agent-metadata");
     let root = svc.home.join(".codefuse/engine/cc");
@@ -6669,6 +7362,117 @@ fn snapshot_written_and_read() {
     assert_eq!(snap.schema_version, SCHEMA_VERSION);
     assert_eq!(snap.skills.len(), 1);
     assert_eq!(snap.projects.len(), 1);
+
+    let mut previous = serde_json::to_value(snap).unwrap();
+    for key in ["packMembers", "packAgentSyncs", "settings"] {
+        previous.as_object_mut().unwrap().remove(key);
+    }
+    let previous: Snapshot = serde_json::from_value(previous).unwrap();
+    assert_eq!(previous.skills.len(), 1);
+    assert!(previous.pack_members.is_empty());
+    assert!(previous.pack_agent_syncs.is_empty());
+    assert!(previous.settings.is_none());
+}
+
+#[test]
+fn snapshot_records_ordered_pack_members_and_committed_agent_syncs() {
+    use crate::skills::v2::snapshot;
+    use serde_json::{json, Value};
+
+    let (_home, svc, _lock) = fresh_service("snapshot-pack-state");
+    add_center_test_skill(&svc, "one", "first");
+    add_center_test_skill(&svc, "two", "second");
+    svc.update_settings(
+        serde_json::from_value(json!({ "autoSyncSkillPacks": false, "startupScan": false }))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut pack = UpsertPackInput {
+        id: "review-pack".into(),
+        name: "Review Pack".into(),
+        description: String::new(),
+        tags: vec!["review".into()],
+        skill_ids: vec!["second".into(), "first".into()],
+    };
+    svc.upsert_skill_pack(pack.clone()).unwrap();
+    let path = snapshot::snapshot_path(&svc).unwrap();
+    let read_file = || -> Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    let before_apply = read_file();
+    assert_eq!(
+        before_apply["packMembers"],
+        json!([
+            { "pack_id": "review-pack", "skill_id": "second", "sort_order": 0, "required": 1 },
+            { "pack_id": "review-pack", "skill_id": "first", "sort_order": 1, "required": 1 }
+        ])
+    );
+    assert_eq!(before_apply["settings"]["autoSyncSkillPacks"], false);
+    assert_eq!(before_apply["settings"]["startupScan"], false);
+
+    let application = svc
+        .apply_skill_pack("review-pack", vec!["claude-code".into()], "copy".into())
+        .unwrap();
+    assert!(application.blockers.is_empty());
+    let after_apply = read_file();
+    let applied = &after_apply["packAgentSyncs"][0];
+    assert_eq!(applied["agent_id"], "claude-code");
+    assert_eq!(applied["pack_id"], "review-pack");
+    assert_eq!(applied["synced_revision"], 1);
+    assert_eq!(applied["status"], "synced");
+    let claims = after_apply["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 2);
+    assert!(claims.iter().all(|claim| claim["pack_id"] == "review-pack"));
+
+    pack.skill_ids.reverse();
+    svc.upsert_skill_pack(pack).unwrap();
+    let after_edit = read_file();
+    assert_eq!(after_edit["packMembers"][0]["skill_id"], "first");
+    assert_eq!(after_edit["packs"][0]["revision"], 2);
+    assert_eq!(after_edit["packAgentSyncs"][0]["status"], "pending");
+    assert_eq!(after_edit["packAgentSyncs"][0]["synced_revision"], 1);
+
+    let live = serde_json::to_value(snapshot::export(&svc).unwrap()).unwrap();
+    for key in ["packMembers", "packAgentSyncs", "settings", "claims"] {
+        assert_eq!(live[key], after_edit[key]);
+    }
+}
+
+#[test]
+fn snapshot_serializes_publication_while_database_updates_can_continue() {
+    use crate::skills::v2::snapshot;
+    use std::sync::{mpsc, TryLockError};
+
+    let (_home, svc, _lock) = fresh_service("snapshot-publication-order");
+    let project = svc.home.join("workspace/after-older-capture");
+    fs::create_dir_all(&project).unwrap();
+    let svc = &svc;
+    std::thread::scope(|scope| {
+        let (captured, on_capture) = mpsc::channel();
+        let (publish, on_publish) = mpsc::channel();
+        let older = scope.spawn(move || {
+            snapshot::export_to_file_with(svc, |path, bytes| {
+                let captured_snapshot: Snapshot = serde_json::from_slice(bytes).unwrap();
+                assert!(captured_snapshot.projects.is_empty());
+                captured.send(()).unwrap();
+                on_publish.recv_timeout(Duration::from_secs(5)).unwrap();
+                fs::write(path, bytes)
+            })
+            .unwrap()
+        });
+        on_capture.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            svc.snapshot_write_lock.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        svc.add_project(project.display().to_string()).unwrap();
+        let newer = scope.spawn(|| snapshot::export_to_file(svc).unwrap());
+        publish.send(()).unwrap();
+        assert_eq!(older.join().unwrap(), newer.join().unwrap());
+    });
+
+    let file = snapshot::snapshot_path(svc).unwrap();
+    let saved: Snapshot = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved.projects.len(), 1);
+    assert_eq!(saved.projects[0]["name"], "after-older-capture");
 }
 
 #[test]
@@ -6802,6 +7606,111 @@ enabled = true
 }
 
 #[test]
+fn diagnosis_local_projects_report_configuration_errors_and_recover_resources() {
+    let (_home, svc, _lock) = fresh_service("partial-project-inventory");
+    let broken = svc.home.join("workspace/项目 with spaces");
+    fs::create_dir_all(broken.join(".codex")).unwrap();
+    fs::write(broken.join(".mcp.json"), r#"{"mcpServers":"#).unwrap();
+    fs::write(
+        broken.join(".codex/config.toml"),
+        "[mcp_servers.stdio]\ncommand = \"fixture-command\"\n",
+    )
+    .unwrap();
+    let incomplete = svc.add_project(broken.display().to_string()).unwrap();
+    assert_eq!(incomplete.summary.detected_agent_count, 2);
+    assert_eq!(incomplete.summary.mcp_count, 1);
+    assert_eq!(incomplete.summary.issue_count, 1);
+    let claude = incomplete
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "claude-code")
+        .unwrap();
+    assert_eq!(claude.health[0].agent_id.as_deref(), Some("claude-code"));
+    assert!(claude.health[0].message.contains(".mcp.json"));
+
+    let complete = svc.home.join("workspace/complete");
+    fs::create_dir_all(complete.join(".codex")).unwrap();
+    fs::create_dir_all(complete.join(".claude")).unwrap();
+    fs::write(
+        complete.join(".codex/config.toml"),
+        r#"[mcp_servers.http]
+url = "https://example.invalid/mcp?token=local-fixture-secret"
+http_headers = { Authorization = "Bearer local-fixture-header" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        complete.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"review@fixture":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        complete.join(".claude/settings.local.json"),
+        r#"{"enabledPlugins":{"review@fixture":false}}"#,
+    )
+    .unwrap();
+    let detail = svc.add_project(complete.display().to_string()).unwrap();
+    assert_eq!(detail.summary.issue_count, 0);
+    assert_eq!(detail.summary.mcp_count, 1);
+    assert_eq!(detail.summary.plugin_count, 1);
+    let server = detail
+        .agents
+        .iter()
+        .flat_map(|agent| &agent.mcp_servers)
+        .next()
+        .unwrap();
+    assert_eq!(server.name, "http");
+    assert!(server.valid);
+    assert_eq!(server.command, "https://example.invalid/mcp");
+    let plugin = detail
+        .agents
+        .iter()
+        .flat_map(|agent| &agent.plugins)
+        .next()
+        .unwrap();
+    assert_eq!(plugin.id, "review@fixture");
+    assert!(!plugin.enabled);
+    let response = serde_json::to_string(&detail).unwrap();
+    assert!(!response.contains("local-fixture-secret"));
+    assert!(!response.contains("local-fixture-header"));
+
+    fs::write(complete.join(".codex/config.toml"), "[broken").unwrap();
+    let partial = svc.scan_project(&detail.summary.id).unwrap();
+    assert_eq!(partial.summary.issue_count, 1);
+    assert_eq!(partial.summary.mcp_count, 0);
+    assert_eq!(partial.summary.plugin_count, 1);
+    let codex = partial
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "codex")
+        .unwrap();
+    assert!(codex.health[0]
+        .message
+        .contains("Invalid project TOML configuration"));
+
+    fs::write(
+        broken.join(".mcp.json"),
+        "\u{feff}{\"mcpServers\":{\"recovered\":{\"command\":\"fixture-command\",\"args\":[\"--stdio\"]}}}",
+    )
+    .unwrap();
+    let recovered = svc.scan_project(&incomplete.summary.id).unwrap();
+    assert_eq!(recovered.summary.id, incomplete.summary.id);
+    assert_eq!(recovered.summary.issue_count, 0);
+    assert_eq!(recovered.summary.mcp_count, 2);
+    assert_eq!(recovered.summary.plugin_count, 0);
+    let listing = svc.list_projects().unwrap();
+    assert_eq!(listing.len(), 2);
+    assert_eq!(
+        listing
+            .iter()
+            .find(|item| item.id == recovered.summary.id)
+            .unwrap()
+            .mcp_count,
+        2
+    );
+}
+
+#[test]
 fn project_inventory_keeps_missing_project_diagnostics() {
     let (_home, svc, _lock) = fresh_service("missing-project-inventory");
     let root = svc.home.join("workspace/repo");
@@ -6907,6 +7816,7 @@ fn installs_center_skill_to_project_and_rescans() {
     let detail = svc
         .install_center_skills_to_project(
             &project.summary.id,
+            &project.summary.root_path,
             "codex",
             vec!["center-alpha".to_string()],
             "copy".to_string(),
@@ -6930,6 +7840,7 @@ fn installs_center_skill_to_project_and_rescans() {
     let kimi_detail = svc
         .install_center_skills_to_project(
             &project.summary.id,
+            &project.summary.root_path,
             "kimi",
             vec!["center-alpha".to_string()],
             "copy".to_string(),

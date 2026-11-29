@@ -92,6 +92,25 @@ describe('ApprovalBar composer gating', () => {
     expect(screen.queryByText(/cannot receive/i)).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['a reply', {}],
+    ['plan feedback', { phase: 'waiting_approval', planRequestId: 'plan-ime', planTitle: 'Review plan' }],
+    ['a question answer', { phase: 'waiting_input', pendingQuestion: { question: 'Which target?', options: ['Preview'] } }],
+  ] satisfies [string, Partial<SessionState>][])('waits for an ordinary Enter before sending %s from the detail view', (_label, overrides) => {
+    const onSendMessage = vi.fn()
+    renderBar(session(overrides), { onSendMessage })
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: '请等一下' } })
+
+    expect(fireEvent.keyDown(input, { key: 'Enter', isComposing: true })).toBe(true)
+    expect(fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })).toBe(true)
+    expect(onSendMessage).not.toHaveBeenCalled()
+    expect(input).toHaveValue('请等一下')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onSendMessage).toHaveBeenCalledExactlyOnceWith('请等一下')
+  })
+
   it('shows a hint and supports pointer and keyboard activation for Open app', async () => {
     const onJumpToHostApp = vi.fn()
     renderBar(
@@ -186,6 +205,72 @@ describe('ApprovalBar composer gating', () => {
     }
   })
 
+  it.each(['settled', 'stale result'])('recovers the same Windows approval button after a new focus loss: %s', async (firstAttempt) => {
+    vi.mocked(isWindowsPlatform).mockReturnValue(true)
+    let finishFirst!: (restored: boolean) => void
+    if (firstAttempt === 'stale result') {
+      vi.mocked(restoreNotchWebviewFocus).mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve }))
+    }
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    const onDeny = vi.fn()
+    try {
+      renderBar(session({
+        phase: 'waiting_approval',
+        pendingPermission: { toolName: 'Edit', toolInput: 'review.md' },
+      }), { onDeny })
+      const deny = screen.getByRole('button', { name: 'Deny' })
+      deny.focus()
+      fireEvent.blur(window)
+      await waitFor(() => expect(restoreNotchWebviewFocus).toHaveBeenCalledOnce())
+
+      hasFocus.mockReturnValue(true)
+      fireEvent.focus(window)
+      expect(deny).toHaveFocus()
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      hasFocus.mockReturnValue(false)
+      fireEvent.blur(window)
+      await waitFor(() => expect(restoreNotchWebviewFocus).toHaveBeenCalledTimes(2))
+
+      if (firstAttempt === 'stale result') {
+        finishFirst(false)
+        await Promise.resolve()
+      }
+      fireEvent.blur(window)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(restoreNotchWebviewFocus).toHaveBeenCalledTimes(2)
+      expect(onDeny).not.toHaveBeenCalled()
+      await userEvent.setup().keyboard(' ')
+      expect(onDeny).toHaveBeenCalledOnce()
+    } finally {
+      hasFocus.mockRestore()
+    }
+  })
+
+  it('ignores rapid Windows window focus changes during one recovery', async () => {
+    vi.mocked(isWindowsPlatform).mockReturnValue(true)
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    try {
+      renderBar(session({
+        phase: 'waiting_approval',
+        pendingPermission: { toolName: 'Edit', toolInput: 'review.md' },
+      }))
+      screen.getByRole('button', { name: 'Deny' }).focus()
+      fireEvent.blur(window)
+      await waitFor(() => expect(restoreNotchWebviewFocus).toHaveBeenCalledOnce())
+
+      for (let change = 0; change < 3; change += 1) {
+        hasFocus.mockReturnValue(true)
+        fireEvent.focus(window)
+        hasFocus.mockReturnValue(false)
+        fireEvent.blur(window)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      expect(restoreNotchWebviewFocus).toHaveBeenCalledOnce()
+    } finally {
+      hasFocus.mockRestore()
+    }
+  })
+
   it('ignores secondary and middle mouse presses on permission buttons', () => {
     const onAllow = vi.fn()
     renderBar(
@@ -248,6 +333,33 @@ describe('ApprovalBar composer gating', () => {
     await user.tab()
     await new Promise((resolve) => setTimeout(resolve, 250))
     expect(setNotchFocusable).toHaveBeenLastCalledWith(false)
+  })
+
+  it.each(['another control', 'an exiting detail'])('keeps native focus when the composer yields to %s', (destination) => {
+    vi.useFakeTimers()
+    try {
+      const onAllow = vi.fn()
+      const { container } = render(
+        <div>
+          <ApprovalBar session={session()} onAllow={onAllow} onAllowAlways={vi.fn()} onDeny={vi.fn()} onSendMessage={vi.fn()} />
+          <button type="button">Back</button>
+        </div>,
+      )
+      const input = screen.getByRole('textbox')
+      input.focus()
+      expect(setNotchFocusable).toHaveBeenCalledWith(true)
+
+      if (destination === 'another control') {
+        screen.getByRole('button', { name: 'Back' }).focus()
+      } else {
+        input.blur()
+        container.querySelector('.approval-bar')?.setAttribute('inert', '')
+      }
+      vi.advanceTimersByTime(250)
+      expect(setNotchFocusable).not.toHaveBeenCalledWith(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('renders the default text input for a Codex.app session when app-server is live', () => {

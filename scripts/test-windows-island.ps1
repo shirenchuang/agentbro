@@ -9,14 +9,22 @@ param(
     [string]$Workspace,
     [string]$PackImportPath,
     [string]$PackExportPath,
+    [string]$PackArchivePath,
     [string]$PinnedPackImportPath,
     [string]$PinnedPackExportPath,
+    [string]$PackManifestLink,
+    [string]$DiagnosticsExportPath,
     [switch]$TracePermissionUi,
+    [switch]$VerifyQuestionReconnect,
     [switch]$VerifyQwenWork,
     [switch]$VerifyDrag,
+    [switch]$VerifyDisplayChange,
     [switch]$CloseStartupSettings,
+    [switch]$VerifyStartupReopen,
     [switch]$AutomationFocusPermission,
-    [switch]$VerifyAgentPackageConsole
+    [switch]$VerifyGlobalShortcuts,
+    [switch]$VerifyAgentPackageConsole,
+    [switch]$VerifyRegisteredAgentApp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +113,12 @@ public static class AgentBroSmokeInput {
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
 
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr window);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
 
@@ -140,14 +154,15 @@ public static class AgentBroSmokeInput {
     }
 
     public static string DescribeForegroundFocus() {
-        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
-        if (!GetGUIThreadInfo(0, ref info))
-            return string.Format("GetGUIThreadInfo failed: {0}", Marshal.GetLastWin32Error());
-        var foreground = GetForegroundWindow();
+        return DescribeForegroundFocus(GetForegroundWindow());
+    }
+
+    private static string DescribeForegroundFocus(IntPtr foreground) {
+        if (foreground == IntPtr.Zero) return "no foreground window";
+        uint processId;
+        uint thread = GetWindowThreadProcessId(foreground, out processId);
         var title = new StringBuilder(256);
         GetWindowText(foreground, title, title.Capacity);
-        uint processId;
-        GetWindowThreadProcessId(foreground, out processId);
         string processName = "unknown";
         try {
             using (var process = System.Diagnostics.Process.GetProcessById((int)processId)) {
@@ -156,9 +171,14 @@ public static class AgentBroSmokeInput {
         } catch (ArgumentException) { }
           catch (InvalidOperationException) { }
           catch (System.ComponentModel.Win32Exception) { }
-        return string.Format("foreground {0}, title '{1}', process {2} ({3}), active {4}, focus {5}, capture {6}",
-            DescribeWindow(foreground), title, processName, processId, DescribeWindow(info.Active),
-            DescribeWindow(info.Focus), DescribeWindow(info.Capture));
+        string owner = string.Format("foreground {0}, title '{1}', process {2} ({3})",
+            DescribeWindow(foreground), title, processName, processId);
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        if (thread != 0 && GetGUIThreadInfo(thread, ref info)) {
+            owner += string.Format(", active {0}, focus {1}, capture {2}",
+                DescribeWindow(info.Active), DescribeWindow(info.Focus), DescribeWindow(info.Capture));
+        }
+        return owner;
     }
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -173,9 +193,32 @@ public static class AgentBroSmokeInput {
     public static void PressLeft() { SendMouseButton(LeftDown); }
     public static void ReleaseLeft() { SendMouseButton(LeftUp); }
 
-    public static bool PressKeyInWindow(IntPtr window, ushort key) {
-        if (window == IntPtr.Zero || GetForegroundWindow() != window) return false;
+    public static void SetGlobalShortcutKey(ushort key, bool pressed) {
+        const ushort Control = 0x11;
+        const ushort Alt = 0x12;
+        InjectInputs(pressed
+            ? new[] { KeyboardEvent(Control, 0, 0), KeyboardEvent(Alt, 0, 0), KeyboardEvent(key, 0, 0) }
+            : new[] { KeyboardEvent(key, 0, KeyUp), KeyboardEvent(Alt, 0, KeyUp), KeyboardEvent(Control, 0, KeyUp) });
+    }
+
+    public static void PressKeyInWindow(IntPtr window, ushort key) {
+        var foreground = GetForegroundWindow();
+        if (window == IntPtr.Zero || foreground != window) {
+            throw new InvalidOperationException(string.Format(
+                "Refused native key 0x{0:X2} for HWND {1} at {2:O}. Observed {3}.",
+                key, window, DateTime.UtcNow, DescribeForegroundFocus(foreground)));
+        }
         InjectInputs(new[] { KeyboardEvent(key, 0, 0), KeyboardEvent(key, 0, KeyUp) });
+    }
+
+    public static bool PasteInWindow(IntPtr window) {
+        if (window == IntPtr.Zero || GetForegroundWindow() != window) return false;
+        const ushort Control = 0x11;
+        const ushort V = 0x56;
+        InjectInputs(new[] {
+            KeyboardEvent(Control, 0, 0), KeyboardEvent(V, 0, 0),
+            KeyboardEvent(V, 0, KeyUp), KeyboardEvent(Control, 0, KeyUp)
+        });
         return true;
     }
 
@@ -186,6 +229,16 @@ public static class AgentBroSmokeInput {
             KeyboardEvent(End, 0, KeyUp),
             KeyboardEvent(0, unit, KeyUnicode),
             KeyboardEvent(0, unit, KeyUnicode | KeyUp)
+        });
+    }
+
+    public static void ScrollWheel(int delta) {
+        const uint MouseWheel = 0x0800;
+        InjectInputs(new[] {
+            new Input {
+                Type = InputMouse,
+                Data = new InputData { Mouse = new MouseInput { Flags = MouseWheel, Data = unchecked((uint)delta) } }
+            }
         });
     }
 
@@ -212,13 +265,13 @@ public static class AgentBroSmokeInput {
 }
 '@
 
-function Wait-IslandValue([string]$Description, [scriptblock]$ReadValue) {
+function Wait-IslandValue([string]$Description, [scriptblock]$ReadValue, [int]$TimeoutSeconds = 15) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $value = & $ReadValue
         if ($value) { return $value }
         Start-Sleep -Milliseconds 250
-    } while ($timer.Elapsed.TotalSeconds -lt 15)
+    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     throw "Timed out waiting for $Description"
 }
 
@@ -271,6 +324,15 @@ function Find-IslandButton([Windows.Automation.AutomationElement]$Root, [scriptb
     }
 }
 
+function Test-IslandVisibleText([Windows.Automation.AutomationElement]$Root, [string]$Text) {
+    $name = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $Text)
+    foreach ($element in $Root.FindAll([Windows.Automation.TreeScope]::Descendants, $name)) {
+        if (-not $element.Current.IsOffscreen) { return $true }
+    }
+    return $false
+}
+
 function Find-IslandSessionGroup(
     [Windows.Automation.AutomationElement]$Root,
     [scriptblock]$MatchesTitle,
@@ -282,13 +344,7 @@ function Find-IslandSessionGroup(
         $state = $group.Current
         if ($state.IsOffscreen -or ($state.ClassName -split '\s+') -notcontains 'hover-list__card' -or
             -not (& $MatchesTitle ([string]$state.Name))) { continue }
-        if ($VisibleText) {
-            $textName = [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::NameProperty, $VisibleText)
-            $visible = $group.FindAll([Windows.Automation.TreeScope]::Descendants, $textName) |
-                Where-Object { -not $_.Current.IsOffscreen } | Select-Object -First 1
-            if (-not $visible) { continue }
-        }
+        if ($VisibleText -and -not (Test-IslandVisibleText $group $VisibleText)) { continue }
         return $group
     }
 }
@@ -314,6 +370,63 @@ function Close-StartupSettings {
         -not (Get-IslandWindows | Where-Object { $_.Current.NativeWindowHandle -eq $handle })
     }
     Write-Output 'Closed the first-run Settings window before exercising the Island.'
+}
+
+function Find-ReopenedSettings {
+    foreach ($window in Get-IslandWindows) {
+        $handle = [IntPtr]$window.Current.NativeWindowHandle
+        if ($window.Current.Name -ne 'AgentBro' -or -not [AgentBroSmokeInput]::IsWindowVisible($handle) -or
+            [AgentBroSmokeInput]::IsIconic($handle)) { continue }
+        $scale = [AgentBroSmokeInput]::GetDpiForWindow($handle) / 96.0
+        if ($scale -gt 0 -and $window.Current.BoundingRectangle.Width -ge 900 * $scale) {
+            return $window
+        }
+    }
+}
+
+function Invoke-SettingsRelaunch([string]$Executable) {
+    $duplicate = Start-Process -FilePath $Executable -WorkingDirectory (Split-Path $Executable) -PassThru
+    try {
+        if (-not $duplicate.WaitForExit(10000) -or $duplicate.ExitCode -ne 0) {
+            throw 'The repeated launch did not exit successfully after sending the reopen request.'
+        }
+    } finally {
+        if (-not $duplicate.HasExited) {
+            Stop-Process -Id $duplicate.Id -ErrorAction SilentlyContinue
+            $null = $duplicate.WaitForExit(3000)
+        }
+        $duplicate.Dispose()
+    }
+}
+
+function Test-InstalledSettingsRelaunch {
+    $process = Get-Process -Id $AppProcessId
+    try { $executable = $process.Path } finally { $process.Dispose() }
+    if (-not $executable) { throw 'Could not locate the running AgentBro executable.' }
+    $previous = Find-ReopenedSettings
+    if ($previous) {
+        $previous.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+        $null = Wait-IslandValue 'the existing Settings window to close' { -not (Find-ReopenedSettings) }
+    }
+
+    Invoke-SettingsRelaunch $executable
+    $settings = Wait-IslandValue 'the repeated launch to open Settings in the primary process' { Find-ReopenedSettings }
+    Write-Output 'The repeated launch opened Settings in the primary AgentBro process.'
+    $handle = [IntPtr]$settings.Current.NativeWindowHandle
+    $pattern = $settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+    $pattern.SetWindowVisualState([Windows.Automation.WindowVisualState]::Minimized)
+    $null = Wait-IslandValue 'the Settings window to minimize' { [AgentBroSmokeInput]::IsIconic($handle) }
+
+    Invoke-SettingsRelaunch $executable
+    $restored = Wait-IslandValue 'the repeated launch to restore the same Settings window' {
+        $window = Find-ReopenedSettings
+        if ($window -and [IntPtr]$window.Current.NativeWindowHandle -eq $handle) { return $window }
+    }
+    Write-Output 'The repeated launch restored the same minimized Settings window.'
+    $restored.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+    $null = Wait-IslandValue 'the reopened Settings window to close before testing the Island' {
+        -not (Find-ReopenedSettings)
+    }
 }
 
 function Write-IslandAccessibilityBounds {
@@ -349,39 +462,70 @@ function Click-IslandElement(
     [switch]$CenterAfterLayout,
     [scriptblock]$FindElement
 ) {
-    $point = if ($CenterAfterLayout) {
-        $rect = Wait-IslandValue "stable bounds for $Description" {
-            $before = $Element.Current.BoundingRectangle
-            Start-Sleep -Milliseconds 200
-            $after = $Element.Current.BoundingRectangle
-            if (-not $after.IsEmpty -and $before.Equals($after)) { $after }
-        }
-        Write-Host "$Description bounds: $($rect.ToString([Globalization.CultureInfo]::InvariantCulture))."
-        [Windows.Point]::new($rect.Left + $rect.Width / 2, $rect.Top + $rect.Height / 2)
-    } else {
-        Wait-IslandValue "a clickable point on $Description" {
-            try {
-                $current = if ($FindElement) { & $FindElement } else { $Element }
-                $candidate = [Windows.Point]::new(0, 0)
-                if ($current -and $current.TryGetClickablePoint([ref]$candidate)) { $candidate }
-            } catch {
-                if (-not $FindElement -or ($_.Exception -isnot [Windows.Automation.ElementNotAvailableException] -and
-                    $_.Exception.InnerException -isnot [Windows.Automation.ElementNotAvailableException])) { throw }
+    $clickLabel = $Description
+    $null = Wait-IslandValue "a verified native click on $clickLabel" {
+        try {
+            $current = if ($FindElement) { & $FindElement } else { $Element }
+            if (-not $current -or -not $current.Current.IsEnabled) { return }
+            $point = [Windows.Point]::new(0, 0)
+            if ($CenterAfterLayout) {
+                $bounds = $current.Current.BoundingRectangle
+                if ($bounds.IsEmpty) { return }
+                $point = [Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
+            } elseif (-not $current.TryGetClickablePoint([ref]$point)) {
+                return
             }
+
+            $point = [Windows.Point]::new([int]$point.X, [int]$point.Y)
+            if (-not [AgentBroSmokeInput]::SetCursorPos([int]$point.X, [int]$point.Y)) {
+                throw "Could not move the Windows cursor onto $clickLabel"
+            }
+            Start-Sleep -Milliseconds 250
+            $target = if ($FindElement) { & $FindElement } else { $Element }
+            if (-not $target -or -not $target.Current.IsEnabled -or
+                ($CenterAfterLayout -and -not $bounds.Equals($target.Current.BoundingRectangle))) { return }
+            $cursor = [AgentBroSmokeInput+Point]::new()
+            if (-not [AgentBroSmokeInput]::GetCursorPos([ref]$cursor) -or
+                $cursor.X -ne $point.X -or $cursor.Y -ne $point.Y -or
+                $AppProcessId -ne [AgentBroSmokeInput]::ProcessAtCursor()) { return }
+
+            $hit = [Windows.Automation.AutomationElement]::FromPoint($point)
+            $hitName = $hit.Current.Name
+            $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+            for ($ancestor = $hit; $ancestor; $ancestor = $walker.GetParent($ancestor)) {
+                if (-not $target.Equals($ancestor)) { continue }
+                [AgentBroSmokeInput]::Click()
+                Write-Host "$clickLabel at $($point.X), $($point.Y). Hit: $hitName. Native owner: AgentBro ($AppProcessId)."
+                return $true
+            }
+            Write-Host "Waiting for $clickLabel at $($point.X), $($point.Y). Current hit: $hitName."
+        } catch {
+            if ($_.Exception -isnot [Windows.Automation.ElementNotAvailableException] -and
+                $_.Exception.InnerException -isnot [Windows.Automation.ElementNotAvailableException]) { throw }
         }
     }
-    if (-not [AgentBroSmokeInput]::SetCursorPos([int]$point.X, [int]$point.Y)) {
-        throw "Could not move the Windows cursor onto $Description"
+}
+
+function Test-KeyboardSessionRoundTrip(
+    [Windows.Automation.AutomationElement]$Island,
+    [IntPtr]$WindowHandle
+) {
+    $focusedSessionTitle = {
+        $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+        $opener = Find-IslandSessionOpener $group
+        $opener -and $opener.Current.HasKeyboardFocus
     }
-    Start-Sleep -Milliseconds 250
-    $underCursor = [Windows.Automation.AutomationElement]::FromPoint($point)
-    $nativeOwner = [AgentBroSmokeInput]::ProcessAtCursor()
-    $owner = Get-Process -Id $nativeOwner -ErrorAction SilentlyContinue
-    Write-Output "$Description at $($point.X), $($point.Y). Hit: $($underCursor.Current.Name). Native owner: $($owner.ProcessName) ($nativeOwner)."
-    if ($nativeOwner -ne $AppProcessId) {
-        throw "A different window owns the click point: $($owner.ProcessName) / $($owner.MainWindowTitle)"
+
+    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x1B)
+    $null = Wait-IslandValue 'focus on the original session title after Escape' $focusedSessionTitle
+    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x0D)
+    $null = Wait-IslandValue 'focus on Back to sessions after Enter' {
+        $back = Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
+        $back -and $back.Current.HasKeyboardFocus
     }
-    [AgentBroSmokeInput]::Click()
+    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x20)
+    $null = Wait-IslandValue 'focus restored to the original session title after Back' $focusedSessionTitle
+    Write-Output 'Windows Island kept native keyboard focus through Escape, Enter, and the Back button.'
 }
 
 function Test-KeyboardPermissionDenial(
@@ -408,10 +552,12 @@ function Test-KeyboardPermissionDenial(
         $reader = [System.IO.StreamReader]::new($stream)
         $reply = $reader.ReadLineAsync()
 
-        $showSessions = Wait-IslandValue 'the permission card and its session list button' {
-            Find-IslandButton $Island {
-                param($Name)
-                $Name -eq 'Make agents easier to use' -or $Name -match '^Show all \d+ sessions$'
+        $showSessions = Wait-IslandValue 'the pending Bash permission card and its session list button' {
+            if (Test-IslandVisibleText $Island 'Needs approval: Bash') {
+                Find-IslandButton $Island {
+                    param($Name)
+                    $Name -eq 'Make agents easier to use' -or $Name -match '^Show all \d+ sessions$'
+                }
             }
         }
         if ($TracePermissionUi -and $Attempt -eq 1) {
@@ -422,7 +568,7 @@ function Test-KeyboardPermissionDenial(
         }
         Click-IslandElement $showSessions 'Permission card session list button' -CenterAfterLayout
         $session = Wait-IslandValue 'the waiting session opener and independent actions' {
-            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) } 'Needs approval'
             $open = Find-IslandSessionOpener $group
             if ($open -and
                 (Find-IslandButton $group { param($Name) $Name.StartsWith('Mute notifications') }) -and
@@ -441,8 +587,10 @@ function Test-KeyboardPermissionDenial(
 
         $detailClock = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $deny = Wait-IslandValue 'Deny in the session detail' {
-                if (Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }) {
+            $deny = Wait-IslandValue 'the pending Bash request and Deny button in the session detail' {
+                if ((Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }) -and
+                    (Test-IslandVisibleText $Island 'Needs approval') -and
+                    (Test-IslandVisibleText $Island 'Bash')) {
                     Find-IslandButton $Island { param($Name) $Name -eq 'Deny' }
                 }
             }
@@ -464,6 +612,7 @@ function Test-KeyboardPermissionDenial(
         if ($TracePermissionUi) {
             Write-Host "Before requesting Deny focus at $([DateTimeOffset]::UtcNow.ToString('O')): $([AgentBroSmokeInput]::DescribeForegroundFocus())."
         }
+        Write-Output 'Windows Island showed Needs approval and Bash before keyboard denial.'
         $denyHasFocus = {
             if ([AgentBroSmokeInput]::GetForegroundWindow() -ne $WindowHandle) { return $false }
             $focused = [Windows.Automation.AutomationElement]::FocusedElement
@@ -477,9 +626,7 @@ function Test-KeyboardPermissionDenial(
             } else {
                 $tabs = 0
                 while ($tabs -lt 24 -and -not (& $denyHasFocus)) {
-                    if (-not [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x09)) {
-                        throw 'The Island lost foreground focus during native Tab navigation'
-                    }
+                    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x09)
                     $tabs += 1
                     Start-Sleep -Milliseconds 125
                 }
@@ -508,9 +655,7 @@ function Test-KeyboardPermissionDenial(
         }
         if ($reply.IsCompleted) { throw 'The permission request ended before the Space key was sent' }
         $clock.Start()
-        if (-not [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x20)) {
-            throw "Foreground changed before Space could be sent to the Island window $WindowHandle."
-        }
+        [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x20)
         Write-Output 'Sent native Space to the focused Deny button in the session detail.'
         if (-not $reply.Wait(8000)) {
             if ($TracePermissionUi) {
@@ -552,7 +697,395 @@ function Test-KeyboardPermissionDenial(
             if ($Attempt -eq 1) { Write-IslandAccessibilityBounds $WindowHandle }
             Save-PermissionFrame $clock $Attempt 'uia-resolved'
         }
+        if ($TracePermissionUi -and $Attempt -eq 1) {
+            Test-KeyboardSessionRoundTrip $Island $WindowHandle
+        }
         Write-Output "Windows Island accepted Space on the detail Deny button and the waiting Hook received deny. Detail verified at $($clock.ElapsedMilliseconds) ms."
+    } finally {
+        $connection.Dispose()
+    }
+}
+
+function Open-HookFixture([hashtable]$Event) {
+    $connection = [System.Net.Sockets.TcpClient]::new()
+    try {
+        $connection.Connect([System.Net.IPAddress]::Loopback, [int]$env:AGENTBRO_HOOK_PORT)
+        $stream = $connection.GetStream()
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($Event | ConvertTo-Json -Depth 8 -Compress) + "`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+        $reader = [System.IO.StreamReader]::new($stream)
+        [PSCustomObject]@{ Connection = $connection; Reply = $reader.ReadLineAsync() }
+    } catch {
+        $connection.Dispose()
+        throw
+    }
+}
+
+function Open-GlobalPermissionFixture([string]$Label, [string]$TargetSession) {
+    $command = "echo AgentBro global shortcut $Label"
+    $fixture = Open-HookFixture @{
+        agent = 'claude-code'
+        event = 'PermissionRequest'
+        session_id = $TargetSession
+        cwd = $Workspace
+        tool_name = 'Bash'
+        tool_use_id = "global-denial-$Label"
+        tool_input = @{ command = $command }
+    }
+    $fixture | Add-Member -NotePropertyName Command -NotePropertyValue $command -PassThru
+}
+
+function Test-InstalledGlobalShortcuts([IntPtr]$WindowHandle) {
+    if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'Global key input requires an isolated GitHub-hosted runner'
+    }
+    $waitForPrompt = {
+        param($Fixture)
+        $null = Wait-IslandValue "the visible global permission fixture $($Fixture.Command)" {
+            $island = Find-VisibleIsland
+            $island -and (Test-PackVisibleText $island.Element $Fixture.Command)
+        }
+    }
+    $readDenial = {
+        param($Fixture)
+        if (-not $Fixture.Reply.Wait(8000)) { throw "Global keydown did not answer $($Fixture.Command)" }
+        $response = $Fixture.Reply.GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($response.decision -ne 'deny') { throw "Unexpected global shortcut response: $($response.decision)" }
+    }
+    $first = Open-GlobalPermissionFixture 'first' "$SessionId-global-first"
+    $second = $null
+    try {
+        & $waitForPrompt $first
+        $second = Open-GlobalPermissionFixture 'second' $SessionId
+        $showSessions = Wait-IslandValue 'the global permission queue session list button' {
+            $island = Find-VisibleIsland
+            if ($island) {
+                Find-IslandButton $island.Element {
+                    param($Name)
+                    $Name -eq 'Make agents easier to use' -or $Name -match '^Show all \d+ sessions$'
+                }
+            }
+        }
+        Click-IslandElement $showSessions 'Global permission queue session list button' -CenterAfterLayout
+        & $waitForPrompt $second
+        if ($first.Reply.IsCompleted -or $second.Reply.IsCompleted) {
+            throw 'Both permission sockets must be waiting before the shortcut is pressed'
+        }
+        Write-Output 'Both permission Hooks are waiting. The older session published its request second.'
+        try {
+            [AgentBroSmokeInput]::SetGlobalShortcutKey(0x78, $true)
+            $replied = [System.Threading.Tasks.Task]::WaitAny(
+                [System.Threading.Tasks.Task[]]@($first.Reply, $second.Reply), 8000)
+            if ($replied -eq 1) { throw 'Global keydown answered the older session instead of the first pending request' }
+            if ($replied -lt 0) { throw 'Global keydown did not answer either waiting permission' }
+            & $readDenial $first
+            if ($second.Reply.Wait(300)) { throw 'Holding the first shortcut replied to the second Hook' }
+            Write-Output 'Global Ctrl+Alt+F9 denied the earliest pending Hook on keydown. The older session is still waiting.'
+        } finally {
+            [AgentBroSmokeInput]::SetGlobalShortcutKey(0x78, $false)
+        }
+        if ($second.Reply.Wait(700)) {
+            throw "Global Ctrl+Alt+F9 key release replied to the second Hook: $($second.Reply.GetAwaiter().GetResult())"
+        }
+        try {
+            [AgentBroSmokeInput]::SetGlobalShortcutKey(0x78, $true)
+            & $readDenial $second
+        } finally {
+            [AgentBroSmokeInput]::SetGlobalShortcutKey(0x78, $false)
+        }
+        Write-Output 'The second Hook received deny only after a fresh Ctrl+Alt+F9 keydown.'
+    } finally {
+        if ($second) { $second.Connection.Dispose() }
+        $first.Connection.Dispose()
+    }
+
+    foreach ($visible in @($false, $true)) {
+        try {
+            [AgentBroSmokeInput]::SetGlobalShortcutKey(0x77, $true)
+            $null = Wait-IslandValue "the native Island visibility changing to $visible on keydown" {
+                [AgentBroSmokeInput]::IsWindowVisible($WindowHandle) -eq $visible
+            } 5
+        } finally {
+            [AgentBroSmokeInput]::SetGlobalShortcutKey(0x77, $false)
+        }
+        Start-Sleep -Milliseconds 350
+        if ([AgentBroSmokeInput]::IsWindowVisible($WindowHandle) -ne $visible) {
+            throw 'Global Ctrl+Alt+F8 toggled the Island again on key release'
+        }
+    }
+    Write-Output 'Ctrl+Alt+F8 hid and showed the native Island on separate presses. Both releases preserved visibility.'
+}
+
+function Test-InstalledGlobalQuestionShortcut([IntPtr]$WindowHandle) {
+    $event = @{
+        agent = 'claude-code'
+        event = 'AskQuestion'
+        keep_write_open = $true
+        session_id = $SessionId
+        cwd = $Workspace
+        question = 'Pick a single answer for the global shortcut'
+        options = @('Suggested answer', 'Alternative answer')
+    }
+    $simple = Open-HookFixture $event
+    try {
+        $null = Wait-IslandValue 'the single-choice question' {
+            $island = Find-VisibleIsland
+            $island -and (Test-PackVisibleText $island.Element $event.question)
+        }
+        try { [AgentBroSmokeInput]::SetGlobalShortcutKey(0x79, $true) }
+        finally { [AgentBroSmokeInput]::SetGlobalShortcutKey(0x79, $false) }
+        if (-not $simple.Reply.Wait(8000)) { throw 'The global shortcut did not answer the single-choice Hook' }
+        $response = $simple.Reply.GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($response.answer -ne 'Suggested answer') { throw 'The global shortcut chose the wrong single-choice answer' }
+        Write-Output 'Ctrl+Alt+F10 returned the first option to the original single-choice Hook.'
+    } finally {
+        $simple.Connection.Dispose()
+    }
+
+    $event.question = 'Pick a region?'
+    $event.options = @('Preview region', 'Production region')
+    $event.questions = @(
+        @{ question = 'Pick a region?'; options = @(@{ label = 'Preview region' }, @{ label = 'Production region' }) },
+        @{ question = 'Pick an output?'; options = @(@{ label = 'Summary output' }, @{ label = 'Detailed output' }) }
+    )
+    $multipart = Open-HookFixture $event
+    try {
+        $null = Wait-IslandValue 'both parts of the multipart question' {
+            $island = Find-VisibleIsland
+            $island -and (Test-PackVisibleText $island.Element 'Pick an output?')
+        }
+        try { [AgentBroSmokeInput]::SetGlobalShortcutKey(0x77, $true) }
+        finally { [AgentBroSmokeInput]::SetGlobalShortcutKey(0x77, $false) }
+        $null = Wait-IslandValue 'the native Island hidden before the global question shortcut' {
+            -not [AgentBroSmokeInput]::IsWindowVisible($WindowHandle)
+        }
+        $desktop = [Windows.Automation.AutomationElement]::RootElement.Current.BoundingRectangle
+        if (-not [AgentBroSmokeInput]::SetCursorPos([int]$desktop.Left + 24, [int]$desktop.Bottom - 48)) {
+            throw 'Could not move the pointer away before the global question shortcut'
+        }
+        try { [AgentBroSmokeInput]::SetGlobalShortcutKey(0x79, $true) }
+        finally { [AgentBroSmokeInput]::SetGlobalShortcutKey(0x79, $false) }
+        $null = Wait-IslandValue 'the Island reopened with the unresolved multipart question' {
+            $island = Find-VisibleIsland
+            $island -and (Test-PackVisibleText $island.Element 'Pick an output?')
+        }
+        Write-Output 'Ctrl+Alt+F10 reopened the multipart question while the pointer was away.'
+        if ($multipart.Reply.Wait(1600)) {
+            throw "The global shortcut completed the multipart Hook: $($multipart.Reply.GetAwaiter().GetResult())"
+        }
+        $island = Find-VisibleIsland
+        if (-not ($island -and (Test-PackVisibleText $island.Element 'Pick an output?'))) {
+            throw 'The focused multipart question collapsed while the pointer was away'
+        }
+        Write-Output 'The keyboard-opened question remained visible beyond the automatic collapse delay.'
+
+        $null = Wait-IslandValue 'the Island foreground window after the global question shortcut' {
+            [AgentBroSmokeInput]::GetForegroundWindow() -eq $WindowHandle
+        } 5
+        foreach ($target in @(
+            @{ Label = 'Production region'; Key = 0x20; KeyName = 'Space' },
+            @{ Label = 'Detailed output'; Key = 0x0D; KeyName = 'Enter' },
+            @{ Label = 'Submit All'; Key = 0x20; KeyName = 'Space' }
+        )) {
+            $button = Wait-IslandValue "$($target.Label) button in the Island" {
+                $island = Find-VisibleIsland
+                if ($island -and $island.Handle -eq $WindowHandle) {
+                    Find-IslandButton $island.Element { param($Name) $Name.EndsWith($target.Label) }
+                }
+            }
+            $hasFocus = {
+                $focused = [Windows.Automation.AutomationElement]::FocusedElement
+                $focused -and $button.Current.HasKeyboardFocus -and
+                    [Windows.Automation.Automation]::Compare($focused.GetRuntimeId(), $button.GetRuntimeId())
+            }
+            for ($tabs = 0; $tabs -lt 24 -and -not (& $hasFocus); $tabs++) {
+                [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x09)
+                Start-Sleep -Milliseconds 125
+            }
+            try {
+                $null = Wait-IslandValue "native Tab focus on $($target.Label)" $hasFocus 3
+            } catch {
+                $focused = [Windows.Automation.AutomationElement]::FocusedElement
+                if ($focused) {
+                    Write-Host "UI Automation focus: $($focused.Current.ControlType.ProgrammaticName) '$($focused.Current.Name)', PID $($focused.Current.ProcessId)."
+                }
+                Write-Host "Native focus: $([AgentBroSmokeInput]::DescribeForegroundFocus())."
+                throw
+            }
+            [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, $target.Key)
+            Write-Output "Sent native $($target.KeyName) to the focused $($target.Label) control."
+        }
+        if (-not $multipart.Reply.Wait(8000)) { throw 'The multipart Hook did not receive the keyboard answer' }
+        $response = $multipart.Reply.GetAwaiter().GetResult() | ConvertFrom-Json
+        $answers = $response.answer | ConvertFrom-Json
+        if ($answers.'Pick a region?' -ne 'Production region' -or $answers.'Pick an output?' -ne 'Detailed output') {
+            throw 'The manual reply did not include both selected answers'
+        }
+        Write-Output 'The original multipart Hook received both answers selected and submitted with the native keyboard.'
+    } finally {
+        $multipart.Connection.Dispose()
+    }
+}
+
+function Send-BackgroundToolFixture([string]$ToolUseId) {
+    foreach ($event in @('PreToolUse', 'PostToolUse')) {
+        $fixture = Open-HookFixture @{
+            agent = 'claude-code'
+            event = $event
+            session_id = $SessionId
+            cwd = $Workspace
+            tool_use_id = $ToolUseId
+            tool_name = 'Read'
+            tool_input = @{ file_path = 'smoke.txt' }
+        }
+        try {
+            if (-not $fixture.Reply.Wait(5000)) { throw "The $event Hook did not finish" }
+            $null = $fixture.Reply.GetAwaiter().GetResult()
+        } finally {
+            $fixture.Connection.Dispose()
+        }
+    }
+}
+
+function Test-InstalledQuestionReply(
+    [Windows.Automation.AutomationElement]$Island,
+    [switch]$Disconnect,
+    [switch]$VerifyFooterHandoff
+) {
+    $connection = [System.Net.Sockets.TcpClient]::new()
+    $reply = $null
+    try {
+        $connection.Connect([System.Net.IPAddress]::Loopback, [int]$env:AGENTBRO_HOOK_PORT)
+        $stream = $connection.GetStream()
+        $answer = 'Reply to Windows test'
+        $event = @{
+            agent = 'claude-code'
+            event = 'AskQuestion'
+            keep_write_open = $true
+            session_id = $SessionId
+            cwd = $Workspace
+            question = 'Can the Windows Island return this answer?'
+            options = @($answer, 'Skip Windows test')
+        }
+        $line = ($event | ConvertTo-Json -Compress) + "`n"
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($line)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $reader = [System.IO.StreamReader]::new($stream)
+        $reply = $reader.ReadLineAsync()
+
+        $findOption = {
+            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+            if ($group) { Find-IslandButton $group { param($Name) $Name.EndsWith($answer) } }
+        }
+        $view = Wait-IslandValue 'the question card or inline answer' {
+            $option = & $findOption
+            if ($option -and -not $VerifyFooterHandoff) { return @{ Option = $option } }
+            $showSessions = Find-IslandButton $Island {
+                param($Name)
+                $Name -eq 'Make agents easier to use' -or $Name -match '^Show all \d+ sessions$'
+            }
+            if ($showSessions) { return @{ ShowSessions = $showSessions } }
+        }
+        if ($view.ShowSessions) {
+            if ($VerifyFooterHandoff) {
+                Start-Sleep -Milliseconds 1250
+            }
+            Click-IslandElement $view.ShowSessions 'Question card session list button' -CenterAfterLayout
+        }
+        if ($VerifyFooterHandoff) {
+            $footerPoint = [AgentBroSmokeInput+Point]::new()
+            if (-not [AgentBroSmokeInput]::GetCursorPos([ref]$footerPoint)) {
+                throw 'Could not read the cursor position after clicking the question footer'
+            }
+            Start-Sleep -Milliseconds 450
+            $cursor = [AgentBroSmokeInput+Point]::new()
+            if (-not [AgentBroSmokeInput]::GetCursorPos([ref]$cursor) -or
+                $cursor.X -ne $footerPoint.X -or $cursor.Y -ne $footerPoint.Y) {
+                throw 'The cursor moved during the question footer handoff'
+            }
+            if (-not (& $findOption)) {
+                throw 'The inline answer disappeared while the cursor stayed at the old question footer'
+            }
+            Write-Output 'Windows Island kept the inline answer available while the cursor stayed at the old question footer.'
+        }
+        $null = Wait-IslandValue 'the inline answer in the waiting session' $findOption
+        if ($Disconnect) {
+            $connection.Dispose()
+        } else {
+            Send-BackgroundToolFixture 'question-background-read'
+            Click-IslandElement -Description 'Inline question answer after background tool activity' -CenterAfterLayout -FindElement $findOption
+            if (-not $reply.Wait(8000)) { throw 'The original Hook did not receive an answer from the Windows Island' }
+            $response = $reply.GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($response.answer -ne $answer) { throw "Unexpected Hook question answer: $($response.answer)" }
+        }
+        $null = Wait-IslandValue 'the closed question to disappear from the session list' {
+            $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+            $group -and -not (Find-IslandButton $group { param($Name) $Name.EndsWith($answer) })
+        }
+        if ($Disconnect) {
+            Write-Output 'Windows Island removed the AskQuestion card after its Hook disconnected.'
+        } else {
+            Write-Output 'Windows Island sent the inline question answer to the original Hook socket.'
+        }
+    } catch {
+        Write-Host "Question state before cleanup: disconnect=$Disconnect, pendingRead=$($reply -and -not $reply.IsCompleted)."
+        try {
+            Save-FailedRunnerDesktop
+            $current = Find-VisibleIsland
+            if ($current) { Write-IslandAccessibilityBounds $current.Handle $ProjectName }
+        } catch {
+            Write-Host "Could not capture the pending question desktop: $_"
+        }
+        throw
+    } finally {
+        $connection.Dispose()
+    }
+}
+
+function Test-InstalledPlanReview(
+    [Windows.Automation.AutomationElement]$Island,
+    [switch]$Disconnect
+) {
+    $connection = [System.Net.Sockets.TcpClient]::new()
+    try {
+        $connection.Connect([System.Net.IPAddress]::Loopback, [int]$env:AGENTBRO_HOOK_PORT)
+        $stream = $connection.GetStream()
+        $event = @{
+            agent = 'claude-code'
+            event = 'PlanApproval'
+            keep_write_open = $true
+            session_id = $SessionId
+            cwd = $Workspace
+            plan_title = 'Windows Island plan review'
+            plan_content = 'Confirm that the Island returns the manual review decision.'
+        }
+        $line = ($event | ConvertTo-Json -Compress) + "`n"
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($line)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $reader = [System.IO.StreamReader]::new($stream)
+        $reply = $reader.ReadLineAsync()
+
+        $findManualReview = {
+            Find-IslandButton $Island { param($Name) $Name -eq 'Manual Review' }
+        }
+        $null = Wait-IslandValue 'the plan manual review button' $findManualReview
+        if ($Disconnect) {
+            $connection.Dispose()
+        } else {
+            Send-BackgroundToolFixture 'plan-background-read'
+            Click-IslandElement -Description 'Plan manual review after background tool activity' -CenterAfterLayout -FindElement $findManualReview
+            if (-not $reply.Wait(8000)) { throw 'The original Hook did not receive the review decision from the Windows Island' }
+            $response = $reply.GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($response.mode -ne 'manual') { throw "Unexpected Hook plan decision: $($response.mode)" }
+        }
+        $null = Wait-IslandValue 'the closed plan to disappear' {
+            -not (Find-IslandButton $Island { param($Name) $Name -eq 'Manual Review' })
+        }
+        if ($Disconnect) {
+            Write-Output 'Windows Island removed the PlanApproval card after its Hook disconnected.'
+        } else {
+            Write-Output 'Windows Island sent the manual review decision to the original Hook socket.'
+        }
     } finally {
         $connection.Dispose()
     }
@@ -685,12 +1218,13 @@ function Test-InstalledQwenWork([Windows.Automation.AutomationElement]$Island) {
         $fixtureOutput = & python $fixture $root seed
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the QwenWork fixture databases' }
         $labels = $fixtureOutput | ConvertFrom-Json
-        $null = Wait-IslandValue 'both live QwenWork tasks among completed history' {
-            $waiting = Find-IslandSessionGroup $Island { param($Name) $Name -eq $labels.agent } $labels.waiting
-            $flash = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($labels.flashTitle) } $labels.running
-            $waiting -and $flash
+        $null = Wait-IslandValue 'the waiting QwenWork desktop task among completed history' {
+            Find-IslandSessionGroup $Island { param($Name) $Name -eq $labels.agent } $labels.waiting
         }
-        Write-Output 'The installed Island rendered the waiting desktop task and running Flash task amid 70 newer completed tasks in each database.'
+        $null = Wait-IslandValue 'the running QwenWork Flash task with recent messages and stale session metadata' {
+            Find-IslandSessionGroup $Island { param($Name) $Name.Contains($labels.flashTitle) } $labels.running
+        }
+        Write-Output 'The installed Island kept the waiting desktop task and the recently active Flash task visible amid completed history.'
 
         & python $fixture $root resume
         if ($LASTEXITCODE -ne 0) { throw 'Could not resume the waiting QwenWork fixture' }
@@ -755,8 +1289,17 @@ $cursorSaved = [AgentBroSmokeInput]::GetCursorPos([ref]$originalCursor)
 $island = $null
 $islandWindow = $null
 try {
-    if ($CloseStartupSettings) { Close-StartupSettings }
+    if ($VerifyStartupReopen) {
+        Test-InstalledSettingsRelaunch
+    } elseif ($CloseStartupSettings) {
+        Close-StartupSettings
+    }
     $islandWindow = Wait-IslandValue 'the visible native Island region' { Find-VisibleIsland }
+    if ($VerifyDisplayChange) {
+        . "$PSScriptRoot/test-windows-display-change.ps1"
+        Test-InstalledIslandDisplayChange $islandWindow.Handle
+        $islandWindow = Wait-IslandValue 'the visible native Island region after the display mode change' { Find-VisibleIsland }
+    }
     $island = $islandWindow.Element
     Move-ToIslandHoverPoint $islandWindow.Handle $island
     if ($VerifyQwenWork) {
@@ -811,18 +1354,47 @@ try {
         Write-Output "Windows approval attempt $attempt of $attemptCount."
         Test-KeyboardPermissionDenial $island $islandWindow.Handle $attempt
     }
-    if ($PackImportPath -or $PinnedPackImportPath -or $VerifyAgentPackageConsole) {
+    $questionAttempts = if ($VerifyQuestionReconnect) { 8 } else { 1 }
+    for ($attempt = 1; $attempt -le $questionAttempts; $attempt++) {
+        Write-Output "Windows question reconnect attempt $attempt of $questionAttempts."
+        Test-InstalledQuestionReply $island -Disconnect
+        Test-InstalledQuestionReply $island -VerifyFooterHandoff:($VerifyQuestionReconnect -and $attempt -eq 1)
+    }
+    Test-InstalledPlanReview $island -Disconnect
+    Test-InstalledPlanReview $island
+    if ($PackImportPath -or $PinnedPackImportPath -or $PackManifestLink -or $DiagnosticsExportPath -or $VerifyAgentPackageConsole -or $VerifyRegisteredAgentApp -or $VerifyGlobalShortcuts) {
         . (Join-Path $PSScriptRoot 'test-windows-pack-manifest.ps1')
     }
-    if ($PackImportPath) {
+    if ($PackExportPath) {
         Test-InstalledPackManifest $island $PackImportPath $PackExportPath
+    }
+    if ($PackArchivePath) {
+        Test-InstalledPackArchive $island $PackImportPath $PackArchivePath
     }
     if ($PinnedPackImportPath) {
         Test-InstalledPinnedPackManifest $island $PinnedPackImportPath $PinnedPackExportPath
     }
-    if ($VerifyAgentPackageConsole) {
+    if ($PackManifestLink) {
+        Test-InstalledPackManifestLink $island $PackManifestLink
+    }
+    if ($DiagnosticsExportPath) {
+        . (Join-Path $PSScriptRoot 'test-windows-diagnostics-export.ps1')
+        Test-InstalledDiagnosticsExport $island $DiagnosticsExportPath
+    }
+    if ($VerifyAgentPackageConsole -or $VerifyRegisteredAgentApp) {
         . (Join-Path $PSScriptRoot 'test-windows-agent-package.ps1')
+    }
+    if ($VerifyAgentPackageConsole) {
         Test-InstalledAgentPackageConsole $island
+    }
+    if ($VerifyRegisteredAgentApp) {
+        Test-InstalledRegisteredAgentApp $island
+        Test-InstalledRegisteredAgentApp $island -AgentName 'Qoder Desktop' -ExeName 'Qoder.exe'
+        Test-InstalledAgentAfterPathChange $island
+    }
+    if ($VerifyGlobalShortcuts) {
+        Test-InstalledGlobalShortcuts $islandWindow.Handle
+        Test-InstalledGlobalQuestionShortcut $islandWindow.Handle
     }
 } catch {
     try {
@@ -840,7 +1412,7 @@ try {
                     Write-Host "$($_.Name) ($($_.ProcessId)) parent: $($parent.ProcessName) ($($_.ParentProcessId))."
                 }
         }
-        if ($PackImportPath -or $PinnedPackImportPath -or $VerifyAgentPackageConsole) {
+        if ($PackImportPath -or $PinnedPackImportPath -or $PackManifestLink -or $DiagnosticsExportPath -or $VerifyAgentPackageConsole -or $VerifyRegisteredAgentApp) {
             foreach ($window in Get-IslandWindows) {
                 Write-Output "Window: $($window.Current.Name) ($($window.Current.ClassName))"
                 $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |

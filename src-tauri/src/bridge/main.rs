@@ -211,29 +211,11 @@ fn permission_hook_output_gemini(decision: &str, reason: &str) -> serde_json::Va
     }
 }
 
-fn permission_hook_output_antigravity(decision: &str, reason: &str) -> serde_json::Value {
-    match decision {
-        "allow" | "auto" => serde_json::json!({ "decision": "allow" }),
-        "deny" => serde_json::json!({
-            "decision": "deny",
-            "reason": if reason.is_empty() {
-                "Denied by user via AgentBro"
-            } else {
-                reason
-            }
-        }),
-        _ => serde_json::json!({
-            "decision": "ask",
-            "reason": "AgentBro could not resolve this permission request"
-        }),
-    }
-}
-
 fn antigravity_hook_output(event: &str) -> serde_json::Value {
-    if event == "Stop" {
-        serde_json::json!({ "decision": "stop" })
-    } else {
-        serde_json::json!({})
+    match event {
+        "PreToolUse" => serde_json::json!({ "decision": "allow" }),
+        "Stop" => serde_json::json!({ "decision": "stop" }),
+        _ => serde_json::json!({}),
     }
 }
 
@@ -244,11 +226,24 @@ fn permission_hook_output(
     always: bool,
     permission_suggestions: serde_json::Value,
 ) -> Option<serde_json::Value> {
+    if source == "qoder" {
+        return matches!(decision, "allow" | "deny").then(|| {
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "permissionDecision": decision,
+                    "permissionDecisionReason": reason,
+                }
+            })
+        });
+    }
+    let qoder_once = matches!(source, "qoder-cli" | "qoder-desktop");
     match decision {
         "allow" => {
             let mut decision = serde_json::json!({ "behavior": "allow" });
             if !is_codex_source(source)
                 && !is_zcode_source(source)
+                && !qoder_once
                 && always
                 && permission_suggestions
                     .as_array()
@@ -262,6 +257,9 @@ fn permission_hook_output(
             Some(permission_request_output(decision))
         }
         "auto" => {
+            if qoder_once {
+                return None;
+            }
             if is_codex_source(source) || is_zcode_source(source) {
                 Some(permission_request_output(
                     serde_json::json!({ "behavior": "allow" }),
@@ -573,10 +571,15 @@ fn send_and_maybe_receive(
         record_invocation(state, false);
         return None;
     };
+    let timeout = match state.get("agent").and_then(|value| value.as_str()) {
+        Some("qoder-cli" | "qoder-desktop") => 120,
+        Some("qoder") => 25,
+        _ => TIMEOUT_SECONDS,
+    };
     stream
-        .set_read_timeout(Some(Duration::from_secs(TIMEOUT_SECONDS)))
+        .set_read_timeout(Some(Duration::from_secs(timeout)))
         .ok();
-    let payload = format!("{}\n", state);
+    let payload = hook_message_line(state, wait_response);
     if stream.write_all(payload.as_bytes()).is_err() {
         record_invocation(state, false);
         return None;
@@ -591,6 +594,15 @@ fn send_and_maybe_receive(
         }
     }
     None
+}
+
+fn hook_message_line(state: &serde_json::Value, wait_response: bool) -> String {
+    if !wait_response {
+        return format!("{state}\n");
+    }
+    let mut request = state.clone();
+    request[agentbro_lib::hook_endpoint::KEEP_WRITE_OPEN_FIELD] = true.into();
+    format!("{request}\n")
 }
 
 fn invocation_log_path() -> PathBuf {
@@ -838,6 +850,11 @@ fn main() {
         .or_else(|| string_field(&data, &["hook_event_name", "event", "hookType"]))
         .map(normalize_hook_event)
         .unwrap_or("");
+    if is_antigravity_source(&source) && hook_event == "PreToolUse" {
+        // Cached hooks may survive an upgrade. Allow delegates to Antigravity's policy.
+        println!("{}", antigravity_hook_output(hook_event));
+        return;
+    }
     let event_payload = cline_event_payload(&source, hook_event, &data);
     let cwd = string_field(&data, &["cwd"])
         .or_else(|| first_string_array_field(&data, "workspaceRoots"))
@@ -871,13 +888,40 @@ fn main() {
     .unwrap_or("");
     let wsl_distribution = arg_value("--wsl-distro");
     let pid = wsl_distribution.is_none().then(parent_process_id);
+    let term_bundle_id = std::env::var("__CFBundleIdentifier").ok();
+    if matches!(source.as_str(), "qoder" | "qoder-cli" | "qoder-desktop") {
+        let actual_source = agentbro_lib::agents::qoder::qoder_hook_source(
+            pid.unwrap_or(0),
+            term_bundle_id.as_deref(),
+        );
+        if actual_source.map_or(source == "qoder-desktop", |actual| actual != source) {
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let (agent, pid, term_bundle_id) = if is_antigravity_source(&source) {
+        use agentbro_lib::agents::gemini_desktop;
+
+        if let Some(host) = pid.and_then(gemini_desktop::coding_host_pid) {
+            (
+                gemini_desktop::ID,
+                Some(host),
+                Some(gemini_desktop::BUNDLE_ID.to_string()),
+            )
+        } else {
+            (source.as_str(), pid, term_bundle_id)
+        }
+    } else {
+        (source.as_str(), pid, term_bundle_id)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let agent = source.as_str();
     let tty = wsl_distribution.is_none().then(get_tty).flatten();
     let engine_label =
         arg_value("--engine-label").or_else(|| std::env::var("AGENTBRO_ENGINE_LABEL").ok());
     let engine_config_root =
         arg_value("--config-root").or_else(|| std::env::var("AGENTBRO_CONFIG_ROOT").ok());
     let term_program = std::env::var("TERM_PROGRAM").ok();
-    let term_bundle_id = std::env::var("__CFBundleIdentifier").ok();
     let wezterm_pane = std::env::var("WEZTERM_PANE").ok();
     let zellij = std::env::var("ZELLIJ").ok();
     let zellij_pane_id = std::env::var("ZELLIJ_PANE_ID").ok();
@@ -887,7 +931,7 @@ fn main() {
 
     // Build event state matching what the Python script produced
     let mut state = serde_json::json!({
-        "agent": source,
+        "agent": agent,
         "session_id": session_id,
         "cwd": cwd,
         "event": hook_event,
@@ -935,7 +979,7 @@ fn main() {
     {
         obj.insert("transcript_path".into(), transcript_path.clone());
     }
-    copy_optional_field(obj, &data, "model", &["model"]);
+    copy_optional_field(obj, &data, "model", &["model", "modelName"]);
     copy_optional_field(obj, &data, "turn_id", &["turn_id", "turnId"]);
     copy_optional_field(
         obj,
@@ -958,6 +1002,9 @@ fn main() {
     copy_optional_field(obj, &data, "fully_idle", &["fullyIdle"]);
     copy_optional_field(obj, &data, "error", &["error"]);
     if is_antigravity_source(&source) {
+        if hook_event == "PreInvocation" {
+            copy_optional_field(obj, &data, "prompt", &["lastUserInput"]);
+        }
         if let Some(step_idx) = data.get("stepIdx").and_then(|value| value.as_u64()) {
             obj.insert(
                 "tool_use_id".into(),
@@ -1046,9 +1093,7 @@ fn main() {
         "PreToolUse" => {
             // AskUserQuestion: intercept at PreToolUse to provide updatedInput with answers.
             // updatedInput is only supported in PreToolUse hooks (not PermissionRequest).
-            if tool_name == "AskUserQuestion"
-                && !is_codex_source(&source)
-                && !is_antigravity_source(&source)
+            if tool_name == "AskUserQuestion" && !is_codex_source(&source) && source != "qoder-cli"
             {
                 populate_ask_user_question_state(obj, &tool_input);
 
@@ -1085,24 +1130,6 @@ fn main() {
                     let output = permission_hook_output_gemini(decision, reason);
                     println!("{}", output);
                 }
-                return;
-            }
-
-            if is_antigravity_source(&source) {
-                obj.insert("status".into(), "waiting_for_approval".into());
-                if !tool_name.is_empty() {
-                    obj.insert("tool".into(), tool_name.into());
-                }
-                obj.insert("tool_input".into(), tool_input);
-                let output = if let Some(resp) = send_and_maybe_receive(&state, true) {
-                    permission_hook_output_antigravity(
-                        resp["decision"].as_str().unwrap_or("ask"),
-                        resp["reason"].as_str().unwrap_or(""),
-                    )
-                } else {
-                    permission_hook_output_antigravity("ask", "")
-                };
-                println!("{}", output);
                 return;
             }
 
@@ -1190,6 +1217,12 @@ fn main() {
                 obj.insert("tool".into(), t.clone());
             }
             obj.insert("tool_input".into(), tool_input);
+            copy_optional_field(
+                obj,
+                &data,
+                "tool_use_id",
+                &["tool_use_id", "toolUseId", "tool_call_id"],
+            );
             if let Some(r) = data.get("reason").or_else(|| data.get("message")) {
                 obj.insert("denial_reason".into(), r.clone());
             }
@@ -1213,7 +1246,8 @@ fn main() {
                 return;
             }
 
-            if tool_name == "AskUserQuestion" {
+            let qoder = matches!(source.as_str(), "qoder" | "qoder-cli" | "qoder-desktop");
+            if tool_name == "AskUserQuestion" && !qoder {
                 // OpenCode asks questions through PermissionRequest and consumes
                 // decision.updatedInput.answers from the bridge response. Claude Code
                 // questions are handled earlier in PreToolUse, where updatedInput is
@@ -1234,7 +1268,7 @@ fn main() {
             }
 
             // ExitPlanMode: route as a plan approval card with Manual / Accept Edits / Auto.
-            if tool_name == "ExitPlanMode" && !is_codex_source(&source) {
+            if tool_name == "ExitPlanMode" && !is_codex_source(&source) && !qoder {
                 let plan_content = tool_input
                     .get("plan")
                     .or_else(|| tool_input.get("planContent"))
@@ -1607,6 +1641,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hook_requests_waiting_for_replies_advertise_an_open_write_half() {
+        let state = serde_json::json!({"event": "AskQuestion", "session_id": "test"});
+        let event: serde_json::Value =
+            serde_json::from_str(&hook_message_line(&state, false)).unwrap();
+        assert_eq!(event, state);
+        let message = hook_message_line(&state, true);
+        assert!(message.ends_with('\n'));
+        let request: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"event": "AskQuestion", "session_id": "test", "keep_write_open": true})
+        );
+    }
+
+    #[test]
+    fn qoder_permission_responses_do_not_change_future_permissions() {
+        let suggestions = serde_json::json!([{"type": "setMode", "mode": "bypassPermissions"}]);
+        let allow = permission_hook_output("qoder-desktop", "allow", "", true, suggestions.clone())
+            .unwrap();
+        assert_eq!(
+            allow["hookSpecificOutput"]["decision"],
+            serde_json::json!({"behavior": "allow"})
+        );
+        let deny = permission_hook_output(
+            "qoder-desktop",
+            "deny",
+            "fixture",
+            false,
+            suggestions.clone(),
+        )
+        .unwrap();
+        assert_eq!(deny["hookSpecificOutput"]["decision"]["message"], "fixture");
+        assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert!(
+            permission_hook_output("qoder-desktop", "auto", "", false, suggestions.clone())
+                .is_none()
+        );
+        assert!(permission_hook_output("qoder-desktop", "ask", "", false, suggestions).is_none());
+    }
+
+    #[test]
+    fn qoder_cli_permission_reply_is_one_time() {
+        let suggestions = serde_json::json!([{"type": "setMode", "mode": "bypassPermissions"}]);
+        assert_eq!(
+            permission_hook_output("qoder-cli", "allow", "", true, suggestions.clone()).unwrap(),
+            serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}
+            }})
+        );
+        assert!(permission_hook_output("qoder-cli", "auto", "", false, suggestions).is_none());
+    }
+
+    #[test]
+    fn qoder_ide_permission_response_uses_its_flat_permission_schema() {
+        let response =
+            permission_hook_output("qoder", "deny", "fixture", false, serde_json::Value::Null)
+                .unwrap();
+        assert_eq!(
+            response["hookSpecificOutput"],
+            serde_json::json!({
+                "hookEventName": "PermissionRequest",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "fixture"
+            })
+        );
+    }
+
+    #[test]
     fn normalizes_current_kimi_permission_events() {
         assert_eq!(
             normalize_hook_event("permission_request"),
@@ -1831,21 +1933,10 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_permission_output_uses_official_decisions() {
+    fn antigravity_legacy_pre_tool_hook_defers_to_client_policy() {
         assert_eq!(
-            permission_hook_output_antigravity("allow", ""),
+            antigravity_hook_output("PreToolUse"),
             serde_json::json!({ "decision": "allow" })
-        );
-        assert_eq!(
-            permission_hook_output_antigravity("deny", "Not approved"),
-            serde_json::json!({
-                "decision": "deny",
-                "reason": "Not approved"
-            })
-        );
-        assert_eq!(
-            permission_hook_output_antigravity("ask", "")["decision"],
-            "ask"
         );
     }
 

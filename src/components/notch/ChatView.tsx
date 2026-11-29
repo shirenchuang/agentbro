@@ -1,7 +1,8 @@
 /* ChatView — Conversation-style message list for active session */
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
+import { useIsPresent } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
-import { answerDisplayedPermission, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
+import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planReplyError, questionReplyError, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
 import { getChatHistoryTail, getSubagentChatHistory } from '../../services/tauriApi'
 import { mapParsedMessages } from '../../hooks/useTauri'
@@ -12,7 +13,7 @@ import { CollapsedGroup } from './CollapsedGroup'
 import { ApprovalBar } from './ApprovalBar'
 import { TokenBar } from './TokenBar'
 import type { ChatMessage, SessionState, SubagentInfo, ToolStatus } from '../../types/agent'
-import { respondQuestion, respondPlan, sendMessage, jumpToTerminal, setNotchFocusable } from '../../services/tauriApi'
+import { sendMessage, jumpToTerminal, setNotchFocusable } from '../../services/tauriApi'
 import { getAgentDisplayName } from '../../utils/sessionDisplay'
 import './ChatView.css'
 
@@ -54,7 +55,15 @@ function groupMessages(messages: ChatMessage[]): MessageGroup[] {
 }
 
 function remoteDisplayMessages(session: SessionState): ChatMessage[] {
-  const messages = [...session.chatHistory]
+  const pendingToolId = session.pendingPermission?.toolUseId
+  const isPendingTool = (tool: { status: ToolStatus; toolUseId?: string }) =>
+    pendingToolId !== undefined && tool.status === 'running' && tool.toolUseId === pendingToolId
+  const messages = session.chatHistory
+    .filter((message) => message.role !== 'tool_use' || !isPendingTool(message))
+    .map((message) => {
+      if (message.role !== 'assistant' || !message.toolCalls?.some(isPendingTool)) return message
+      return { ...message, toolCalls: message.toolCalls.filter((tool) => !isPendingTool(tool)) }
+    })
 
   if (!messages.some((message) => message.role === 'user')) {
     const text = session.lastUserMessage?.trim()
@@ -79,6 +88,7 @@ function remoteDisplayMessages(session: SessionState): ChatMessage[] {
   }
 
   for (const tool of (session.activeTools || [])) {
+    if (isPendingTool(tool)) continue
     if (!messages.some((m) => m.role === 'tool_use' && m.toolName === tool.toolName && m.toolUseId === tool.toolUseId)) {
       messages.push({
         role: 'tool_use',
@@ -95,13 +105,16 @@ function remoteDisplayMessages(session: SessionState): ChatMessage[] {
 }
 
 interface ChatViewProps {
-  onBack: () => void
+  onBack: (fromKeyboard?: boolean) => void
+  focusBack?: boolean
+  onFocusRestored?: () => void
   initialSubagentId?: string
   onInitialSubagentHandled?: () => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
 }
 
-export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, onInputDraftStateChange }: ChatViewProps) {
+export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId, onInitialSubagentHandled, onInputDraftStateChange }: ChatViewProps) {
+  const isPresent = useIsPresent()
   const activeSession = useSessionStore(selectActiveSession)
   const contentFontSize = useConfigStore((s) => s.contentFontSize)
   const showAgentActivityDetails = useConfigStore((s) => s.showAgentActivityDetails)
@@ -111,9 +124,22 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
   const restorePermissionFocus = useCallback(() => {
     backRef.current?.focus({ preventScroll: true })
   }, [])
+  useLayoutEffect(() => {
+    if (focusBack && backRef.current) {
+      restorePermissionFocus()
+      onFocusRestored?.()
+    }
+  }, [focusBack, onFocusRestored, restorePermissionFocus])
   const [userScrolled, setUserScrolled] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
+  const hasPlan = Boolean(activeSession?.planTitle || activeSession?.planContent)
+  const replyError = useSessionStore((state) => {
+    if (!activeSession) return undefined
+    if (hasPlan) return planReplyError(state, activeSession.id, activeSession)
+    if (activeSession.pendingQuestion) return questionReplyError(state, activeSession.id, activeSession.pendingQuestion)
+    return getPermissionReply(state, activeSession.id, activeSession.pendingPermission)?.error
+  })
   const [subagentHistory, setSubagentHistory] = useState<{
     sessionId: string
     agentId: string
@@ -127,28 +153,28 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
   const activeSessionChatLength = activeSession?.chatHistory.length ?? 0
   const subagentHistoryLength = subagentHistory?.sessionId === activeSessionId ? subagentHistory?.messages.length : undefined
 
-  // Auto-load chat history when ChatView mounts, and refresh it as hook
-  // metadata changes so detail view does not look empty while a run is active.
-  // Only loads the tail (~50 messages) to keep the floating detail view light.
-  useEffect(() => {
-    if (!activeSessionId) return
+  useLayoutEffect(() => {
+    if (!isPresent || !activeSessionId) return
 
     let cancelled = false
     queueMicrotask(() => {
       if (cancelled) return
-      setLoadingHistory(activeSessionChatLength === 0)
-      getChatHistoryTail(activeSessionId, { limit: 50 })
+      const historyAtRequest = useSessionStore.getState().sessions[activeSessionId]?.chatHistory
+      if (!historyAtRequest) return
+      setLoadingHistory(historyAtRequest.length === 0)
+      getChatHistoryTail(activeSessionId, { limit: 50, minConversationMessages: 10 })
         .then((slice) => {
-          if (cancelled) return
-          if (slice.messages.length > 0) {
-            const messages = mapParsedMessages(slice.messages)
-            useSessionStore.getState().setChatHistory(activeSessionId, messages, {
-              hasMore: slice.hasMore,
-              firstMessageId: slice.firstMessageId ?? undefined,
-              totalCount: slice.totalCount,
-              transcriptPath: slice.transcriptPath ?? undefined,
-            })
-          }
+          if (cancelled || slice.messages.length === 0) return
+          const store = useSessionStore.getState()
+          if (store.activeSessionId !== activeSessionId) return
+          // A transcript update can arrive from the file watcher during this read.
+          if (store.sessions[activeSessionId]?.chatHistory !== historyAtRequest) return
+          store.setChatHistory(activeSessionId, mapParsedMessages(slice.messages), {
+            hasMore: slice.hasMore,
+            firstMessageId: slice.firstMessageId ?? undefined,
+            totalCount: slice.totalCount,
+            transcriptPath: slice.transcriptPath ?? undefined,
+          })
         })
         .catch((e) => console.warn('[ChatView] getChatHistoryTail:', e))
         .finally(() => {
@@ -159,13 +185,14 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
       cancelled = true
     }
   }, [
+    isPresent,
     activeSessionId,
-    activeSessionChatLength,
     activeSession?.lastUserMessage,
     activeSession?.responseText,
     activeSession?.description,
     activeSession?.lastToolName,
     activeSession?.phase,
+    activeSession?.lastActivityAt,
   ])
 
   // Auto-scroll to bottom
@@ -192,42 +219,38 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
 
   const handleAllow = () => {
     if (!activeSession) return
-    if (activeSession.planContent) {
-      respondPlan(activeSession.id, 'acceptEdits')
-      useSessionStore.getState().clearPlan(activeSession.id)
+    if (hasPlan) {
+      void answerDisplayedPlan(activeSession.id, activeSession, 'acceptEdits')
       return
     }
-    answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, true, false)
+    void answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, true, false)
   }
 
   const handleAllowAlways = () => {
     if (!activeSession) return
-    if (activeSession.planContent) {
-      respondPlan(activeSession.id, 'bypassPermissions')
-      useSessionStore.getState().clearPlan(activeSession.id)
+    if (hasPlan) {
+      void answerDisplayedPlan(activeSession.id, activeSession, 'bypassPermissions')
       return
     }
-    answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, true, true)
+    void answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, true, true)
   }
 
   const handleDeny = () => {
     if (!activeSession) return
-    if (activeSession.planContent) {
-      respondPlan(activeSession.id, 'manual')
-      useSessionStore.getState().clearPlan(activeSession.id)
+    if (hasPlan) {
+      void answerDisplayedPlan(activeSession.id, activeSession, 'manual')
       return
     }
-    answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, false)
+    void answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, false)
   }
 
   const handleAutoApprove = () => {
     if (!activeSession) return
-    if (activeSession.planContent) {
-      respondPlan(activeSession.id, 'bypassPermissions')
-      useSessionStore.getState().clearPlan(activeSession.id)
+    if (hasPlan) {
+      void answerDisplayedPlan(activeSession.id, activeSession, 'bypassPermissions')
       return
     }
-    answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, 'auto')
+    void answerDisplayedPermission(activeSession.id, activeSession.pendingPermission, 'auto')
   }
 
   const handleSend = async (msg: string) => {
@@ -235,12 +258,13 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
     if (!msg.trim()) return
     setSendError(null)
     try {
-      if (activeSession.pendingQuestion) {
-        await respondQuestion(activeSession.id, msg)
-        useSessionStore.getState().clearQuestion(activeSession.id)
-      } else if (activeSession.planContent) {
-        await respondPlan(activeSession.id, 'feedback', msg)
-        useSessionStore.getState().clearPlan(activeSession.id)
+      if (hasPlan || activeSession.pendingQuestion) {
+        const delivered = hasPlan
+          ? await answerDisplayedPlan(activeSession.id, activeSession, 'feedback', msg)
+          : await answerDisplayedQuestion(activeSession.id, activeSession.pendingQuestion, msg)
+        if (!delivered) return
+        const current = useSessionStore.getState().sessions[activeSession.id]
+        if (current?.phase !== 'processing' || current.pendingQuestion || current.pendingPermission || current.planTitle || current.planContent) return
       } else {
         await sendMessage(activeSession.id, msg)
       }
@@ -261,10 +285,6 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
     setNotchFocusable(false).catch(() => {})
     jumpToTerminal(activeSession.id).catch((error) => console.warn('[ChatView] jumpToTerminal:', error))
   }
-
-  const handleBack = useCallback(() => {
-    onBack()
-  }, [onBack])
 
   const handleOpenSubagentHistory = useCallback((subagent: SubagentInfo) => {
     const historyPath = subagent.agentTranscriptPath
@@ -328,8 +348,8 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
   const showHistoryLimitNotice = !currentSubagentHistory && activeSession.chatHistoryMeta?.hasMore
 
   return (
-    <div className="chat-view">
-      <ChatHeader session={activeSession} backRef={backRef} onBack={handleBack} onJump={handleJump} />
+    <div className="chat-view" data-inline-reply-session-id={currentSubagentHistory ? undefined : activeSession.id}>
+      <ChatHeader session={activeSession} backRef={backRef} onBack={onBack} onJump={handleJump} />
 
       {islandMonitorSubagents && showAgentActivityDetails && activeSession.subagents && activeSession.subagents.length > 0 && (
         <SubagentList subagents={activeSession.subagents} onOpenHistory={handleOpenSubagentHistory} />
@@ -420,12 +440,14 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
         </button>
       )}
 
-      {!currentSubagentHistory && sendError && (
-        <div className="chat-view__send-error">
-          <span>{sendError}</span>
-          <button type="button" onClick={() => setSendError(null)}>
-            {t('notch.dismiss', '关闭')}
-          </button>
+      {!currentSubagentHistory && (sendError || replyError !== undefined) && (
+        <div role="alert" className="chat-view__send-error">
+          <span>{sendError || replyError || t('notch.unexpectedError')}</span>
+          {sendError && (
+            <button type="button" onClick={() => setSendError(null)}>
+              {t('notch.dismiss', '关闭')}
+            </button>
+          )}
         </div>
       )}
 

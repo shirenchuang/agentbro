@@ -18,8 +18,6 @@ import {
   isTauri,
   jumpToTerminal,
   openSettingsWindow,
-  respondPlan,
-  respondQuestion,
   sendMessage,
   setNotchIgnoreCursorEvents,
   startPetDrag,
@@ -954,11 +952,11 @@ function PetBlockingOverlay({
         <PermissionCard
           overlay={overlay}
           session={session}
-          onAllow={() => { answerDisplayedPermission(session.id, permission, true) }}
-          onAllowAlways={() => { answerDisplayedPermission(session.id, permission, true, true) }}
-          onAutoApprove={() => { answerDisplayedPermission(session.id, permission, 'auto') }}
-          onDeny={(message?: string) => {
-            if (answerDisplayedPermission(session.id, permission, false) && message) {
+          onAllow={() => { void answerDisplayedPermission(session.id, permission, true) }}
+          onAllowAlways={() => { void answerDisplayedPermission(session.id, permission, true, true) }}
+          onAutoApprove={() => { void answerDisplayedPermission(session.id, permission, 'auto') }}
+          onDeny={async (message?: string) => {
+            if (await answerDisplayedPermission(session.id, permission, false) && message) {
               void sendMessage(session.id, message).catch((error) => console.warn('[PetSurface] deny feedback:', error))
             }
           }}
@@ -972,11 +970,6 @@ function PetBlockingOverlay({
         <QuestionCard
           overlay={overlay}
           session={session}
-          onAnswer={(answer) => {
-            respondQuestion(session.id, answer)
-              .then(() => useSessionStore.getState().clearQuestion(session.id))
-              .catch((error) => console.warn('[PetSurface] respondQuestion:', error))
-          }}
           onDismiss={onClose}
           onShowSessions={showSessions}
           sessionCount={sessionCount}
@@ -985,28 +978,9 @@ function PetBlockingOverlay({
 
       {overlay.type === 'plan' && (
         <PlanApprovalCard
+          key={overlay.id}
           overlay={overlay}
           session={session}
-          onSendFeedback={(message) => {
-            respondPlan(session.id, 'feedback', message)
-            useSessionStore.getState().clearPlan(session.id)
-            onClose()
-          }}
-          onManualReview={() => {
-            respondPlan(session.id, 'manual')
-            useSessionStore.getState().clearPlan(session.id)
-            onClose()
-          }}
-          onAcceptEdits={() => {
-            respondPlan(session.id, 'acceptEdits')
-            useSessionStore.getState().clearPlan(session.id)
-            onClose()
-          }}
-          onAutoApprove={() => {
-            respondPlan(session.id, 'bypassPermissions')
-            useSessionStore.getState().clearPlan(session.id)
-            onClose()
-          }}
           onJumpToTerminal={() => jumpToTerminal(session.id).catch((error) => console.warn('[PetSurface] jumpToTerminal:', error))}
           onDismiss={onClose}
           onShowSessions={showSessions}

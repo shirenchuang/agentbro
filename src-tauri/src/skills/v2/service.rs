@@ -12,6 +12,7 @@ use crate::skills::v2::agent_meta;
 use crate::skills::v2::db::{self, Db};
 use crate::skills::v2::fsutil::{self, inspect_path, PathKind};
 use crate::skills::v2::models::*;
+use crate::skills::v2::session_migration::project_discovery::{self, ProjectDiscovery};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +30,7 @@ pub struct Service {
     pub db: Arc<Db>,
     pub home: PathBuf,
     center_import_lock: Mutex<()>,
+    pub(super) snapshot_write_lock: Mutex<()>,
 }
 
 struct PreparedCenterSkillImport {
@@ -96,6 +98,7 @@ impl Service {
             db,
             home,
             center_import_lock: Mutex::new(()),
+            snapshot_write_lock: Mutex::new(()),
         };
         service.recover_interrupted_pack_syncs()?;
         Ok(service)
@@ -229,7 +232,7 @@ impl Service {
         Ok(())
     }
 
-    fn refresh_snapshot_best_effort(&self) {
+    pub(super) fn refresh_snapshot_best_effort(&self) {
         if let Err(e) = crate::skills::v2::snapshot::export_to_file(self) {
             log::warn!("Skill Manager v2 snapshot refresh failed: {}", e);
         }
@@ -375,10 +378,10 @@ impl Service {
                 .unwrap_or_else(|| inferred_id.clone());
             let desc = fm.description().to_string();
             let skill_id = self.db.transaction(|tx| {
-                // Git updates can change the manifest name without changing the installed directory.
+                // Git updates and archived copies can retain an ID distinct from the manifest name.
                 let skill_id = tx.query_row(
                     "SELECT s.id FROM skills s JOIN skill_sources source ON source.skill_id = s.id
-                     WHERE s.center_path = ?1 AND source.source_type IN ('github', 'git', 'skillssh')
+                     WHERE s.center_path = ?1 AND source.source_type IN ('github', 'git', 'skillssh', 'archive')
                      ORDER BY s.id LIMIT 1",
                     params![path_string],
                     |row| row.get::<_, String>(0),
@@ -599,7 +602,7 @@ impl Service {
         self.db.with_conn(|c| {
             c.query_row(
                 "SELECT id, skill_id, target_path FROM skill_targets WHERE agent_id = ?1 AND target_path = ?2",
-                params![agent_id, path.display().to_string()],
+                params![agent_meta::skill_target_owner(agent_id), path.display().to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -768,10 +771,6 @@ impl Service {
             .into_iter()
             .filter(|agent| agent.installed && agent.enabled && agent.skills_dir.is_some())
             .collect::<Vec<_>>();
-        let mut applied_by_agent = agents
-            .iter()
-            .map(|agent| (agent.id.clone(), Vec::new()))
-            .collect::<HashMap<_, _>>();
         let applied = self.db.with_conn(|connection| {
             let mut statement = connection
                 .prepare(
@@ -793,11 +792,20 @@ impl Service {
             }
             Ok(values)
         })?;
+        let mut packs_by_owner = HashMap::<_, Vec<_>>::new();
         for (agent_id, pack_id) in applied {
-            if let Some(pack_ids) = applied_by_agent.get_mut(&agent_id) {
-                pack_ids.push(pack_id);
-            }
+            packs_by_owner.entry(agent_id).or_default().push(pack_id);
         }
+        let applied_by_agent = agents
+            .iter()
+            .map(|agent| {
+                let pack_ids = packs_by_owner
+                    .get(agent_meta::skill_target_owner(&agent.id))
+                    .cloned()
+                    .unwrap_or_default();
+                (agent.id.clone(), pack_ids)
+            })
+            .collect();
         Ok(SkillPackPickerData {
             agents,
             packs: self.list_skill_packs()?,
@@ -1251,6 +1259,7 @@ impl Service {
 
     fn agent_summaries_for_ids(&self, agent_ids: Vec<String>) -> Result<Vec<AgentSummary>, String> {
         let mut out = Vec::new();
+        let custom_agents = crate::skills::registry::list_custom_agents();
         for id in &agent_ids {
             let installed = self.ensure_agent_row(id)?;
             let (enabled, skills_dir, version, latest) = self.db.with_conn(|c| {
@@ -1275,6 +1284,7 @@ impl Service {
                 id: id.clone(),
                 display_name: agent_meta::display_name(id),
                 icon_key: agent_meta::icon_key(id),
+                is_custom: custom_agents.iter().any(|agent| &agent.id == id),
                 enabled,
                 skills_dir,
                 version,
@@ -1292,7 +1302,7 @@ impl Service {
         self.db.with_conn(|c| {
             c.query_row(
                 "SELECT COUNT(*) FROM skill_targets WHERE agent_id = ?1",
-                params![agent_id],
+                params![agent_meta::skill_target_owner(agent_id)],
                 |r| r.get::<_, i64>(0),
             )
             .map(|n| n as usize)
@@ -1522,29 +1532,128 @@ impl Service {
             .collect()
     }
 
+    pub(super) fn discover_projects(&self) -> Result<ProjectDiscovery, String> {
+        let registered = self
+            .project_rows()?
+            .into_iter()
+            .map(|row| (row.root_path, row.id))
+            .collect();
+        Ok(project_discovery::discover(self.home(), registered))
+    }
+
     pub fn add_project(&self, root_path: String) -> Result<ProjectDetail, String> {
         let root = normalize_project_root(&root_path)?;
-        let id = project_id_for_path(&root);
+        let new_id = format!("project-{}", uuid::Uuid::new_v4().simple());
         let name = project_name_for_path(&root);
         let root_path = root.display().to_string();
         let now = db::now_iso();
-        self.db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO projects(id, name, root_path, created_at, updated_at, last_scanned_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?4)
-                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at, last_scanned_at = excluded.last_scanned_at",
-                params![id, name, root_path, now],
+        let id = self.db.with_conn(|c| {
+            c.query_row(
+                "INSERT INTO projects(id, name, root_path, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name
+                 RETURNING id",
+                params![new_id, name, root_path, now],
+                |row| row.get::<_, String>(0),
             )
-            .map_err(|e| e.to_string())?;
-            Ok(())
+            .map_err(|e| e.to_string())
         })?;
-        self.get_project_detail(&id)
+        self.scan_project(&id)
     }
 
-    pub fn remove_project(&self, project_id: &str) -> Result<(), String> {
-        self.db.with_conn(|c| {
-            c.execute("DELETE FROM projects WHERE id = ?1", params![project_id])
-                .map_err(|e| e.to_string())?;
+    pub fn update_project_path(
+        &self,
+        project_id: &str,
+        expected_root_path: &str,
+        root_path: &str,
+    ) -> Result<ProjectDetail, String> {
+        let stale = "The project path changed. Reload the project before editing its path.";
+        let mut row = self.project_row(project_id)?.ok_or(stale)?;
+        if row.root_path != expected_root_path {
+            return Err(stale.to_string());
+        }
+        let root = normalize_project_root(root_path)?;
+        let new_path = root.display().to_string();
+        if new_path == expected_root_path {
+            return self.project_detail_for_row(&row);
+        }
+        row.name = project_name_for_path(&root);
+        row.root_path = new_path;
+        let mut detail = self.project_detail_for_row(&row)?;
+        if let Some(issue) = detail
+            .health
+            .iter()
+            .find(|issue| issue.kind == "project_missing")
+        {
+            return Err(issue.message.clone());
+        }
+        let now = db::now_iso();
+        self.db.transaction(|tx| {
+            let registered: Option<String> = tx.query_row(
+                "SELECT id FROM projects WHERE root_path = ?1",
+                [&row.root_path],
+                |result| result.get(0),
+            ).optional().map_err(|error| error.to_string())?;
+            if registered.as_deref().is_some_and(|id| id != project_id) {
+                return Err(format!("The directory is already registered as another project: {}", row.root_path));
+            }
+            let changed = tx.execute(
+                "UPDATE projects SET root_path = ?2, name = ?3, updated_at = ?4, last_scanned_at = ?4
+                 WHERE id = ?1 AND root_path = ?5",
+                params![project_id, row.root_path, row.name, now, expected_root_path],
+            ).map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(stale.to_string());
+            }
+            Ok(())
+        })?;
+        detail.summary.updated_at = now.clone();
+        detail.summary.last_scanned_at = Some(now);
+        Ok(detail)
+    }
+
+    pub fn remove_project(
+        &self,
+        project_id: &str,
+        expected_root_path: Option<&str>,
+    ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            let removed = tx
+                .execute(
+                    "DELETE FROM projects WHERE id = ?1 AND (?2 IS NULL OR root_path = ?2)",
+                    params![project_id, expected_root_path],
+                )
+                .map_err(|error| error.to_string())?;
+            if removed == 0 && expected_root_path.is_some() {
+                let registered: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                        [project_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if registered {
+                    return Err(
+                        "The project path changed. Refresh the project before removing it."
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<(), String> {
+        self.db.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET pinned = ?2 WHERE id = ?1",
+                    params![project_id, pinned],
+                )
+                .map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(format!("Project not found: {project_id}"));
+            }
             Ok(())
         })
     }
@@ -1556,22 +1665,50 @@ impl Service {
         self.project_detail_for_row(&row)
     }
 
+    pub(super) fn project_root(&self, project_id: &str) -> Result<String, String> {
+        self.project_row(project_id)?
+            .map(|row| row.root_path)
+            .ok_or_else(|| format!("Project not found: {project_id}"))
+    }
+
     pub fn scan_project(&self, project_id: &str) -> Result<ProjectDetail, String> {
+        let row = self
+            .project_row(project_id)?
+            .ok_or_else(|| format!("Project not found: {project_id}"))?;
+        self.scan_registered_project(&row)
+    }
+
+    fn scan_registered_project(&self, row: &ProjectRow) -> Result<ProjectDetail, String> {
+        let mut detail = self.project_detail_for_row(row)?;
+        if detail
+            .health
+            .iter()
+            .any(|issue| issue.kind == "project_missing")
+        {
+            return Ok(detail);
+        }
         let now = db::now_iso();
         self.db.with_conn(|c| {
-            c.execute(
-                "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1",
-                params![project_id, now],
-            )
-            .map_err(|e| e.to_string())?;
+            let changed = c
+                .execute(
+                    "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1 AND root_path = ?3",
+                    params![row.id, now, row.root_path],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("The project changed while scanning. Reload it and scan again.".to_string());
+            }
             Ok(())
         })?;
-        self.get_project_detail(project_id)
+        detail.summary.last_scanned_at = Some(now.clone());
+        detail.summary.updated_at = now;
+        Ok(detail)
     }
 
     pub fn install_center_skills_to_project(
         &self,
         project_id: &str,
+        expected_root_path: &str,
         agent_id: &str,
         skill_ids: Vec<String>,
         requested_mode: String,
@@ -1579,19 +1716,29 @@ impl Service {
         let row = self
             .project_row(project_id)?
             .ok_or_else(|| format!("Project not found: {project_id}"))?;
+        if row.root_path != expected_root_path {
+            return Err(
+                "The project path changed. Reload the project before installing skills."
+                    .to_string(),
+            );
+        }
         let root = PathBuf::from(&row.root_path);
+        if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
+            return Err("The registered project directory is unavailable or points to a different location.".to_string());
+        }
         let skills_dir = project_agent_skills_dir(&root, agent_id)?;
         std::fs::create_dir_all(&skills_dir)
             .map_err(|e| format!("mkdir {}: {}", skills_dir.display(), e))?;
         for skill_id in skill_ids {
             self.install_one_center_skill_to_project(&skill_id, &skills_dir, &requested_mode)?;
         }
-        self.scan_project(project_id)
+        self.scan_registered_project(&row)
     }
 
     pub fn install_skill_pack_to_project(
         &self,
         project_id: &str,
+        expected_root_path: &str,
         agent_id: &str,
         pack_id: &str,
         requested_mode: String,
@@ -1603,14 +1750,20 @@ impl Service {
             .filter(|member| !member.missing)
             .map(|member| member.skill_id)
             .collect();
-        self.install_center_skills_to_project(project_id, agent_id, skill_ids, requested_mode)
+        self.install_center_skills_to_project(
+            project_id,
+            expected_root_path,
+            agent_id,
+            skill_ids,
+            requested_mode,
+        )
     }
 
     fn project_rows(&self) -> Result<Vec<ProjectRow>, String> {
         self.db.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, name, root_path, created_at, updated_at, last_scanned_at
+                    "SELECT id, name, root_path, created_at, updated_at, last_scanned_at, pinned
                      FROM projects ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1623,6 +1776,7 @@ impl Service {
                         created_at: r.get(3)?,
                         updated_at: r.get(4)?,
                         last_scanned_at: r.get(5)?,
+                        pinned: r.get(6)?,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -1637,7 +1791,7 @@ impl Service {
     fn project_row(&self, project_id: &str) -> Result<Option<ProjectRow>, String> {
         self.db.with_conn(|c| {
             c.query_row(
-                "SELECT id, name, root_path, created_at, updated_at, last_scanned_at
+                "SELECT id, name, root_path, created_at, updated_at, last_scanned_at, pinned
                  FROM projects WHERE id = ?1",
                 params![project_id],
                 |r| {
@@ -1648,6 +1802,7 @@ impl Service {
                         created_at: r.get(3)?,
                         updated_at: r.get(4)?,
                         last_scanned_at: r.get(5)?,
+                        pinned: r.get(6)?,
                     })
                 },
             )
@@ -1691,6 +1846,11 @@ impl Service {
             created_at: row.created_at.clone(),
             updated_at: row.updated_at.clone(),
             last_scanned_at: row.last_scanned_at.clone(),
+            pinned: row.pinned,
+            detected_agents: agents
+                .iter()
+                .map(|agent| (agent.agent_id.clone(), agent.display_name.clone()))
+                .collect(),
             detected_agent_count: agents.len(),
             skill_count,
             mcp_count,
@@ -1834,33 +1994,24 @@ impl Service {
         let local_settings = root.join(".claude").join("settings.local.json");
         let mcp_json = root.join(".mcp.json");
         let skills = scan_project_skills(agent_id, &skills_dir, center_hashes)?;
-        let mut config_paths = existing_paths(&[settings.clone(), local_settings.clone()]);
-        let mcp_config_paths = existing_paths(&[mcp_json.clone(), settings.clone()]);
-        let plugin_config_paths = existing_paths(&[settings.clone(), local_settings.clone()]);
-        let mut mcp_servers = read_json_mcp_servers_path(&mcp_json);
-        mcp_servers.extend(read_json_mcp_servers_path(&settings));
-        let mut plugins = read_claude_project_plugins_path(&settings);
-        plugins.extend(read_claude_project_plugins_path(&local_settings));
-        let mut health = Vec::new();
+        let config_paths = existing_config_paths(&[settings.clone(), local_settings.clone()]);
+        let mcp_config_paths = existing_config_paths(&[mcp_json.clone(), settings.clone()]);
+        let plugin_config_paths = config_paths.clone();
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&mcp_json, ProjectConfigSections::Mcp);
+        inventory.scan(&settings, ProjectConfigSections::McpAndPlugins);
+        inventory.scan(&local_settings, ProjectConfigSections::Plugins);
         if skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &skills_dir,
             ));
         }
-        if settings.exists() && !settings.is_file() {
-            health.push(project_agent_issue(
-                agent_id,
-                "invalid_settings_path",
-                &settings,
-            ));
-            config_paths.retain(|path| path != &settings.display().to_string());
-        }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
-            || !plugins.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
+            || !mcp_config_paths.is_empty()
             || root.join(".claude").join("CLAUDE.md").is_file()
             || root.join("CLAUDE.md").is_file();
         if !detected {
@@ -1875,9 +2026,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths,
             skills,
-            mcp_servers,
-            plugins,
-            health,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
+            plugins: inventory.plugins.into_values().collect(),
+            health: inventory.health,
         }))
     }
 
@@ -1891,22 +2042,20 @@ impl Service {
         let config = root.join(".codex").join("config.toml");
         let hooks = root.join(".codex").join("hooks.json");
         let skills = scan_project_skills(agent_id, &skills_dir, center_hashes)?;
-        let config_paths = existing_paths(&[config.clone(), hooks]);
-        let mcp_config_paths = existing_paths(std::slice::from_ref(&config));
-        let plugin_config_paths = existing_paths(std::slice::from_ref(&config));
-        let mcp_servers = read_toml_mcp_servers_path(&config);
-        let plugins = read_codex_project_plugins_path(&config);
-        let mut health = Vec::new();
+        let config_paths = existing_config_paths(&[config.clone(), hooks]);
+        let mcp_config_paths = existing_config_paths(std::slice::from_ref(&config));
+        let plugin_config_paths = mcp_config_paths.clone();
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&config, ProjectConfigSections::McpAndPlugins);
         if skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &skills_dir,
             ));
         }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
-            || !plugins.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
             || root.join("AGENTS.md").is_file()
             || root.join("AGENTS.override.md").is_file();
@@ -1922,9 +2071,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths,
             skills,
-            mcp_servers,
-            plugins,
-            health,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
+            plugins: inventory.plugins.into_values().collect(),
+            health: inventory.health,
         }))
     }
 
@@ -1941,27 +2090,20 @@ impl Service {
 
         let skills = scan_project_skills(agent_id, &kimi_skills_dir, center_hashes)?;
         let config_paths = existing_paths(&[kimi_agents_dir.clone(), shared_agents_dir.clone()]);
-        let mcp_config_paths = existing_paths(std::slice::from_ref(&mcp_json));
-        let mcp_servers = read_json_mcp_servers_path(&mcp_json);
-        let mut health = Vec::new();
+        let mcp_config_paths = existing_config_paths(std::slice::from_ref(&mcp_json));
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&mcp_json, ProjectConfigSections::Mcp);
         if kimi_skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &kimi_skills_dir,
             ));
         }
-        if mcp_json.exists() && !mcp_json.is_file() {
-            health.push(project_agent_issue(
-                agent_id,
-                "invalid_mcp_config_path",
-                &mcp_json,
-            ));
-        }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
-            || mcp_json.exists()
+            || !mcp_config_paths.is_empty()
             || kimi_skills_dir.exists();
         if !detected {
             return Ok(None);
@@ -1975,9 +2117,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths: Vec::new(),
             skills,
-            mcp_servers,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
             plugins: Vec::new(),
-            health,
+            health: inventory.health,
         }))
     }
 
@@ -2734,6 +2876,38 @@ impl Service {
         Ok(DeleteSkillTargetDistributionsResult { deleted, failures })
     }
 
+    pub(super) fn verify_managed_skill_cleanup(
+        &self,
+        review: &agent_meta::AgentSkillCleanupReview,
+        target_ids: &[String],
+    ) -> Result<(), String> {
+        agent_meta::verify_skill_cleanup_review(&self.home, review)?;
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT agent_id, target_path FROM skill_targets WHERE id = ?1")
+                .map_err(|error| error.to_string())?;
+            for target_id in target_ids {
+                let target = stmt
+                    .query_row([target_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                if let Some((agent_id, path)) = target {
+                    if agent_id != agent_meta::skill_target_owner(&review.agent_id)
+                        || !review
+                            .directories
+                            .iter()
+                            .any(|root| root.contains_entry(Path::new(&path)))
+                    {
+                        return Err(agent_meta::SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Remove a target's file/link AND all its DB rows (claims cascade).
     fn remove_target_completely(&self, target_id: &str) -> Result<(), String> {
         let target = self.db.with_conn(|c| {
@@ -2783,7 +2957,7 @@ impl Service {
     pub fn preview_distribute_skill(
         &self,
         skill_ids: Vec<String>,
-        target_agents: Vec<String>,
+        mut target_agents: Vec<String>,
         requested_mode: String,
     ) -> Result<DistributionPreview, String> {
         if target_agents
@@ -2795,6 +2969,7 @@ impl Service {
                     .to_string(),
             );
         }
+        deduplicate_skill_target_agents(&mut target_agents);
         let mut changes = Vec::new();
         let mut blockers = Vec::new();
         for skill_id in &skill_ids {
@@ -3180,6 +3355,7 @@ impl Service {
         actual_mode: &str,
         origin: ClaimOrigin,
     ) -> Result<(), String> {
+        let agent_id = agent_meta::skill_target_owner(agent_id);
         let row = self
             .skill_row(skill_id)?
             .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
@@ -3379,6 +3555,7 @@ impl Service {
         agent_id: &str,
         origin: ClaimOrigin,
     ) -> Result<(), String> {
+        let agent_id = agent_meta::skill_target_owner(agent_id);
         let (target_id, skill_id) = self
             .db
             .with_conn(|c| {
@@ -4056,6 +4233,7 @@ impl Service {
         install_mode: &str,
         actual_mode: &str,
     ) -> Result<(), String> {
+        let agent_id = agent_meta::skill_target_owner(agent_id);
         let center_hash = self
             .skill_row(skill_id)?
             .map(|r| r.current_hash)
@@ -4723,6 +4901,7 @@ impl Service {
         agent_id: &str,
         revision: i64,
     ) -> Result<PackAgentSyncState, String> {
+        let agent_id = agent_meta::skill_target_owner(agent_id);
         let row = self.db.with_conn(|c| {
             c.query_row(
                 "SELECT synced_revision, status, error FROM skill_pack_agent_syncs
@@ -4797,6 +4976,7 @@ impl Service {
         agent_id: Option<&str>,
         skill_id: Option<&str>,
     ) -> Result<Vec<AffectedTarget>, String> {
+        let agent_id = agent_id.map(agent_meta::skill_target_owner);
         let mut sql = String::from(
             "SELECT DISTINCT t.id, t.agent_id, t.target_path, t.actual_mode
              FROM skill_target_claims c
@@ -5141,14 +5321,34 @@ impl Service {
         skill_ids: &[String],
         include_sources: bool,
     ) -> Result<Vec<SkillPackFingerprint>, String> {
-        let _guard = self
-            .center_import_lock
-            .lock()
-            .map_err(|error| error.to_string())?;
-        let current = self.read_skill_pack_fingerprints(skill_ids, include_sources)?;
-        if current.iter().any(|member| member.missing) {
-            self.scan_center_into_db()?;
-            return self.read_skill_pack_fingerprints(skill_ids, include_sources);
+        self.skill_pack_fingerprints_with(
+            skill_ids,
+            include_sources,
+            installer::checkout_skill_lock_ref,
+        )
+    }
+
+    pub(super) fn skill_pack_fingerprints_with(
+        &self,
+        skill_ids: &[String],
+        include_sources: bool,
+        fetch: impl FnMut(&str, &str) -> Result<(PathBuf, TempInstallDir), String>,
+    ) -> Result<Vec<SkillPackFingerprint>, String> {
+        let mut current = {
+            let _guard = self
+                .center_import_lock
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let current = self.read_skill_pack_fingerprints(skill_ids, include_sources, false)?;
+            if current.iter().any(|member| member.missing) {
+                self.scan_center_into_db()?;
+                self.read_skill_pack_fingerprints(skill_ids, include_sources, false)?
+            } else {
+                current
+            }
+        };
+        if include_sources {
+            super::pack_manifest::verify_export_sources(&mut current, fetch);
         }
         Ok(current)
     }
@@ -5157,6 +5357,7 @@ impl Service {
         &self,
         skill_ids: &[String],
         include_sources: bool,
+        archive_review: bool,
     ) -> Result<Vec<SkillPackFingerprint>, String> {
         skill_ids
             .iter()
@@ -5166,14 +5367,24 @@ impl Service {
                         skill_id: id.clone(),
                         missing: true,
                         fingerprint: None,
+                        executable_fingerprint: None,
+                        occupied_by: None,
                         source: None,
                     });
                 };
                 let path = Path::new(&row.center_path);
-                let fingerprint = path.canonicalize().ok().and_then(|directory| {
-                    super::project_lock::fingerprint_canonical_skill_directory(&directory, false)
+                let directory = path.canonicalize().ok();
+                let fingerprint = directory.as_deref().and_then(|directory| {
+                    super::project_lock::fingerprint_canonical_skill_directory(directory, false)
                         .ok()
                 });
+                let executable_fingerprint = if archive_review && fingerprint.is_some() {
+                    directory
+                        .as_deref()
+                        .and_then(super::pack_archive::directory_executable_fingerprint)
+                } else {
+                    None
+                };
                 let missing = fingerprint.is_none()
                     && path
                         .join("SKILL.md")
@@ -5188,12 +5399,7 @@ impl Service {
                     && fingerprint.is_some()
                     && super::project_lock::valid_skill_name(id)
                 {
-                    self.source_for_skill(id)?.and_then(|source| {
-                        SkillPackGitHubSource::from_recorded_uri(
-                            source.source_uri.as_deref()?,
-                            source.source_ref.as_deref()?,
-                        )
-                    })
+                    self.recorded_pack_skill_source(id)?
                 } else {
                     None
                 };
@@ -5201,10 +5407,66 @@ impl Service {
                     skill_id: id.clone(),
                     missing,
                     fingerprint,
+                    executable_fingerprint,
+                    occupied_by: None,
                     source,
                 })
             })
             .collect()
+    }
+
+    fn recorded_pack_skill_source(
+        &self,
+        id: &str,
+    ) -> Result<Option<SkillPackGitHubSource>, String> {
+        Ok(self.source_for_skill(id)?.and_then(|source| {
+            SkillPackGitHubSource::from_recorded_uri(
+                source.source_uri.as_deref()?,
+                source.source_ref.as_deref()?,
+            )
+        }))
+    }
+
+    pub fn archive_skill_pack_fingerprints(
+        &self,
+        skill_ids: &[String],
+    ) -> Result<Vec<SkillPackFingerprint>, String> {
+        let _guard = self
+            .center_import_lock
+            .lock()
+            .map_err(|error| error.to_string())?;
+        self.read_archive_skill_pack_fingerprints(skill_ids)
+    }
+
+    fn read_archive_skill_pack_fingerprints(
+        &self,
+        skill_ids: &[String],
+    ) -> Result<Vec<SkillPackFingerprint>, String> {
+        let mut current = self.read_skill_pack_fingerprints(skill_ids, false, true)?;
+        let mut live_ids = BTreeMap::new();
+        if current.iter().any(|member| member.missing) {
+            for id in self.scan_center_into_db()? {
+                live_ids.insert(id.to_lowercase(), id);
+            }
+            current = self.read_skill_pack_fingerprints(skill_ids, false, true)?;
+        }
+        let names = archive_destination_names(&self.center_path()?)?;
+        for member in &mut current {
+            let id = &member.skill_id;
+            let key = id.to_lowercase();
+            let occupied = names
+                .get(&key)
+                .filter(|spellings| member.missing || !spellings.contains(id))
+                .and_then(BTreeSet::first)
+                .or_else(|| live_ids.get(&key).filter(|_| member.missing));
+            if let Some(occupied) = occupied {
+                member.missing = false;
+                member.fingerprint = None;
+                member.executable_fingerprint = None;
+                member.occupied_by = Some(occupied.clone());
+            }
+        }
+        Ok(current)
     }
 
     pub fn import_reviewed_skill_pack(
@@ -5212,6 +5474,8 @@ impl Service {
         manifest: SkillPackManifest,
         reviewed: &[SkillPackFingerprint],
         accept_local_copies: bool,
+        archive_review: bool,
+        archive_executable_fingerprints: Option<&BTreeMap<String, String>>,
     ) -> Result<SkillPackDetail, String> {
         super::pack_manifest::validate(&manifest)?;
         if manifest.version < 2 {
@@ -5221,8 +5485,18 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        let current = self.read_skill_pack_fingerprints(&manifest.skill_ids, false)?;
-        super::pack_manifest::validate_review(&manifest, reviewed, &current, accept_local_copies)?;
+        let current = if archive_review {
+            self.read_archive_skill_pack_fingerprints(&manifest.skill_ids)?
+        } else {
+            self.read_skill_pack_fingerprints(&manifest.skill_ids, false, false)?
+        };
+        super::pack_manifest::validate_review(
+            &manifest,
+            reviewed,
+            &current,
+            accept_local_copies,
+            archive_executable_fingerprints,
+        )?;
         self.upsert_skill_pack_deferred(UpsertPackInput {
             id: String::new(),
             name: manifest.name,
@@ -5240,17 +5514,121 @@ impl Service {
         self.restore_pack_skill_with(manifest, skill_id, installer::checkout_skill_lock_ref)
     }
 
+    pub fn write_pack_archive(
+        &self,
+        path: &Path,
+        manifest: SkillPackManifest,
+    ) -> Result<(), String> {
+        let _guard = self
+            .center_import_lock
+            .lock()
+            .map_err(|error| error.to_string())?;
+        super::pack_archive::write(path, manifest, |id| {
+            let row = self
+                .skill_row(id)?
+                .ok_or_else(|| format!("Skill '{id}' is missing from the center library."))?;
+            Ok((
+                PathBuf::from(row.center_path),
+                self.recorded_pack_skill_source(id)?,
+            ))
+        })
+    }
+
+    pub fn restore_archived_pack_skills(
+        &self,
+        path: &Path,
+        revision: &str,
+        members: &[SkillPackArchiveRestoreMember],
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut archive = super::pack_archive::Archive::open(path)?;
+        if archive.review.revision != revision {
+            return Err("The Skill Pack ZIP changed after preview. Open it again to review the new content.".into());
+        }
+        let mut ids = BTreeSet::new();
+        let mut destinations = BTreeSet::new();
+        if members.iter().any(|member| {
+            !archive
+                .review
+                .manifest
+                .skill_fingerprints
+                .contains_key(&member.skill_id)
+                || !super::project_lock::valid_skill_name(&member.destination_id)
+                || !ids.insert(member.skill_id.as_str())
+                || !destinations.insert(member.destination_id.to_lowercase())
+        }) {
+            return Err("Choose distinct Skills from the ZIP and valid destination IDs.".into());
+        }
+        let _guard = self
+            .center_import_lock
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let live_ids = self
+            .scan_center_into_db()?
+            .into_iter()
+            .map(|id| (id.to_lowercase(), id))
+            .collect::<BTreeMap<_, _>>();
+        let center = self.center_path()?;
+        std::fs::create_dir_all(&center).map_err(|error| error.to_string())?;
+        let names = archive_destination_names(&center)?;
+        let mut errors = BTreeMap::new();
+        for member in members {
+            let result = (|| {
+                let id = &member.destination_id;
+                let key = id.to_lowercase();
+                if let Some(occupied) = names
+                    .get(&key)
+                    .and_then(BTreeSet::first)
+                    .or_else(|| live_ids.get(&key))
+                {
+                    return Err(format!(
+                        "The destination for '{id}' is occupied by '{occupied}'."
+                    ));
+                }
+                if self
+                    .read_skill_pack_fingerprints(std::slice::from_ref(id), false, false)?
+                    .iter()
+                    .any(|item| !item.missing)
+                {
+                    return Err("The Skill already exists in the selected library.".into());
+                }
+                let staging = TempInstallDir::create_hidden_in(&center)?;
+                let staged = staging.path().join("skill");
+                archive.stage_member(&member.skill_id, &staged)?;
+                let source = archive.review.manifest.skill_sources.get(&member.skill_id);
+                let input = AddCenterSkillInput {
+                    source_path: path.display().to_string(),
+                    source_type: "archive".to_string(),
+                    source_uri: source.map(SkillPackGitHubSource::source_uri).transpose()?,
+                    imported_from_agent: None,
+                    imported_from_path: None,
+                    multi: Some(false),
+                    import_mode: Some("copy".to_string()),
+                };
+                self.publish_restored_pack_skill(
+                    id,
+                    &staged,
+                    &center.join(id),
+                    &staged,
+                    &input,
+                    source.map(|source| source.commit.as_str()),
+                )
+            })();
+            if let Err(error) = result {
+                errors.insert(member.skill_id.clone(), error);
+            }
+        }
+        if errors.len() < members.len() {
+            self.refresh_snapshot_best_effort();
+        }
+        Ok(errors)
+    }
+
     pub(super) fn restore_pack_skill_with(
         &self,
         manifest: &SkillPackManifest,
         skill_id: &str,
         fetch: impl FnOnce(&str, &str) -> Result<(PathBuf, TempInstallDir), String>,
     ) -> Result<(), String> {
-        use super::project_lock::{
-            checked_source_skill, fingerprint_canonical_skill_directory, stage_skill_copy,
-        };
-        use crate::data_dir::rename_path_if_absent;
-
         super::pack_manifest::validate(manifest)?;
         let source = manifest
             .skill_sources
@@ -5264,39 +5642,21 @@ impl Service {
         }
 
         let (checkout, _checkout_directory) = fetch(&source.git_url(), &source.commit)?;
-        if !installer::read_checkout_commit(&checkout)
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(&source.commit))
-        {
-            return Err("Git did not return the recorded Skill commit.".to_string());
-        }
-        let repository = checkout.canonicalize().map_err(|error| error.to_string())?;
-        let directory = checked_source_skill(&repository, &repository.join(source.directory()?))?;
+        let repository = super::pack_manifest::verified_checkout(&checkout, &source.commit)?;
 
         let _guard = self
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
         self.scan_center_into_db()?;
-        if !missing(&self.read_skill_pack_fingerprints(&skill_ids, false)?) {
+        if !missing(&self.read_skill_pack_fingerprints(&skill_ids, false, false)?) {
             return Err("The Skill already exists in the selected library.".to_string());
         }
         let center = self.center_path()?;
         std::fs::create_dir_all(&center).map_err(|error| error.to_string())?;
         let staging = TempInstallDir::create_hidden_in(&center)?;
         let staged = staging.path().join("skill");
-        fsutil::copy_dir_recursive(&directory, &staged)?;
-        let fingerprint = || {
-            let canonical = staged.canonicalize().map_err(|error| error.to_string())?;
-            fingerprint_canonical_skill_directory(&canonical, false)
-        };
-        if fingerprint()? != *expected {
-            // SSH imports can retain files that the local library omits.
-            fsutil::remove_path(&staged)?;
-            stage_skill_copy(&directory, &staged, false)?;
-            if fingerprint()? != *expected {
-                return Err("Skill content does not match the recorded fingerprint.".to_string());
-            }
-        }
+        let directory = source.stage_verified_skill(&repository, &staged, expected)?;
         let destination = center.join(skill_id);
         let input = AddCenterSkillInput {
             source_path: directory.display().to_string(),
@@ -5307,21 +5667,42 @@ impl Service {
             multi: Some(false),
             import_mode: Some("copy".to_string()),
         };
-        rename_path_if_absent(&staged, &destination)
-            .map_err(|error| format!("Could not restore the missing Skill: {error}"))?;
-        if let Err(error) = self.record_source_after_write(
+        self.publish_restored_pack_skill(
             skill_id,
+            &staged,
             &destination,
             &directory,
             &input,
             Some(&source.commit),
+        )?;
+        self.refresh_snapshot_best_effort();
+        Ok(())
+    }
+
+    fn publish_restored_pack_skill(
+        &self,
+        skill_id: &str,
+        staged: &Path,
+        destination: &Path,
+        source_directory: &Path,
+        input: &AddCenterSkillInput,
+        source_ref: Option<&str>,
+    ) -> Result<(), String> {
+        use crate::data_dir::rename_path_if_absent;
+        rename_path_if_absent(staged, destination)
+            .map_err(|error| format!("Could not restore the missing Skill: {error}"))?;
+        if let Err(error) = self.record_source_after_write(
+            skill_id,
+            destination,
+            source_directory,
+            input,
+            source_ref,
         ) {
-            rename_path_if_absent(&destination, &staged).map_err(|rollback| {
+            rename_path_if_absent(destination, staged).map_err(|rollback| {
                 format!("{error}. Could not roll back the new Skill: {rollback}")
             })?;
             return Err(error);
         }
-        self.refresh_snapshot_best_effort();
         Ok(())
     }
 
@@ -5453,11 +5834,12 @@ impl Service {
     ) -> Result<SkillPackSyncResult, String> {
         let pack_name = self.pack_name(pack_id)?;
         let revision = self.pack_revision(pack_id)?;
-        let agents = if target_agents.is_empty() {
+        let mut agents = if target_agents.is_empty() {
             self.pack_applied_agent_ids(pack_id)?
         } else {
             target_agents
         };
+        deduplicate_skill_target_agents(&mut agents);
         let mut results = Vec::new();
         for agent_id in agents {
             self.mark_pack_agent_status(pack_id, &agent_id, revision, "syncing", None)?;
@@ -5500,6 +5882,7 @@ impl Service {
     }
 
     fn sync_skill_pack_to_agent(&self, pack_id: &str, agent_id: &str) -> Result<(), String> {
+        let agent_id = agent_meta::skill_target_owner(agent_id);
         let member_ids = self.pack_member_skill_ids(pack_id)?;
         let member_set: BTreeSet<String> = member_ids.iter().cloned().collect();
         let claimed_targets: Vec<(String, String, String, String)> = self.db.with_conn(|c| {
@@ -5613,6 +5996,7 @@ impl Service {
         status: &str,
         error: Option<&str>,
     ) -> Result<(), String> {
+        let agent_id = agent_meta::skill_target_owner(agent_id);
         let now = db::now_iso();
         self.db.with_conn(|c| {
             c.execute(
@@ -5713,12 +6097,23 @@ impl Service {
         if !preview.blockers.is_empty() && preview.blocker_decisions.is_empty() {
             return Ok(preview);
         }
-        let result =
-            self.execute_distribute_skill(preview, ClaimOrigin::Pack(pack_id.to_string()))?;
-        if pack_id != DEFAULT_SKILL_PACK_ID && result.blockers.is_empty() {
-            self.mark_pack_agents_synced(pack_id, &result.target_agents, revision)?;
-            self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)?;
-        }
+        let result = self.execute_distribute_skill_internal(
+            preview,
+            ClaimOrigin::Pack(pack_id.to_string()),
+            false,
+        )?;
+        self.scan_all_agents_into_db()?;
+        let sync = if pack_id != DEFAULT_SKILL_PACK_ID && result.blockers.is_empty() {
+            self.mark_pack_agents_synced(pack_id, &result.target_agents, revision)
+                .and_then(|()| {
+                    self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)
+                        .map(|_| ())
+                })
+        } else {
+            Ok(())
+        };
+        self.refresh_snapshot_best_effort();
+        sync?;
         Ok(result)
     }
 
@@ -5738,9 +6133,10 @@ impl Service {
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![pack_id, agent_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
+                .query_map(
+                    params![pack_id, agent_meta::skill_target_owner(agent_id)],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
                 .map_err(|e| e.to_string())?;
             let mut v = Vec::new();
             for r in rows {
@@ -5866,10 +6262,9 @@ impl Service {
         })?;
         let (version, latest_version, persisted_skills_dir) =
             persisted.unwrap_or((None, None, None));
-        let skills_dir = persisted_skills_dir.or_else(|| {
-            agent_meta::agent_skills_dir(&self.home, agent_id)
-                .map(|path| path.display().to_string())
-        });
+        let skills_dir = agent_meta::agent_skills_dir(&self.home, agent_id)
+            .map(|path| path.display().to_string())
+            .or(persisted_skills_dir);
 
         let skills = self.skill_targets_for_agent(agent_id)?;
         let (mut inherited_managed_skills, mut inherited_unmanaged_skills) =
@@ -5890,20 +6285,49 @@ impl Service {
 
         let applied_packs = self.applied_packs_for_agent(agent_id)?;
         let available_packs = self.list_skill_packs()?;
-        let mcp_servers = crate::skills::v2::diagnosis::read_mcp_servers(self, agent_id);
         let plugins = crate::skills::v2::diagnosis::read_plugins(self, agent_id);
         let health = crate::skills::v2::diagnosis::agent_health(self, agent_id);
         let agent_paths = crate::skills::agent_paths::paths_for_agent(agent_id);
         let kimi_home = (agent_id == "kimi")
             .then(|| crate::skills::agent_paths::kimi_code_home_for(&self.home));
-        let mcp_config_path = kimi_home
-            .as_ref()
-            .map(|home| home.join("mcp.json"))
-            .or(agent_paths.mcp_config)
-            .map(|path| path.display().to_string());
+        let (mcp_servers, mcp_config_path) = if agent_id == "opencode" {
+            crate::skills::mcp_management::list_opencode_mcp(&self.home)
+                .map(|inventory| {
+                    let servers = inventory
+                        .servers
+                        .into_iter()
+                        .map(|server| McpServerStatus {
+                            name: server.draft.name,
+                            command: server
+                                .draft
+                                .command
+                                .or(server.draft.url)
+                                .unwrap_or_default(),
+                            args: server.draft.args,
+                            valid: server.valid,
+                            message: server.message,
+                        })
+                        .collect();
+                    (servers, inventory.config_path)
+                })
+                .unwrap_or_default()
+        } else {
+            let servers = crate::skills::v2::diagnosis::read_mcp_servers(self, agent_id);
+            let path = kimi_home
+                .as_ref()
+                .map(|home| home.join("mcp.json"))
+                .or(agent_paths.mcp_config)
+                .map(|path| path.display().to_string());
+            (servers, path)
+        };
         let config_path = kimi_home
             .as_ref()
             .map(|home| home.join("config.toml"))
+            .or_else(|| {
+                (agent_id == "qoder-cli").then(|| {
+                    crate::skills::agent_paths::qoder_cli_home_for(&self.home).join("settings.json")
+                })
+            })
             .or_else(|| {
                 crate::agents::profiles::profile_for_agent(agent_id).and_then(|profile| {
                     crate::agents::profiles::activation_url(&profile)
@@ -5953,7 +6377,7 @@ impl Service {
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([agent_id], |r| {
+                .query_map([agent_meta::skill_target_owner(agent_id)], |r| {
                     Ok(TargetRow {
                         id: r.get(0)?,
                         skill_id: r.get(1)?,
@@ -6067,7 +6491,9 @@ impl Service {
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([agent_id], |r| r.get::<_, String>(0))
+                .query_map([agent_meta::skill_target_owner(agent_id)], |r| {
+                    r.get::<_, String>(0)
+                })
                 .map_err(|e| e.to_string())?;
             let mut v = Vec::new();
             for r in rows {
@@ -6113,6 +6539,11 @@ impl Service {
 }
 
 // ── helper structs & free functions ──────────────────────────────
+
+fn deduplicate_skill_target_agents(agents: &mut Vec<String>) {
+    let mut owners = BTreeSet::new();
+    agents.retain(|agent| owners.insert(agent_meta::skill_target_owner(agent).to_owned()));
+}
 
 #[derive(Debug, Clone)]
 pub enum ClaimOrigin {
@@ -6239,6 +6670,7 @@ struct ProjectRow {
     created_at: String,
     updated_at: String,
     last_scanned_at: Option<String>,
+    pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6705,6 +7137,22 @@ fn read_relative_file(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>, String
         .map_err(|e| format!("read {}: {}", path.display(), e))
 }
 
+fn archive_destination_names(center: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let entries = match std::fs::read_dir(center) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(error) => return Err(format!("Could not read the center library: {error}")),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.entry(name.to_lowercase()).or_default().insert(name);
+        }
+    }
+    Ok(names)
+}
+
 fn fixed_center_path(home: &Path) -> PathBuf {
     home.join(".agentbro").join("skills")
 }
@@ -6888,14 +7336,6 @@ fn unique_skill_ids(skill_ids: Vec<String>) -> Vec<String> {
     unique
 }
 
-fn project_id_for_path(path: &Path) -> String {
-    let normalized = fsutil::normalized_path(path);
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.to_string_lossy().as_bytes());
-    let digest = fsutil::hex_encode(&hasher.finalize());
-    format!("project-{}", &digest[..16])
-}
-
 fn project_name_for_path(path: &Path) -> String {
     path.file_name()
         .and_then(|value| value.to_str())
@@ -7003,113 +7443,272 @@ fn project_agent_skills_dir(root: &Path, agent_id: &str) -> Result<PathBuf, Stri
     }
 }
 
-fn read_json_mcp_servers_path(path: &Path) -> Vec<McpServerStatus> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(servers) = json
-        .get("mcpServers")
-        .or_else(|| json.get("mcp_servers"))
-        .and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    servers
+fn existing_config_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths
         .iter()
-        .map(|(name, cfg)| {
-            let command = cfg
-                .get("command")
-                .and_then(|value| value.as_str())
-                .or_else(|| cfg.get("url").and_then(|value| value.as_str()))
-                .unwrap_or("")
-                .to_string();
-            let args = cfg
-                .get("args")
-                .and_then(|value| value.as_array())
-                .map(|items| {
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ProjectConfigSections {
+    Mcp,
+    Plugins,
+    McpAndPlugins,
+}
+
+struct ProjectConfigInventory<'a> {
+    agent_id: &'a str,
+    mcp_servers: BTreeMap<String, McpServerStatus>,
+    plugins: BTreeMap<String, PluginStatus>,
+    health: Vec<ProjectHealthIssue>,
+}
+
+impl<'a> ProjectConfigInventory<'a> {
+    fn new(agent_id: &'a str) -> Self {
+        Self {
+            agent_id,
+            mcp_servers: BTreeMap::new(),
+            plugins: BTreeMap::new(),
+            health: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, kind: &str, path: &Path, reason: &str) {
+        self.health.push(ProjectHealthIssue {
+            agent_id: Some(self.agent_id.to_string()),
+            kind: kind.to_string(),
+            severity: "warning".to_string(),
+            message: format!(
+                "{} · {} ({})",
+                agent_meta::display_name(self.agent_id),
+                reason,
+                path.display()
+            ),
+        });
+    }
+
+    fn read_document(&mut self, path: &Path, is_toml: bool) -> Option<serde_json::Value> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                self.warn(
+                    "invalid_project_resource",
+                    path,
+                    "Expected a regular configuration file",
+                );
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                self.warn(
+                    "unreadable_project_resource",
+                    path,
+                    "Cannot access project configuration",
+                );
+                return None;
+            }
+        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(_) => {
+                self.warn(
+                    "unreadable_project_resource",
+                    path,
+                    "Cannot read project configuration",
+                );
+                return None;
+            }
+        };
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let document: Option<serde_json::Value> = if content.trim().is_empty() {
+            Some(serde_json::json!({}))
+        } else if is_toml {
+            toml::from_str(content).ok()
+        } else {
+            serde_json::from_str(content).ok()
+        };
+        if document.as_ref().is_some_and(serde_json::Value::is_object) {
+            return document;
+        }
+        let format = if is_toml { "TOML" } else { "JSON" };
+        self.warn(
+            "invalid_project_config",
+            path,
+            &format!("Invalid project {format} configuration"),
+        );
+        None
+    }
+
+    fn scan(&mut self, path: &Path, sections: ProjectConfigSections) {
+        let is_toml = path
+            .extension()
+            .is_some_and(|extension| extension == "toml");
+        let Some(document) = self.read_document(path, is_toml) else {
+            return;
+        };
+        if matches!(
+            sections,
+            ProjectConfigSections::Mcp | ProjectConfigSections::McpAndPlugins
+        ) {
+            let servers = if is_toml {
+                document.get("mcp_servers")
+            } else {
+                document
+                    .get("mcpServers")
+                    .or_else(|| document.get("mcp_servers"))
+            };
+            if let Some(servers) = servers {
+                self.scan_mcp(path, servers);
+            }
+        }
+        if matches!(
+            sections,
+            ProjectConfigSections::Plugins | ProjectConfigSections::McpAndPlugins
+        ) {
+            let key = if is_toml { "plugins" } else { "enabledPlugins" };
+            if let Some(plugins) = document.get(key) {
+                self.scan_plugins(path, plugins, is_toml);
+            }
+        }
+    }
+
+    fn scan_mcp(&mut self, path: &Path, servers: &serde_json::Value) {
+        let Some(entries) = servers.as_object() else {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project MCP configuration",
+            );
+            return;
+        };
+        let mut malformed = false;
+        for (name, config) in entries {
+            if !config.is_object() {
+                malformed = true;
+                continue;
+            }
+            let setting = |key| config.get(key).map_or(Some(""), serde_json::Value::as_str);
+            let connection = match (setting("command"), setting("url")) {
+                (Some(command), Some(url))
+                    if !command.trim().is_empty() && url.trim().is_empty() =>
+                {
+                    Some(command.to_string())
+                }
+                (Some(command), Some(url))
+                    if command.trim().is_empty() && !url.trim().is_empty() =>
+                {
+                    project_mcp_url(url)
+                }
+                _ => None,
+            };
+            let args = match config.get("args") {
+                Some(args) => args.as_array().and_then(|items| {
                     items
                         .iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                }),
+                None => Some(Vec::new()),
+            };
+            let valid = args.is_some() && connection.is_some();
+            malformed |= !valid;
+            self.mcp_servers.insert(
+                name.clone(),
+                McpServerStatus {
+                    name: name.clone(),
+                    command: if valid {
+                        connection.unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    args: if valid {
+                        args.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    valid,
+                    message: if valid {
+                        "configured"
+                    } else {
+                        "Expected a command with string arguments or an HTTP URL"
+                    }
+                    .to_string(),
+                },
+            );
+        }
+        if malformed {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project MCP configuration",
+            );
+        }
+    }
+
+    fn scan_plugins(&mut self, path: &Path, plugins: &serde_json::Value, is_toml: bool) {
+        let Some(entries) = plugins.as_object() else {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project plugin configuration",
+            );
+            return;
+        };
+        let mut malformed = false;
+        for (id, config) in entries {
+            let enabled = if is_toml {
+                config.as_object().and_then(|settings| {
+                    settings
+                        .get("enabled")
+                        .map_or(Some(true), serde_json::Value::as_bool)
                 })
-                .unwrap_or_default();
-            let valid = !command.is_empty();
-            McpServerStatus {
-                name: name.clone(),
-                command,
-                args,
-                valid,
-                message: if valid {
-                    "configured".to_string()
-                } else {
-                    "missing command".to_string()
+            } else {
+                config.as_bool()
+            };
+            let Some(enabled) = enabled else {
+                malformed = true;
+                continue;
+            };
+            self.plugins.insert(
+                id.clone(),
+                PluginStatus {
+                    id: id.clone(),
+                    name: id.clone(),
+                    version: None,
+                    enabled,
+                    source: Some(
+                        if is_toml {
+                            "project-config"
+                        } else {
+                            "project-settings"
+                        }
+                        .to_string(),
+                    ),
                 },
-            }
-        })
-        .collect()
+            );
+        }
+        if malformed {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project plugin configuration",
+            );
+        }
+    }
 }
 
-fn read_toml_mcp_servers_path(path: &Path) -> Vec<McpServerStatus> {
-    crate::skills::codex_config::read_mcp_servers_path(path)
-        .into_iter()
-        .map(|server| {
-            let valid = !server.command.is_empty();
-            McpServerStatus {
-                name: server.name,
-                command: server.command,
-                args: server.args,
-                valid,
-                message: if valid {
-                    "configured".to_string()
-                } else {
-                    "missing command".to_string()
-                },
-            }
-        })
-        .collect()
-}
-
-fn read_claude_project_plugins_path(path: &Path) -> Vec<PluginStatus> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(plugins) = json
-        .get("enabledPlugins")
-        .and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    plugins
-        .iter()
-        .filter_map(|(id, enabled)| {
-            enabled.as_bool().map(|enabled| PluginStatus {
-                id: id.clone(),
-                name: id.clone(),
-                version: None,
-                enabled,
-                source: Some("project-settings".to_string()),
-            })
-        })
-        .collect()
-}
-
-fn read_codex_project_plugins_path(path: &Path) -> Vec<PluginStatus> {
-    crate::skills::codex_config::read_project_plugins_path(path)
-        .into_iter()
-        .map(|plugin| PluginStatus {
-            id: plugin.id.clone(),
-            name: plugin.id,
-            version: None,
-            enabled: plugin.enabled,
-            source: Some("project-config".to_string()),
-        })
-        .collect()
+fn project_mcp_url(value: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 fn sources_match_for_candidate(

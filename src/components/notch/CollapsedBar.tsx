@@ -13,7 +13,7 @@ import { useUpdateStore } from '../../stores/updateStore'
 import { isDarkColorTheme, useThemeStore } from '../../stores/themeStore'
 import { sessionNeedsAttention } from '../../utils/islandInteraction'
 import { getStringField, parseToolInput } from '../../utils/permissionPreview'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getPendingPermissionLabel, getToolActivityLabel } from '../../utils/toolLabels'
 import { RateLimitBar } from './RateLimitBar'
 import { SpriteCanvas } from './SpriteCanvas'
 import './CollapsedBar.css'
@@ -173,10 +173,9 @@ function getWaitingSummary(session: SessionState, t: (key: string, options?: Rec
     const parsedInput = parseToolInput(session.pendingPermission?.toolInput)
     const target = session.pendingPermission?.diff?.filePath
       || getStringField(parsedInput, ['file_path', 'filePath', 'path', 'url', 'command', 'query', 'pattern', 'raw'])
-    const approvalLabel = t('notch.needsApproval', { defaultValue: 'Needs approval' })
     return {
       project,
-      label: toolName ? `${approvalLabel}: ${getToolActivityLabel(t, toolName)}` : approvalLabel,
+      label: getPendingPermissionLabel(t, toolName),
       target,
       toolName,
     }

@@ -1,13 +1,13 @@
 /* AgentBro — Session State Management (Zustand) */
 import { create, type StoreApi, type UseBoundStore } from 'zustand'
 import { useConfigStore } from './configStore'
-import type { AgentEvent, BaseLayer, ChatHistoryMeta, ChatMessage, OverlayItem, PanelState, PermissionRequest, RateLimitInfo, SessionState } from '../types/agent'
+import type { AgentEvent, AskQuestion, BaseLayer, ChatHistoryMeta, ChatMessage, OverlayItem, PanelState, PermissionRequest, RateLimitInfo, SessionState } from '../types/agent'
 import { OVERLAY_PRIORITY } from '../types/agent'
 import { isQuietHours } from '../utils/quietHours'
 import { isSessionPastDisplayTimeout, timestampToMs } from '../utils/sessionDisplay'
 import { sessionMatchesLegacyCwdExclusion, sessionMatchesSilenceRule } from '../utils/sessionSilence'
 import { isCodexTitleMetadata } from '../utils/codexMetadata'
-import { respondAutoApprove, respondPermission, saveSessions as saveSessionsToBackend } from '../services/tauriApi'
+import { respondAutoApprove, respondPermission, respondPlan, respondQuestion, saveSessions as saveSessionsToBackend } from '../services/tauriApi'
 
 // Debounce helper
 function debounce<T extends (...args: Parameters<T>) => void>(fn: T, ms: number): T {
@@ -25,11 +25,23 @@ const saveSessionsDebounced = debounce(() => {
 }, 1000)
 
 type PermissionIdentity = Pick<PermissionRequest, 'toolUseId' | 'toolName'> & { toolInput?: unknown }
-const MAX_ACKNOWLEDGED_PERMISSIONS_PER_SESSION = 16
+type PermissionReply = { permission: PermissionIdentity | undefined; error?: string }
+export type QuestionIdentity = Pick<AskQuestion, 'question' | 'toolUseId' | 'multiSelect' | 'questions'> & {
+  options: Array<string | { label: string }>
+}
+type QuestionReply = { question: QuestionIdentity; error?: string }
+export type PlanIdentity = Pick<SessionState, 'planRequestId' | 'planTitle' | 'planContent'>
+type PlanReply = { plan: PlanIdentity; error?: string }
+type InteractionKind = 'permission' | 'question' | 'plan'
+type AcknowledgedIds = Partial<Record<InteractionKind, readonly string[]>>
+const MAX_ACKNOWLEDGED_IDS_PER_KIND = 16
 
 interface SessionStore {
   sessions: Record<string, SessionState>
-  acknowledgedPermissionIds: ReadonlyMap<string, readonly string[]>
+  acknowledgedInteractionIds: ReadonlyMap<string, AcknowledgedIds>
+  permissionReplies: ReadonlyMap<string, PermissionReply>
+  questionReplies: ReadonlyMap<string, QuestionReply>
+  planReplies: ReadonlyMap<string, PlanReply>
   sessionList: SessionState[]
   activeSessionId: string | null
   panelState: PanelState
@@ -58,8 +70,8 @@ interface SessionStore {
   setChatHistory: (sessionId: string, messages: ChatMessage[], meta?: ChatHistoryMeta) => void
   prependChatHistory: (sessionId: string, messages: ChatMessage[], meta?: ChatHistoryMeta) => void
   clearPermission: (sessionId: string, permission?: PermissionIdentity) => void
-  clearQuestion: (sessionId: string) => void
-  clearPlan: (sessionId: string) => void
+  clearQuestion: (sessionId: string, question: QuestionIdentity) => void
+  clearPlan: (sessionId: string, plan: PlanIdentity) => void
   setRateLimits: (limits: RateLimitInfo) => void
   setUsageSnapshots: (limits: RateLimitInfo[]) => void
   setHookNotification: (notification: 'restored' | 'rate_limited' | null) => void
@@ -79,27 +91,194 @@ function toList(sessions: Record<string, SessionState>, now = Date.now()): Sessi
   return Object.values(sessions).filter((session) => isDisplayableSession(session, now))
 }
 
+function rememberAcknowledgedId(
+  history: SessionStore['acknowledgedInteractionIds'],
+  sessionId: string,
+  kind: InteractionKind,
+  requestId: string | undefined,
+) {
+  if (!requestId) return history
+  const acknowledged = history.get(sessionId)
+  const ids = acknowledged?.[kind] ?? []
+  if (ids.includes(requestId)) return history
+  return new Map(history).set(sessionId, {
+    ...acknowledged,
+    [kind]: [...ids, requestId].slice(-MAX_ACKNOWLEDGED_IDS_PER_KIND),
+  })
+}
+
+function hasAcknowledgedInteraction(session: SessionState, acknowledged: AcknowledgedIds | undefined): boolean {
+  if (!acknowledged) return false
+  const pendingIds = [
+    ['permission', session.pendingPermission?.toolUseId],
+    ['question', session.pendingQuestion?.toolUseId],
+    ['plan', session.planRequestId],
+  ] as const
+  return pendingIds.some(([kind, id]) => id && acknowledged[kind]?.includes(id))
+}
+
 function samePermission(first: PermissionIdentity | undefined, second: PermissionIdentity | undefined): boolean {
   if (!first || !second) return first === second
   if (first.toolUseId || second.toolUseId) return first.toolUseId === second.toolUseId
   return first.toolName === second.toolName && first.toolInput === second.toolInput
 }
 
-export function answerDisplayedPermission(
+function isCurrentPermission(session: SessionState | undefined, permission: PermissionIdentity | undefined): boolean {
+  return Boolean(session && samePermission(session.pendingPermission, permission)
+    && (permission || (session.phase === 'waiting_approval' && !session.planRequestId && !session.planTitle && !session.planContent)))
+}
+
+function retainPermissionReplies(replies: SessionStore['permissionReplies'], sessions: SessionStore['sessions']) {
+  if (!replies.size) return replies
+  const remaining = [...replies].filter(([id, reply]) => isCurrentPermission(sessions[id], reply.permission))
+  return remaining.length === replies.size ? replies : new Map(remaining)
+}
+
+export function getPermissionReply(state: SessionStore, sessionId: string, permission: PermissionIdentity | undefined) {
+  const reply = state.permissionReplies.get(sessionId)
+  return reply && samePermission(reply.permission, permission) && isCurrentPermission(state.sessions[sessionId], permission)
+    ? reply
+    : undefined
+}
+
+export async function answerDisplayedPermission(
   sessionId: string,
   permission: PermissionIdentity | undefined,
   allowed: boolean | 'auto',
   always?: boolean,
-): boolean {
-  const pending = useSessionStore.getState().sessions[sessionId]?.pendingPermission
-  if ((permission?.toolUseId || pending?.toolUseId) && !samePermission(permission, pending)) return false
-  const reply = allowed === 'auto'
-    ? respondAutoApprove(sessionId, permission?.toolUseId)
-    : respondPermission(sessionId, allowed, always, permission?.toolUseId)
-  void reply
-    .then(() => useSessionStore.getState().clearPermission(sessionId, permission))
-    .catch((error) => console.warn('[approval] response failed:', error))
-  return true
+): Promise<boolean> {
+  const state = useSessionStore.getState()
+  if (!isCurrentPermission(state.sessions[sessionId], permission)) return false
+  const previous = getPermissionReply(state, sessionId, permission)
+  if (previous && previous.error === undefined) return false
+  const reply: PermissionReply = { permission }
+  useSessionStore.setState({ permissionReplies: new Map(state.permissionReplies).set(sessionId, reply) })
+  try {
+    if (allowed === 'auto') await respondAutoApprove(sessionId, permission?.toolUseId)
+    else await respondPermission(sessionId, allowed, always, permission?.toolUseId)
+    useSessionStore.getState().clearPermission(sessionId, permission)
+    return true
+  } catch (error) {
+    useSessionStore.setState((current) => {
+      if (current.permissionReplies.get(sessionId) !== reply || !isCurrentPermission(current.sessions[sessionId], permission)) return current
+      return { permissionReplies: new Map(current.permissionReplies).set(sessionId, {
+        permission,
+        error: error instanceof Error ? error.message : String(error),
+      }) }
+    })
+    return false
+  } finally {
+    useSessionStore.setState((current) => {
+      if (current.permissionReplies.get(sessionId) !== reply) return current
+      const permissionReplies = new Map(current.permissionReplies)
+      permissionReplies.delete(sessionId)
+      return { permissionReplies }
+    })
+  }
+}
+
+export function questionKey(question: QuestionIdentity): string {
+  return question.toolUseId || JSON.stringify([
+    question.question,
+    (question.options ?? []).map((option) => typeof option === 'string' ? option : option.label),
+    Boolean(question.multiSelect),
+    (question.questions ?? []).map((item) => [
+      item.id ?? null, item.question, item.options.map((option) => option.label), Boolean(item.multiSelect),
+    ]),
+  ])
+}
+
+function sameQuestion(first: QuestionIdentity | undefined, second: QuestionIdentity | undefined): boolean {
+  if (!first || !second) return first === second
+  if (first.toolUseId || second.toolUseId) return first.toolUseId === second.toolUseId
+  return questionKey(first) === questionKey(second)
+}
+
+export function questionReplyError(state: SessionStore, sessionId: string, question: QuestionIdentity | undefined) {
+  const reply = state.questionReplies.get(sessionId)
+  return reply && sameQuestion(reply.question, question) ? reply.error : undefined
+}
+
+export async function answerDisplayedQuestion(sessionId: string, question: QuestionIdentity | undefined, answer: string): Promise<boolean> {
+  const state = useSessionStore.getState()
+  if (!question || !sameQuestion(question, state.sessions[sessionId]?.pendingQuestion)) return false
+  const previous = state.questionReplies.get(sessionId)
+  if (previous && !previous.error && sameQuestion(previous.question, question)) return false
+  const reply: QuestionReply = { question }
+  useSessionStore.setState({ questionReplies: new Map(state.questionReplies).set(sessionId, reply) })
+  try {
+    if (question.toolUseId) await respondQuestion(sessionId, answer, question.toolUseId)
+    else await respondQuestion(sessionId, answer)
+    useSessionStore.getState().clearQuestion(sessionId, question)
+    return true
+  } catch (error) {
+    useSessionStore.setState((current) => {
+      if (current.questionReplies.get(sessionId) !== reply
+        || !sameQuestion(question, current.sessions[sessionId]?.pendingQuestion)) return current
+      return { questionReplies: new Map(current.questionReplies).set(sessionId, {
+        question,
+        error: (error instanceof Error ? error.message : String(error)) || 'The answer could not be sent.',
+      }) }
+    })
+    return false
+  } finally {
+    useSessionStore.setState((current) => {
+      if (current.questionReplies.get(sessionId) !== reply) return current
+      const questionReplies = new Map(current.questionReplies)
+      questionReplies.delete(sessionId)
+      return { questionReplies }
+    })
+  }
+}
+
+export function planKey(plan: PlanIdentity): string {
+  return plan.planRequestId || JSON.stringify([plan.planTitle ?? '', plan.planContent ?? ''])
+}
+
+function samePlan(first: PlanIdentity | undefined, second: PlanIdentity | undefined): boolean {
+  if (!first || !second || (!second.planTitle && !second.planContent && !second.planRequestId)) return false
+  if (first.planRequestId || second.planRequestId) return first.planRequestId === second.planRequestId
+  return planKey(first) === planKey(second)
+}
+
+export function planReplyError(state: SessionStore, sessionId: string, plan: PlanIdentity) {
+  const reply = state.planReplies.get(sessionId)
+  return reply && samePlan(reply.plan, plan) ? reply.error : undefined
+}
+
+export async function answerDisplayedPlan(
+  sessionId: string,
+  plan: PlanIdentity,
+  mode: Parameters<typeof respondPlan>[1],
+  message?: string,
+): Promise<boolean> {
+  const state = useSessionStore.getState()
+  if (!samePlan(plan, state.sessions[sessionId])) return false
+  const previous = state.planReplies.get(sessionId)
+  if (previous && !previous.error && samePlan(previous.plan, plan)) return false
+  const reply: PlanReply = { plan }
+  useSessionStore.setState({ planReplies: new Map(state.planReplies).set(sessionId, reply) })
+  try {
+    await respondPlan(sessionId, mode, message, plan.planRequestId)
+    useSessionStore.getState().clearPlan(sessionId, plan)
+    return true
+  } catch (error) {
+    useSessionStore.setState((current) => {
+      if (current.planReplies.get(sessionId) !== reply || !samePlan(plan, current.sessions[sessionId])) return current
+      return { planReplies: new Map(current.planReplies).set(sessionId, {
+        plan,
+        error: (error instanceof Error ? error.message : String(error)) || 'The plan decision could not be sent.',
+      }) }
+    })
+    return false
+  } finally {
+    useSessionStore.setState((current) => {
+      if (current.planReplies.get(sessionId) !== reply) return current
+      const planReplies = new Map(current.planReplies)
+      planReplies.delete(sessionId)
+      return { planReplies }
+    })
+  }
 }
 
 function hasPendingInteraction(session: SessionState): boolean {
@@ -111,6 +290,7 @@ function clearPendingInteraction(session: SessionState): SessionState {
     ...session,
     pendingPermission: undefined,
     pendingQuestion: undefined,
+    planRequestId: undefined,
     planTitle: undefined,
     planContent: undefined,
     planPermissions: undefined,
@@ -406,7 +586,10 @@ export const selectOverlayQueue = (s: SessionStore) => s.overlayQueue
 
 export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<SessionStore>((set) => ({
   sessions: {},
-  acknowledgedPermissionIds: new Map(),
+  acknowledgedInteractionIds: new Map(),
+  permissionReplies: new Map(),
+  questionReplies: new Map(),
+  planReplies: new Map(),
   sessionList: [],
   activeSessionId: null,
   panelState: 'collapsed',
@@ -604,18 +787,19 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
 
         case 'ask_question': {
           const session = sessions[event.sessionId]
+          const question = {
+            question: event.question,
+            options: event.options,
+            descriptions: event.descriptions,
+            header: event.header,
+            multiSelect: event.multiSelect,
+            questions: event.questions,
+          }
           if (session) {
             sessions[event.sessionId] = {
               ...session,
               phase: 'waiting_input',
-              pendingQuestion: {
-                question: event.question,
-                options: event.options,
-                descriptions: event.descriptions,
-                header: event.header,
-                multiSelect: event.multiSelect,
-                questions: event.questions,
-              },
+              pendingQuestion: question,
               unattendedSince: session.unattendedSince ?? Date.now(),
             }
           }
@@ -623,17 +807,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
             id: `question-${event.sessionId}-${Date.now()}`,
             sessionId: event.sessionId,
             type: 'question',
-            data: {
-              question: event.question,
-              options: event.options.map((label, i) => ({
-                label,
-                description: event.descriptions?.[i],
-              })),
-              descriptions: event.descriptions,
-              header: event.header,
-              multiSelect: event.multiSelect,
-              questions: event.questions,
-            },
+            data: question,
             createdAt: Date.now(),
           }
           setTimeout(() => useSessionStore.getState().pushOverlay(qOverlay), 0)
@@ -653,6 +827,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
               responseText: summary,
               pendingPermission: undefined,
               pendingQuestion: undefined,
+              planRequestId: undefined,
               planTitle: undefined,
               planContent: undefined,
               planPermissions: undefined,
@@ -684,6 +859,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
             sessions[event.sessionId] = {
               ...session,
               phase: 'waiting_approval',
+              planRequestId: undefined,
               planTitle: event.planTitle,
               planContent: event.planContent,
               planPermissions: event.requestedPermissions,
@@ -782,7 +958,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         }
       }
 
-      return { sessions, sessionList: toList(sessions), panelState, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null }
+      const permissionReplies = retainPermissionReplies(state.permissionReplies, sessions)
+      return { sessions, sessionList: toList(sessions), panelState, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, permissionReplies }
     })
     // Trigger debounced save after update
     saveSessionsDebounced()
@@ -815,14 +992,19 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
     set((state) => {
       const sessions = { ...state.sessions }
       delete sessions[id]
-      const acknowledgedPermissionIds = new Map(state.acknowledgedPermissionIds)
-      acknowledgedPermissionIds.delete(id)
+      const acknowledgedInteractionIds = new Map(state.acknowledgedInteractionIds)
+      acknowledgedInteractionIds.delete(id)
+      const permissionReplies = retainPermissionReplies(state.permissionReplies, sessions)
+      const questionReplies = new Map(state.questionReplies)
+      questionReplies.delete(id)
+      const planReplies = new Map(state.planReplies)
+      planReplies.delete(id)
       let activeSessionId = state.activeSessionId
       if (activeSessionId === id) {
         const ids = Object.keys(sessions)
         activeSessionId = ids[0] ?? null
       }
-      return { sessions, sessionList: toList(sessions), activeSessionId, acknowledgedPermissionIds }
+      return { sessions, sessionList: toList(sessions), activeSessionId, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies }
     })
     saveSessionsDebounced()
   },
@@ -839,8 +1021,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       for (const incoming of newSessions) {
         const prev = prevState.sessions[incoming.id]
         const existing = state.sessions[incoming.id]
-        const toolUseId = incoming.pendingPermission?.toolUseId
-        if (existing && toolUseId && state.acknowledgedPermissionIds.get(incoming.id)?.includes(toolUseId)) {
+        if (existing && hasAcknowledgedInteraction(incoming, state.acknowledgedInteractionIds.get(incoming.id))) {
           sessions[incoming.id] = existing
           continue
         }
@@ -907,27 +1088,15 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         }
 
         // Detect new pendingQuestion — create question overlay
-        if (s.pendingQuestion && !prev?.pendingQuestion) {
-          const existingOverlay = state.overlayQueue.find((o) => o.sessionId === s.id && o.type === 'question')
-          if (!existingOverlay) {
-            newOverlays.push({
-              id: `question-${s.id}-${Date.now()}`,
-              sessionId: s.id,
-              type: 'question',
-              data: {
-                question: s.pendingQuestion.question,
-                options: (s.pendingQuestion.options || []).map((label: string, i: number) => ({
-                  label,
-                  description: s.pendingQuestion?.descriptions?.[i],
-                })),
-                header: s.pendingQuestion.header,
-                multiSelect: s.pendingQuestion.multiSelect,
-                questions: s.pendingQuestion.questions,
-              },
-              createdAt: Date.now(),
-              suppressed,
-            })
-          }
+        if (s.pendingQuestion && !sameQuestion(s.pendingQuestion, prev?.pendingQuestion)) {
+          newOverlays.push({
+            id: `question-${s.id}-${s.pendingQuestion.toolUseId ?? Date.now()}`,
+            sessionId: s.id,
+            type: 'question',
+            data: s.pendingQuestion,
+            createdAt: Date.now(),
+            suppressed,
+          })
         }
 
         // Detect new pendingPermission — create permission overlay and chat message
@@ -954,22 +1123,20 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         }
 
         // Detect new pending plan approval from backend hook flow.
-        if ((s.planTitle || s.planContent) && (s.planContent !== prev?.planContent || s.planTitle !== prev?.planTitle)) {
-          const existingOverlay = state.overlayQueue.find((o) => o.sessionId === s.id && o.type === 'plan')
-          if (!existingOverlay) {
-            newOverlays.push({
-              id: `plan-${s.id}-${Date.now()}`,
-              sessionId: s.id,
-              type: 'plan',
-              data: {
-                planTitle: s.planTitle,
-                planContent: s.planContent || '',
-                requestedPermissions: s.planPermissions || [],
-              },
-              createdAt: Date.now(),
-              suppressed,
-            })
-          }
+        if ((s.planTitle || s.planContent) && !samePlan(s, prev)) {
+          newOverlays.push({
+            id: `plan-${s.id}-${s.planRequestId ?? Date.now()}`,
+            sessionId: s.id,
+            type: 'plan',
+            data: {
+              planRequestId: s.planRequestId,
+              planTitle: s.planTitle,
+              planContent: s.planContent || '',
+              requestedPermissions: s.planPermissions || [],
+            },
+            createdAt: Date.now(),
+            suppressed,
+          })
         }
 
         const hideNonBlockingOverlays = !isDisplayableSession(s, now)
@@ -1051,14 +1218,22 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
             && samePermission(overlay.data as PermissionRequest | undefined, session.pendingPermission)
         }
         if (overlay.type === 'question') return Boolean(session.pendingQuestion)
-        if (overlay.type === 'plan') return Boolean(session.planTitle || session.planContent)
+          && sameQuestion(overlay.data as QuestionIdentity, session.pendingQuestion)
+        if (overlay.type === 'plan') return samePlan(overlay.data as PlanIdentity, session)
         if (overlay.type === 'compacting') return session.phase === 'compacting'
         return true
       })
-      const acknowledgedPermissionIds = state.acknowledgedPermissionIds.size
-        ? new Map([...state.acknowledgedPermissionIds].filter(([sessionId]) => Object.hasOwn(sessions, sessionId)))
-        : state.acknowledgedPermissionIds
-      return { sessions, sessionList, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedPermissionIds }
+      const acknowledgedInteractionIds = state.acknowledgedInteractionIds.size
+        ? new Map([...state.acknowledgedInteractionIds].filter(([sessionId]) => Object.hasOwn(sessions, sessionId)))
+        : state.acknowledgedInteractionIds
+      const permissionReplies = retainPermissionReplies(state.permissionReplies, sessions)
+      const questionReplies = state.questionReplies.size
+        ? new Map([...state.questionReplies].filter(([id, reply]) => sameQuestion(reply.question, sessions[id]?.pendingQuestion)))
+        : state.questionReplies
+      const planReplies = state.planReplies.size
+        ? new Map([...state.planReplies].filter(([id, reply]) => samePlan(reply.plan, sessions[id])))
+        : state.planReplies
+      return { sessions, sessionList, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies }
     })
     // Push new overlays after state update
     if (newOverlays.length > 0) {
@@ -1110,56 +1285,66 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
     set((state) => {
       const session = state.sessions[sessionId]
       if (!session) return state
-      const toolUseId = permission?.toolUseId
-      const previousIds = state.acknowledgedPermissionIds.get(sessionId) ?? []
-      const acknowledgedPermissionIds = toolUseId && !previousIds.includes(toolUseId)
-        ? new Map(state.acknowledgedPermissionIds).set(
-            sessionId,
-            [...previousIds, toolUseId].slice(-MAX_ACKNOWLEDGED_PERMISSIONS_PER_SESSION),
-          )
-        : state.acknowledgedPermissionIds
+      const acknowledgedInteractionIds = rememberAcknowledgedId(state.acknowledgedInteractionIds, sessionId, 'permission', permission?.toolUseId)
       if (!session.pendingPermission || !samePermission(session.pendingPermission, permission)) {
-        return acknowledgedPermissionIds === state.acknowledgedPermissionIds ? state : { acknowledgedPermissionIds }
+        return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
       }
       const sessions = {
         ...state.sessions,
         [sessionId]: { ...session, phase: 'processing' as const, pendingPermission: undefined, unattendedSince: undefined },
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'permission'))
-      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedPermissionIds }
+      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
     })
   },
 
-  clearQuestion: (sessionId) => {
+  clearQuestion: (sessionId, question) => {
     set((state) => {
       const session = state.sessions[sessionId]
       if (!session) return state
+      const acknowledgedInteractionIds = rememberAcknowledgedId(state.acknowledgedInteractionIds, sessionId, 'question', question.toolUseId)
+      if (!sameQuestion(session.pendingQuestion, question)) {
+        return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
+      }
+      let phase = session.phase
+      if (phase === 'waiting_input') {
+        phase = session.pendingPermission || session.planTitle || session.planContent ? 'waiting_approval' : 'processing'
+      }
       const sessions = {
         ...state.sessions,
-        [sessionId]: { ...session, phase: 'processing' as const, pendingQuestion: undefined, unattendedSince: undefined },
+        [sessionId]: { ...session, phase, pendingQuestion: undefined, unattendedSince: phase === 'processing' ? undefined : session.unattendedSince },
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'question'))
-      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null }
+      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
     })
   },
 
-  clearPlan: (sessionId) => {
+  clearPlan: (sessionId, plan) => {
     set((state) => {
       const session = state.sessions[sessionId]
       if (!session) return state
+      const acknowledgedInteractionIds = rememberAcknowledgedId(state.acknowledgedInteractionIds, sessionId, 'plan', plan.planRequestId)
+      if (!samePlan(plan, session)) {
+        return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
+      }
+      let phase = session.phase
+      if (phase === 'waiting_approval' && !session.pendingPermission) {
+        phase = session.pendingQuestion ? 'waiting_input' : 'processing'
+      }
       const sessions = {
         ...state.sessions,
         [sessionId]: {
           ...session,
-          phase: 'processing' as const,
+          phase,
+          planRequestId: undefined,
           planTitle: undefined,
           planContent: undefined,
           planPermissions: undefined,
-          unattendedSince: undefined,
+          unattendedSince: phase === 'processing' ? undefined : session.unattendedSince,
         },
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'plan'))
-      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null }
+      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
     })
   },
 
@@ -1242,8 +1427,12 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         const pending = state.sessions[item.sessionId]?.pendingPermission
         if ((pending || permission?.toolUseId) && !samePermission(permission, pending)) return state
       }
-      const previous = item.type === 'permission'
-        ? state.overlayQueue.filter((overlay) => overlay.sessionId !== item.sessionId || overlay.type !== 'permission')
+      if (item.type === 'question' && !sameQuestion(item.data as QuestionIdentity, state.sessions[item.sessionId]?.pendingQuestion)) {
+        return state
+      }
+      if (item.type === 'plan' && !samePlan(item.data as PlanIdentity, state.sessions[item.sessionId])) return state
+      const previous = item.type === 'permission' || item.type === 'question' || item.type === 'plan'
+        ? state.overlayQueue.filter((overlay) => overlay.sessionId !== item.sessionId || overlay.type !== item.type)
         : state.overlayQueue
       const queue = [...previous, item].sort(
         (a, b) => (OVERLAY_PRIORITY[b.type] ?? 0) - (OVERLAY_PRIORITY[a.type] ?? 0)

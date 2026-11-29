@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn command_exists(binary: &str) -> bool {
     find_binary(binary).is_some()
@@ -21,16 +25,60 @@ pub fn find_binary(binary: &str) -> Option<PathBuf> {
     find_binary_generic(binary)
 }
 
+pub(super) fn find_qoder_cli_binary() -> Option<PathBuf> {
+    let directories: Vec<_> = candidate_dirs()
+        .into_iter()
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    #[cfg(target_os = "windows")]
+    {
+        find_windows_qoder_cli_binary(&directories, dirs::home_dir().as_deref())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        ["qodercli", "qoder"].into_iter().find_map(|binary| {
+            directories.iter().map(|dir| dir.join(binary)).find(|path| {
+                path.metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_qoder_cli_binary(directories: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
+    ["qodercli", "qoder"]
+        .into_iter()
+        .find_map(|binary| {
+            find_windows_binary_in_dirs(
+                directories.iter().cloned(),
+                binary,
+                &windows_binary_candidates(binary),
+            )
+            .filter(|path| path.extension().is_some())
+        })
+        .or_else(|| {
+            let launcher = home?.join(".qoder/bin/qodercli/qodercli.exe");
+            launcher.is_file().then_some(launcher)
+        })
+}
+
 pub fn find_codex_cli_binary() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        find_windows_codex_cli_binary()
+        find_windows_codex_cli_binary(
+            windows_codex_bundled_cli_candidates(),
+            candidate_dirs()
+                .into_iter()
+                .chain(std::env::current_dir().ok()),
+        )
     }
 
     #[cfg(target_os = "macos")]
     {
-        find_binary_generic("codex")
-            .or_else(|| find_chatgpt_bundled_codex(macos_application_dirs()).map(|(_, cli)| cli))
+        find_binary_generic("codex").or_else(|| macos_bundled_codex().next().map(|(_, cli)| cli))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -39,13 +87,47 @@ pub fn find_codex_cli_binary() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn is_desktop_bundled_codex_cli(binary: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let candidates = macos_bundled_codex().map(|(_, cli)| cli);
+    #[cfg(target_os = "windows")]
+    let candidates = windows_codex_bundled_cli_candidates();
+
+    matches_bundled_codex_cli(binary, candidates)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn is_desktop_bundled_codex_cli(_binary: &Path) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn matches_bundled_codex_cli(binary: &Path, candidates: impl IntoIterator<Item = PathBuf>) -> bool {
+    let canonical = binary.canonicalize().ok();
+    candidates.into_iter().any(|candidate| {
+        candidate == binary
+            || canonical.as_ref().is_some_and(|selected| {
+                candidate
+                    .canonicalize()
+                    .is_ok_and(|resolved| &resolved == selected)
+            })
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub fn codex_desktop_app_candidates() -> Vec<PathBuf> {
-    find_chatgpt_bundled_codex(macos_application_dirs())
+    let mut candidates: Vec<_> = standard_chatgpt_bundled_codex()
+        .take(1)
         .map(|(app, _)| app)
-        .into_iter()
         .chain(macos_application_dirs().map(|dir| dir.join("Codex.app")))
-        .collect()
+        .collect();
+    for app in registered_codex_apps() {
+        if !candidates.contains(&app) {
+            candidates.push(app);
+        }
+    }
+    candidates
 }
 
 #[cfg(target_os = "macos")]
@@ -58,17 +140,49 @@ fn macos_application_dirs() -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn find_chatgpt_bundled_codex(
-    application_dirs: impl IntoIterator<Item = PathBuf>,
-) -> Option<(PathBuf, PathBuf)> {
+fn standard_chatgpt_bundled_codex() -> impl Iterator<Item = (PathBuf, PathBuf)> {
+    macos_application_dirs()
+        .map(|dir| dir.join("ChatGPT.app"))
+        .filter_map(chatgpt_bundled_codex)
+}
+
+#[cfg(target_os = "macos")]
+fn registered_codex_apps() -> Vec<PathBuf> {
+    crate::platform::macos_applications::registered_app_paths("com.openai.codex")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bundled_codex() -> impl Iterator<Item = (PathBuf, PathBuf)> {
+    standard_chatgpt_bundled_codex().chain(
+        std::iter::once_with(registered_codex_apps)
+            .flatten()
+            .filter_map(chatgpt_bundled_codex)
+            .filter(|(_, cli)| is_openai_signed_codex(cli)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_openai_signed_codex(cli: &Path) -> bool {
+    // Launch Services can register an app from an untrusted location before it is opened.
+    std::process::Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--strict",
+            "-R",
+            r#"=anchor apple generic and identifier "codex" and certificate leaf[subject.OU] = "2DC432GLL2""#,
+        ])
+        .arg(cli)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn chatgpt_bundled_codex(app: PathBuf) -> Option<(PathBuf, PathBuf)> {
     use std::os::unix::fs::PermissionsExt;
 
-    application_dirs.into_iter().find_map(|dir| {
-        let app = dir.join("ChatGPT.app");
-        let cli = app.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
-        let metadata = cli.metadata().ok()?;
-        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some((app, cli))
-    })
+    let cli = app.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+    let metadata = cli.metadata().ok()?;
+    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some((app, cli))
 }
 
 #[cfg(target_os = "windows")]
@@ -103,15 +217,53 @@ pub fn codex_desktop_app_candidates() -> Vec<PathBuf> {
 
 #[cfg(target_os = "windows")]
 pub fn codex_desktop_app_user_model_ids() -> Vec<String> {
-    let mut candidates = vec!["OpenAI.Codex_2p2nqsd0c76g0!App".to_string()];
+    let mut candidates = vec!["OpenAI.Codex_2p2nqsd0c76g0".to_string()];
 
     for program_files in ["ProgramFiles", "ProgramW6432"] {
         if let Some(root) = std::env::var_os(program_files).map(PathBuf::from) {
-            candidates.extend(windows_codex_app_user_model_ids(&root.join("WindowsApps")));
+            candidates.extend(windows_codex_package_families(&root.join("WindowsApps")));
         }
     }
 
-    dedupe_strings(candidates)
+    registered_codex_app_ids(candidates, windows_package_registered)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn registered_codex_app_ids(
+    package_families: Vec<String>,
+    is_registered: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    dedupe_strings(package_families)
+        .into_iter()
+        .filter(|family| is_registered(family))
+        .map(|family| format!("{family}!App"))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_package_registered(package_family: &str) -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::{
+        FindPackagesByPackageFamily, PACKAGE_FILTER_HEAD,
+    };
+
+    let family = package_family.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let mut count = 0;
+    let mut buffer_len = 0;
+    // A size-only query returns the count of main packages registered for this user.
+    let status = unsafe {
+        FindPackagesByPackageFamily(
+            family.as_ptr(),
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            null_mut(),
+            &mut buffer_len,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    matches!(status, ERROR_INSUFFICIENT_BUFFER | ERROR_SUCCESS) && count > 0
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -124,13 +276,26 @@ pub fn codex_desktop_app_candidates() -> Vec<PathBuf> {
     Vec::new()
 }
 
+#[cfg(target_os = "windows")]
 fn find_binary_generic(binary: &str) -> Option<PathBuf> {
-    binary_candidates(binary)
-        .into_iter()
-        .find_map(|candidate| find_binary_exact(&candidate))
+    let path = Path::new(binary);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let inherited = std::env::var_os("PATH");
+    let directories = std::iter::once(PathBuf::new())
+        .chain(
+            inherited
+                .as_deref()
+                .into_iter()
+                .flat_map(std::env::split_paths),
+        )
+        .chain(std::iter::once_with(|| candidate_dirs_with_path(None)).flatten());
+    find_windows_binary_in_dirs(directories, binary, &windows_binary_candidates(binary))
 }
 
-fn find_binary_exact(binary: &str) -> Option<PathBuf> {
+#[cfg(not(target_os = "windows"))]
+fn find_binary_generic(binary: &str) -> Option<PathBuf> {
     let path = Path::new(binary);
     if path.is_file() {
         return Some(path.to_path_buf());
@@ -144,16 +309,40 @@ fn find_binary_exact(binary: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn binary_candidates(binary: &str) -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        windows_binary_candidates(binary)
+#[cfg(any(target_os = "windows", test))]
+fn find_windows_binary_in_dirs(
+    directories: impl IntoIterator<Item = PathBuf>,
+    binary: &str,
+    candidates: &[String],
+) -> Option<PathBuf> {
+    let qoder_cli = binary.eq_ignore_ascii_case("qoder") || binary.eq_ignore_ascii_case("qodercli");
+    let is_launcher = |path: &Path| {
+        path.is_file() && (!qoder_cli || super::qoder::windows_qoder_app_source(path).is_none())
+    };
+    if candidates.len() == 1 {
+        return directories
+            .into_iter()
+            .map(|dir| dir.join(binary))
+            .find(|path| is_launcher(path));
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        vec![binary.to_string()]
+    let mut extensionless = None;
+    for directory in directories {
+        if let Some(path) = candidates
+            .iter()
+            .filter(|candidate| candidate.as_str() != binary)
+            .map(|candidate| directory.join(candidate))
+            .find(|path| is_launcher(path))
+        {
+            return Some(path);
+        }
+        // npm also installs extensionless shims for POSIX shells.
+        if extensionless.is_none() {
+            let path = directory.join(binary);
+            extensionless = is_launcher(&path).then_some(path);
+        }
     }
+    extensionless
 }
 
 #[cfg(target_os = "windows")]
@@ -206,25 +395,20 @@ fn windows_binary_candidates(binary: &str) -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn find_windows_codex_cli_binary() -> Option<PathBuf> {
-    let mut candidates = windows_codex_bundled_cli_candidates();
-    let binaries = windows_binary_candidates("codex");
-
-    for dir in candidate_dirs()
-        .into_iter()
-        .filter(|dir| !is_windows_app_execution_path(dir))
-    {
-        candidates.extend(binaries.iter().map(|binary| dir.join(binary)));
-    }
-
-    if let Ok(current_dir) = std::env::current_dir() {
-        candidates.extend(binaries.iter().map(|binary| current_dir.join(binary)));
-    }
-
-    dedupe_paths(candidates)
+fn find_windows_codex_cli_binary(
+    bundled_candidates: impl IntoIterator<Item = PathBuf>,
+    directories: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    bundled_candidates
         .into_iter()
         .filter(|path| !is_windows_app_execution_path(path))
         .find(|path| path.is_file())
+        .or_else(|| {
+            let directories = directories
+                .into_iter()
+                .filter(|dir| !is_windows_app_execution_path(dir));
+            find_windows_binary_in_dirs(directories, "codex", &windows_binary_candidates("codex"))
+        })
 }
 
 #[cfg(target_os = "windows")]
@@ -257,7 +441,7 @@ fn windows_codex_bundled_cli_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_codex_app_user_model_ids(windows_apps_dir: &Path) -> Vec<String> {
+fn windows_codex_package_families(windows_apps_dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(windows_apps_dir) else {
         return Vec::new();
     };
@@ -268,7 +452,7 @@ fn windows_codex_app_user_model_ids(windows_apps_dir: &Path) -> Vec<String> {
         .filter(|name| name.to_ascii_lowercase().starts_with("openai.codex_"))
         .filter_map(|name| {
             let publisher_id = name.rsplit_once("__")?.1;
-            Some(format!("OpenAI.Codex_{publisher_id}!App"))
+            Some(format!("OpenAI.Codex_{publisher_id}"))
         })
         .collect()
 }
@@ -282,24 +466,8 @@ fn windows_local_app_data_dir() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn is_windows_app_execution_path(path: &Path) -> bool {
-    let normalized = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    normalized.contains("\\microsoft\\windowsapps\\") || normalized.contains("\\windowsapps\\")
-}
-
-#[cfg(target_os = "windows")]
-fn which(binary: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    find_on_windows_path(binary, &path)
-}
-
-#[cfg(target_os = "windows")]
-fn find_on_windows_path(binary: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
+    path.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -329,34 +497,26 @@ fn is_fish(shell: &str) -> bool {
     shell.ends_with("/fish")
 }
 
-fn shell_var_fallback_cmd(var: &str) -> String {
+pub fn login_shell_var(var: &str) -> Option<String> {
     let shell = user_shell();
-    if is_fish(&shell) {
+    let query = if is_fish(&shell) {
         format!("printf '%s' \"${}\"", var)
     } else {
         format!("printf '%s' \"${{{}:-}}\"", var)
-    }
-}
-
-pub fn login_shell_var(var: &str) -> Option<String> {
-    shell_var(var, false)
+    };
+    let output = shell_query(&shell, "-lc", &query)?;
+    let value = String::from_utf8_lossy(&output).trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 pub fn interactive_login_shell_vars(vars: &[&str]) -> Vec<(String, String)> {
     if vars.is_empty() {
         return Vec::new();
     }
-    let shell = user_shell();
-    let output = match crate::platform::process::background_command(&shell)
-        .args(["-lic", "env"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
+    let Some(output) = shell_query(&user_shell(), "-lic", "env") else {
+        return Vec::new();
     };
-    let output = String::from_utf8_lossy(&output.stdout);
+    let output = String::from_utf8_lossy(&output);
     vars.iter()
         .filter_map(|name| {
             output.lines().find_map(|line| {
@@ -368,48 +528,113 @@ pub fn interactive_login_shell_vars(vars: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn shell_var(var: &str, interactive: bool) -> Option<String> {
-    let shell = user_shell();
-    let cmd = shell_var_fallback_cmd(var);
-    let shell_mode = if interactive { "-lic" } else { "-lc" };
-    let output = crate::platform::process::background_command(&shell)
-        .args([shell_mode, &cmd])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+fn shell_query(shell: &str, mode: &str, query: &str) -> Option<Vec<u8>> {
+    let mut command = crate::platform::process::background_tokio_command(shell);
+    command.args([mode, query]);
+    shell_probe_output(command)
+}
+
+fn shell_probe_output(command: tokio::process::Command) -> Option<Vec<u8>> {
+    // Agent inventory can call this from inside the app's Tokio runtime.
+    std::thread::Builder::new()
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?
+                .block_on(capture_shell_output(command))
+        })
+        .ok()?
+        .join()
+        .ok()?
+}
+
+async fn capture_shell_output(mut command: tokio::process::Command) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(target_os = "windows")]
+    let stdout = {
+        let (reader, writer) = crate::platform::process::windows_output_pipe().await.ok()?;
+        command.stdout(writer);
+        reader
+    };
+    #[cfg(not(target_os = "windows"))]
+    command.stdout(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    drop(command);
+    #[cfg(not(target_os = "windows"))]
+    let stdout = child.stdout.take()?;
+
+    let result = tokio::time::timeout(SHELL_PROBE_TIMEOUT, async {
+        let mut bytes = Vec::new();
+        stdout
+            .take(MAX_OUTPUT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() as u64 > MAX_OUTPUT_BYTES {
+            return None;
+        }
+        // Keep the PID reserved until stdout closes, including inherited writers.
+        child.wait().await.ok()?.success().then_some(bytes)
+    })
+    .await;
+    if let Ok(Some(bytes)) = result {
+        return Some(bytes);
     }
-    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val)
+    #[cfg(unix)]
+    if let Some(group) = child.id() {
+        unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
     }
+    #[cfg(not(unix))]
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    None
+}
+
+struct ShellPathCache {
+    shell: String,
+    expires_at: Instant,
+    paths: Option<Vec<PathBuf>>,
 }
 
 fn login_shell_path() -> Option<Vec<PathBuf>> {
+    static CACHE: Mutex<Option<ShellPathCache>> = Mutex::new(None);
+
     let shell = user_shell();
-    let cmd = if is_fish(&shell) {
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = cache
+        .as_ref()
+        .filter(|entry| entry.shell == shell && Instant::now() < entry.expires_at)
+    {
+        return entry.paths.clone();
+    }
+    let query = if is_fish(&shell) {
         "printf '%s' (string join ':' $PATH)"
     } else {
         "printf '%s' \"$PATH\""
     };
-    let output = crate::platform::process::background_command(shell)
-        .args(["-lc", cmd])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if path_str.is_empty() {
-        return None;
-    }
-    Some(std::env::split_paths(&path_str).collect())
+    let paths = shell_query(&shell, "-lc", query).and_then(|output| {
+        let value = String::from_utf8_lossy(&output);
+        let value = value.trim();
+        (!value.is_empty()).then(|| std::env::split_paths(value).collect())
+    });
+    let ttl = Duration::from_secs(if paths.is_some() { 5 } else { 15 });
+    *cache = Some(ShellPathCache {
+        shell,
+        expires_at: Instant::now() + ttl,
+        paths: paths.clone(),
+    });
+    paths
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
@@ -492,11 +717,23 @@ fn candidate_dirs_with_path(inherited: Option<OsString>) -> Vec<PathBuf> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    let saved_path = crate::platform::windows_environment::saved_path();
+    #[cfg(target_os = "windows")]
+    let saved_dirs = saved_path
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute());
+    #[cfg(not(target_os = "windows"))]
+    let saved_dirs = std::iter::empty();
+
     let mut seen = BTreeSet::new();
     inherited
         .as_deref()
         .into_iter()
         .flat_map(std::env::split_paths)
+        .chain(saved_dirs)
         .chain(dirs)
         .filter(|dir| seen.insert(dir.clone()))
         .collect()
@@ -560,7 +797,7 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn dedupe_strings(values: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     values
@@ -571,6 +808,167 @@ fn dedupe_strings(values: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_store_candidates_require_current_user_registration() {
+        let known = "OpenAI.Codex_2p2nqsd0c76g0";
+        let alternative = "OpenAI.Codex_abcd1234efghi";
+        let candidates = vec![
+            known.to_string(),
+            alternative.to_string(),
+            alternative.to_ascii_lowercase(),
+        ];
+        assert!(super::registered_codex_app_ids(candidates.clone(), |_| false).is_empty());
+        assert_eq!(
+            super::registered_codex_app_ids(candidates, |family| family == alternative),
+            [format!("{alternative}!App")]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_codex_discovery_matches_current_user_packages() {
+        let powershell = super::command_path("powershell");
+        let output = crate::platform::process::background_command(powershell)
+            .args([
+                "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'; Get-AppxPackage -PackageTypeFilter Main | Select-Object -ExpandProperty PackageFamilyName",
+            ])
+            .output()
+            .expect("read the current user's Windows packages");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let installed: Vec<_> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if let Some(family) = installed.first() {
+            assert!(super::windows_package_registered(family), "{family}");
+        }
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            assert!(
+                !installed.is_empty(),
+                "the hosted Windows runner should have a registered system package"
+            );
+        }
+        assert!(!super::windows_package_registered(
+            "AgentBro.DoesNotExist_2p2nqsd0c76g0"
+        ));
+
+        let codex = "OpenAI.Codex_2p2nqsd0c76g0";
+        let model_ids = super::codex_desktop_app_user_model_ids();
+        assert_eq!(
+            model_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&format!("{codex}!App"))),
+            installed
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case(codex))
+        );
+    }
+
+    #[test]
+    fn shell_probe_times_out_even_when_the_child_has_written_output() {
+        const MODE: &str = "AGENTBRO_TEST_SHELL_PROBE_MODE";
+        const TEST: &str =
+            "agents::executable::tests::shell_probe_times_out_even_when_the_child_has_written_output";
+        const MARKER: &str = "agentbro shell probe fixture";
+        if let Some(mode) = std::env::var_os(MODE) {
+            use std::io::Write;
+
+            println!("{MARKER}");
+            std::io::stdout().flush().unwrap();
+            if mode == "slow" {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+            return;
+        }
+
+        let executable = std::env::current_exe().unwrap();
+        let probe = |mode| {
+            let mut command = crate::platform::process::background_tokio_command(&executable);
+            command
+                .args(["--exact", TEST, "--nocapture"])
+                .env(MODE, mode);
+            super::shell_probe_output(command)
+        };
+        let output = probe("ready").unwrap();
+        assert!(String::from_utf8_lossy(&output).contains(MARKER));
+        let started = std::time::Instant::now();
+        assert_eq!(probe("slow"), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_path_probe_falls_back_and_reuses_its_result_across_agent_lookups() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const FIXTURE: &str = "AGENTBRO_TEST_SHELL_PATH_ROOT";
+        const MODE: &str = "AGENTBRO_TEST_SHELL_PATH_MODE";
+        const TEST: &str =
+            "agents::executable::tests::shell_path_probe_falls_back_and_reuses_its_result_across_agent_lookups";
+
+        if let Some(root) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) {
+            let slow = std::env::var_os(MODE).as_deref() == Some(std::ffi::OsStr::new("slow"));
+            let started = std::time::Instant::now();
+            for name in ["inherited-first", "inherited-second"] {
+                let inherited = root.join(name);
+                let dirs =
+                    super::candidate_dirs_with_path(Some(inherited.clone().into_os_string()));
+                assert_eq!(dirs.first(), Some(&inherited));
+                assert!(dirs.contains(&root.join(".local/bin")));
+                assert_eq!(dirs.contains(&root.join("shell-only")), !slow);
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(8));
+            assert_eq!(
+                std::fs::read_to_string(root.join("queries")).unwrap(),
+                "probe\n"
+            );
+            return;
+        }
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path();
+        let shell = root.join("test-shell");
+        std::fs::write(
+            &shell,
+            r#"#!/bin/sh
+printf 'probe\n' >> "$AGENTBRO_TEST_SHELL_PATH_ROOT/queries"
+printf '%s' "$AGENTBRO_TEST_SHELL_PATH_ROOT/shell-only"
+if [ "$AGENTBRO_TEST_SHELL_PATH_MODE" = slow ]; then
+    /bin/sleep 10 &
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for mode in ["ready", "slow"] {
+            std::fs::write(root.join("queries"), []).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(FIXTURE, root)
+                .env(MODE, mode)
+                .env("HOME", root)
+                .env("SHELL", &shell)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[cfg(any(unix, target_os = "windows"))]
     #[test]
     fn agent_package_shell_respects_inherited_path_precedence() {
@@ -617,27 +1015,66 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn finds_executable_codex_inside_chatgpt_app() {
+    fn finds_executable_codex_inside_relocated_chatgpt_app() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
         let temp = std::env::temp_dir().join(format!("agentbro-chatgpt-{}", uuid::Uuid::new_v4()));
-        let system_apps = temp.join("Applications");
-        let user_apps = temp.join("home/Applications");
-        let app = user_apps.join("ChatGPT.app");
+        let empty = temp.join("Applications/ChatGPT.app");
+        let app = temp.join("Custom Apps/ChatGPT Renamed.app");
         let cli = app.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
-        fs::create_dir_all(system_apps.join("ChatGPT.app")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
         fs::create_dir_all(cli.parent().unwrap()).unwrap();
         fs::write(&cli, "").unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
-        let app_dirs = [system_apps, user_apps];
-        let non_executable = super::find_chatgpt_bundled_codex(app_dirs.clone());
+        let apps = [empty, app.clone()];
+        let non_executable = apps
+            .clone()
+            .into_iter()
+            .find_map(super::chatgpt_bundled_codex);
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
-        let executable = super::find_chatgpt_bundled_codex(app_dirs);
+        let executable = apps
+            .clone()
+            .into_iter()
+            .find_map(super::chatgpt_bundled_codex);
+        let standalone = temp.join("codex");
+        fs::write(&standalone, "").unwrap();
+        let alias = temp.join("desktop alias");
+        std::os::unix::fs::symlink(&cli, &alias).unwrap();
+        let candidates = || {
+            apps.clone()
+                .into_iter()
+                .filter_map(super::chatgpt_bundled_codex)
+                .map(|(_, cli)| cli)
+        };
+        assert!(super::matches_bundled_codex_cli(&cli, candidates()));
+        assert!(super::matches_bundled_codex_cli(&alias, candidates()));
+        assert!(!super::matches_bundled_codex_cli(&standalone, candidates()));
         fs::remove_dir_all(temp).unwrap();
 
         assert_eq!(non_executable, None);
         assert_eq!(executable, Some((app, cli)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejects_an_executable_without_the_openai_signature() {
+        assert!(!super::is_openai_signed_codex(std::path::Path::new(
+            "/usr/bin/true"
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_bundled_codex_matches_only_the_selected_desktop_candidate() {
+        let home = std::path::PathBuf::from("test-user");
+        let desktop = home.join("OpenAI/Codex/bin/version/codex.exe");
+        let standalone = home.join("npm/codex.cmd");
+        assert!(super::matches_bundled_codex_cli(
+            &desktop,
+            [desktop.clone()]
+        ));
+        assert!(!super::matches_bundled_codex_cli(&standalone, [desktop]));
     }
 
     #[test]
@@ -667,25 +1104,175 @@ mod tests {
         assert_eq!(node[0], "node.exe");
     }
 
+    #[test]
+    fn windows_qoder_cli_lookup_skips_desktop_editions_on_path() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let desktop = fixture.path().join("Qoder");
+        let ide = fixture.path().join("Legacy Qoder IDE");
+        let cli = fixture.path().join("User CLI");
+        std::fs::create_dir_all(desktop.join("resources")).unwrap();
+        std::fs::write(desktop.join("resources/app.asar"), []).unwrap();
+        std::fs::create_dir_all(ide.join("resources/app")).unwrap();
+        std::fs::write(ide.join("resources/app/product.json"), "{}").unwrap();
+        std::fs::create_dir(&cli).unwrap();
+        for directory in [&desktop, &ide] {
+            std::fs::write(directory.join("qoder.exe"), []).unwrap();
+        }
+
+        let candidates = ["qoder.exe", "qoder.cmd", "qoder"].map(String::from);
+        let find_cli = || {
+            super::find_windows_binary_in_dirs(
+                [desktop.clone(), ide.clone(), cli.clone()],
+                "qoder",
+                &candidates,
+            )
+        };
+        assert_eq!(find_cli(), None);
+
+        let shim = cli.join("qoder.cmd");
+        std::fs::write(&shim, "@echo Qoder CLI\r\n").unwrap();
+        assert_eq!(find_cli(), Some(shim));
+
+        let native = cli.join("qoder.exe");
+        std::fs::write(&native, []).unwrap();
+        assert_eq!(find_cli(), Some(native));
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_finds_path_shims_in_environment_order() {
+    fn windows_qoder_cli_uses_the_user_native_launcher_after_path() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = fixture.path();
+        let desktop = home.join("Qoder Desktop");
+        let bin = home.join("PATH Bin");
+        std::fs::create_dir_all(desktop.join("resources")).unwrap();
+        std::fs::write(desktop.join("resources/app.asar"), "").unwrap();
+        std::fs::write(desktop.join("Qoder.exe"), "").unwrap();
+        std::fs::create_dir(&bin).unwrap();
+
+        let directories = [desktop, bin.clone()];
+        let find = || super::find_windows_qoder_cli_binary(&directories, Some(home));
+        assert_eq!(find(), None);
+
+        let native = home.join(".qoder/bin/qodercli/qodercli.exe");
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::fs::write(&native, "").unwrap();
+        assert_eq!(find(), Some(native));
+
+        let path_launcher = bin.join("qoder.cmd");
+        std::fs::write(&path_launcher, "").unwrap();
+        assert_eq!(find(), Some(path_launcher));
+    }
+
+    #[test]
+    fn windows_resolves_launchers_by_directory_before_extension() {
         let root =
             crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
-        let first = root.path().join("z first");
-        let second = root.path().join("a second");
+        let first = root.path().join("z 优先");
+        let second = root.path().join("a later");
         std::fs::create_dir(&first).unwrap();
         std::fs::create_dir(&second).unwrap();
-        let filename = "agentbro-fixture.cmd";
-        std::fs::write(first.join(filename), "@echo first").unwrap();
-        std::fs::write(second.join(filename), "@echo second").unwrap();
+        let shim = first.join("agentbro-fixture.cmd");
+        let fallback = second.join("agentbro-fixture.exe");
+        std::fs::write(&shim, "@echo preferred\r\n").unwrap();
+        let extensionless = first.join("agentbro-fixture");
+        std::fs::write(&extensionless, "#!/bin/sh\n").unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            let system32 =
+                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(system32.join("whoami.exe"), &fallback).unwrap();
+            let shell = std::process::Command::new(system32.join("cmd.exe"))
+                .args(["/D", "/C", "agentbro-fixture"])
+                .current_dir(root.path())
+                .env("PATH", std::env::join_paths([&first, &second]).unwrap())
+                .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+                .output()
+                .unwrap();
+            assert!(shell.status.success());
+            assert_eq!(String::from_utf8_lossy(&shell.stdout).trim(), "preferred");
+            assert_eq!(
+                super::find_binary_generic(shim.to_str().unwrap()),
+                Some(shim.clone())
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        std::fs::write(&fallback, []).unwrap();
 
-        let path = std::env::join_paths([&first, &second]).unwrap();
+        let directories = [first, second];
+        let binary = "agentbro-fixture";
+        #[cfg(target_os = "windows")]
+        let candidates = super::windows_binary_candidates(binary);
+        #[cfg(not(target_os = "windows"))]
+        let candidates = ["agentbro-fixture.exe", "agentbro-fixture.cmd", binary].map(String::from);
         assert_eq!(
-            super::find_on_windows_path(filename, &path),
-            Some(first.join(filename))
+            super::find_windows_binary_in_dirs(directories.clone(), binary, &candidates),
+            Some(shim.clone())
         );
-        assert!(super::find_on_windows_path("missing.exe", &path).is_none());
+        let explicit_name = "agentbro-fixture.exe";
+        assert_eq!(
+            super::find_windows_binary_in_dirs(
+                directories.clone(),
+                explicit_name,
+                &[explicit_name.to_string()]
+            ),
+            Some(fallback.clone())
+        );
+        std::fs::remove_file(shim).unwrap();
+        assert_eq!(
+            super::find_windows_binary_in_dirs(directories.clone(), binary, &candidates),
+            Some(fallback.clone())
+        );
+        std::fs::remove_file(fallback).unwrap();
+        assert_eq!(
+            super::find_windows_binary_in_dirs(directories, binary, &candidates),
+            Some(extensionless)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_codex_finds_a_native_launcher_after_a_posix_shim() {
+        let root =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let aliases = root.path().join("Microsoft\\WindowsApps");
+        let git_bash = root.path().join("Git Bash shims");
+        let standalone = root.path().join("Standalone Codex");
+        for directory in [&aliases, &git_bash, &standalone] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let shim = git_bash.join("codex");
+        let launcher = standalone.join("codex.cmd");
+        std::fs::write(aliases.join("codex.exe"), []).unwrap();
+        std::fs::write(&shim, "#!/bin/sh\n").unwrap();
+        std::fs::write(&launcher, "@echo codex-cli 1.2.3\r\n").unwrap();
+
+        let directories = [aliases, git_bash, standalone];
+        let selected = super::find_windows_codex_cli_binary([], directories.clone()).unwrap();
+        assert_eq!(selected, launcher);
+        let version = std::process::Command::new(selected)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout).trim(),
+            "codex-cli 1.2.3"
+        );
+
+        let bundled = root.path().join("desktop-codex.exe");
+        std::fs::write(&bundled, []).unwrap();
+        assert_eq!(
+            super::find_windows_codex_cli_binary([bundled.clone()], directories.clone()),
+            Some(bundled)
+        );
+        std::fs::remove_file(launcher).unwrap();
+        assert_eq!(
+            super::find_windows_codex_cli_binary([], directories),
+            Some(shim)
+        );
     }
 
     #[cfg(target_os = "windows")]

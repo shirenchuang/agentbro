@@ -1,10 +1,10 @@
 /* AgentBro — Shared TypeScript Types */
 
 export type AgentType =
-  | 'claude-code' | 'cline' | 'codex' | 'gemini-cli'
+  | 'claude-code' | 'cline' | 'codex' | 'gemini-cli' | 'gemini-desktop'
   | 'cursor' | 'cursor-cli'
   | 'copilot'
-  | 'qoder' | 'qoder-cli'
+  | 'qoder' | 'qoder-cli' | 'qoder-desktop'
   | 'codebuddy' | 'codebuddycn'
   | 'qwen' | 'kimi' | 'doubao' | 'deepseek' | 'opencode'
   | 'qwenwork-cn' | 'deepseek-harness'
@@ -179,6 +179,7 @@ export interface SessionState {
   lastMainAgentAt?: number
   cacheTtlMs?: number
   pendingPermission?: PermissionRequest
+  permissionInHostApp?: boolean
   pendingQuestion?: AskQuestion
   lastToolName?: string
   lastToolTarget?: string
@@ -204,6 +205,7 @@ export interface SessionState {
   zellijSessionName?: string
   cmuxSurfaceId?: string
   cmuxWorkspaceId?: string
+  planRequestId?: string
   planTitle?: string
   planContent?: string
   planPermissions?: string[]

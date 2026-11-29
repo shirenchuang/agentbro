@@ -2,18 +2,17 @@ import { listen as listenTauriEvent } from '@tauri-apps/api/event'
 /* AgentBro — Notch Panel (Layered Dynamic Island) */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, type ComponentProps, type CSSProperties, type PointerEvent } from 'react'
 import { AnimatePresence, motion, useIsPresent } from 'framer-motion'
-import { answerDisplayedPermission, useSessionStore, selectSessionList, selectPanelState, selectRateLimits, selectUsageSnapshots, selectActiveOverlay } from '../../stores/sessionStore'
+import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, useSessionStore, selectActiveSession, selectSessionList, selectPanelState, selectRateLimits, selectUsageSnapshots, selectActiveOverlay, type PlanIdentity, type QuestionIdentity } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
 import { useUpdateStore } from '../../stores/updateStore'
-import { respondQuestion, respondPlan, sendMessage, jumpToTerminal, resizeNotch, setNotchOpacity, getChatHistoryTail, performHaptic, setNotchFocusable, setNotchIgnoreCursorEvents, openSettingsWindow, startNotchDrag, endNotchDrag, isCursorOverNotch, isTerminalFocused, isTauri } from '../../services/tauriApi'
-import { mapParsedMessages } from '../../hooks/useTauri'
+import { sendMessage, jumpToTerminal, resizeNotch, setNotchOpacity, performHaptic, setNotchFocusable, setNotchIgnoreCursorEvents, openSettingsWindow, startNotchDrag, endNotchDrag, isCursorOverNotch, isTerminalFocused, isTauri } from '../../services/tauriApi'
 import { computePriority } from '../../types/priority'
 import type { OverlayItem, PanelState, PermissionRequest, SubagentInfo } from '../../types/agent'
 import { deriveIslandInteraction, getFollowFocusVisibleSessions, isBlockingOverlay, isNonBlockingOverlay, sessionHasVisibleActivity, sessionNeedsAttention } from '../../utils/islandInteraction'
 import { getCollapsedIslandHeight } from '../../utils/islandLayout'
 import { getBlockingOverlayPanelHeight, getNotificationPanelHeight, getReadableNotificationHeight, isCompactPermissionPrompt, type NotificationContentMetrics } from '../../utils/notificationLayout'
 import { getSessionListSubagents } from '../../utils/subagents'
-import { shortcutMatchesEvent } from '../../utils/keyboardShortcuts'
+import { isComposingKey, shortcutMatchesEvent } from '../../utils/keyboardShortcuts'
 import { isWindowsPlatform, primaryModifierPressed } from '../../utils/platform'
 import { energyIntervalMs, getAppEnergyMode, shouldSilenceAfterWake } from '../../utils/energyPolicy'
 import { CollapsedBar } from './CollapsedBar'
@@ -73,8 +72,8 @@ interface NotchDragGesture {
   started: Promise<number | null>
 }
 
-function nativeHostResizeKey(width: number, height: number, horizontalOffset: number, displayId?: string): string {
-  return `${width.toFixed(2)}:${height.toFixed(2)}:${horizontalOffset.toFixed(2)}:${displayId ?? ''}`
+function nativeHostResizeKey(width: number, height: number, horizontalOffset: number, displayId: string | undefined, displayRevision: number): string {
+  return `${width.toFixed(2)}:${height.toFixed(2)}:${horizontalOffset.toFixed(2)}:${displayId ?? ''}:${displayRevision}`
 }
 
 function scaleTransitionDuration<T extends { duration?: number }>(transition: T, scale: number): T {
@@ -142,12 +141,12 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <PermissionCard
           overlay={overlay}
           session={session}
-          onAllow={() => { answerDisplayedPermission(session.id, permission, true) }}
-          onAllowAlways={() => { answerDisplayedPermission(session.id, permission, true, true) }}
-          onAutoApprove={() => { answerDisplayedPermission(session.id, permission, 'auto') }}
+          onAllow={() => { void answerDisplayedPermission(session.id, permission, true) }}
+          onAllowAlways={() => { void answerDisplayedPermission(session.id, permission, true, true) }}
+          onAutoApprove={() => { void answerDisplayedPermission(session.id, permission, 'auto') }}
           onShowSessions={onShowSessions}
-          onDeny={(message?: string) => {
-            if (answerDisplayedPermission(session.id, permission, false) && message) {
+          onDeny={async (message?: string) => {
+            if (await answerDisplayedPermission(session.id, permission, false) && message) {
               void sendMessage(session.id, message).catch((error) => console.warn('[notch] deny feedback:', error))
             }
           }}
@@ -162,10 +161,6 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <PlanApprovalCard
           overlay={overlay}
           session={session}
-          onSendFeedback={(msg) => { respondPlan(session.id, 'feedback', msg); useSessionStore.getState().clearPlan(session.id); onDismiss() }}
-          onManualReview={() => { respondPlan(session.id, 'manual'); useSessionStore.getState().clearPlan(session.id); onDismiss() }}
-          onAcceptEdits={() => { respondPlan(session.id, 'acceptEdits'); useSessionStore.getState().clearPlan(session.id); onDismiss() }}
-          onAutoApprove={() => { respondPlan(session.id, 'bypassPermissions'); useSessionStore.getState().clearPlan(session.id); onDismiss() }}
           onJumpToTerminal={() => jumpToTerminal(session.id).catch((error) => console.warn('[notch] jumpToTerminal:', error))}
           onShowSessions={onShowSessions}
           onDismiss={onDismiss}
@@ -178,7 +173,6 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <QuestionCard
           overlay={overlay}
           session={session}
-          onAnswer={(answer) => { respondQuestion(session.id, answer); useSessionStore.getState().clearQuestion(session.id) }}
           onShowSessions={onShowSessions}
           onDismiss={onDismiss}
           onDraftStateChange={onDraftStateChange}
@@ -284,6 +278,7 @@ export function NotchPanel() {
   const rateLimits = useSessionStore(selectRateLimits)
   const usageSnapshots = useSessionStore(selectUsageSnapshots)
   const activeOverlay = useSessionStore(selectActiveOverlay)
+  const activeSession = useSessionStore(selectActiveSession)
   const dismissOverlay = useSessionStore((s) => s.dismissOverlay)
   const updateAvailableVersion = useUpdateStore((s) => s.availableVersion)
   const updateDismissedVersion = useUpdateStore((s) => s.dismissedVersion)
@@ -321,14 +316,19 @@ export function NotchPanel() {
   const overlayDismissPendingRef = useRef<string | null>(null)
   const inlineBlockingOverlayIdsRef = useRef(new Set<string>())
   const nativeHoverInsideRef = useRef(false)
+  const openedQuestionFromKeyboardRef = useRef(false)
+  const hitboxRef = useRef<HTMLDivElement>(null)
   const hoverContentRef = useRef<HTMLDivElement | null>(null)
   const [persistentIdleHidden, setPersistentIdleHidden] = useState(false)
-  const [displayChanging, setDisplayChanging] = useState(false)
+  const displayRevisionRef = useRef(0)
+  const [displayRevision, setDisplayRevision] = useState(0)
   const [isDragging, setIsDragging] = useState(false)
   const [layoutPreview, setLayoutPreview] = useState<IslandLayoutPreview | null>(null)
   const [measuredHoverContentHeight, setMeasuredHoverContentHeight] = useState(0)
   const [focusedSessionIds, setFocusedSessionIds] = useState<Set<string> | null>(null)
   const [pendingSubagentOpen, setPendingSubagentOpen] = useState<{ sessionId: string; agentId: string } | null>(null)
+  const [navigationFocus, setNavigationFocus] = useState<{ view: 'detail' | 'list'; sessionId: string | null } | null>(null)
+  const clearNavigationFocus = useCallback(() => setNavigationFocus(null), [])
   const [preparingOpen, setPreparingOpen] = useState(false)
   const [keepCompactAfterActive, setKeepCompactAfterActive] = useState(false)
   const [inlineBlockingOverlayIds, setInlineBlockingOverlayIds] = useState<Set<string>>(() => new Set())
@@ -338,6 +338,7 @@ export function NotchPanel() {
   const dragStopListenerReadyRef = useRef<Promise<void> | null>(null)
   const dragCandidateRef = useRef<{ pointerId: number; startX: number; startY: number } | null>(null)
   const nativeHoverProbeRef = useRef({ width: 420, height: 52, anchorOffsetX: 0, passesOutside: false })
+  const previousBlockingHitboxRef = useRef<typeof nativeHoverProbeRef.current | null>(null)
   const hasInputDraftRef = useRef(false)
 
   useEffect(() => {
@@ -472,22 +473,23 @@ export function NotchPanel() {
     return () => window.clearTimeout(timer)
   }, [hasActiveSession, idleCompactDwellSeconds])
 
-  // Display-change listener: fade-out → pause → fade-in
   useEffect(() => {
     if (!isTauri()) return
+    let cancelled = false
     let unlisten: (() => void) | undefined
-    let fadeInTimer: ReturnType<typeof setTimeout> | undefined
 
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen('display-changed', () => {
-        setDisplayChanging(true)
-        fadeInTimer = setTimeout(() => setDisplayChanging(false), 600)
-      }).then((fn) => { unlisten = fn })
+    listenTauriEvent('display-changed', () => {
+      if (cancelled) return
+      displayRevisionRef.current += 1
+      setDisplayRevision(displayRevisionRef.current)
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
     }).catch(() => {})
 
     return () => {
+      cancelled = true
       unlisten?.()
-      if (fadeInTimer) clearTimeout(fadeInTimer)
     }
   }, [])
 
@@ -514,38 +516,47 @@ export function NotchPanel() {
 
   useEffect(() => {
     if (!isTauri()) return
+    let cancelled = false
     let unlisten: (() => void) | undefined
 
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen('tray-open-agentbro', () => {
-        detailModeRef.current = false
-        detailBackGuardUntilRef.current = 0
-        nativeHoverInsideRef.current = true
-        interactionLockUntilRef.current = Date.now() + 700
-        if (leaveTimerRef.current) {
-          clearTimeout(leaveTimerRef.current)
-          leaveTimerRef.current = undefined
-        }
-        if (expandTimerRef.current) {
-          clearTimeout(expandTimerRef.current)
-          expandTimerRef.current = undefined
-        }
-        if (pendingDetailOpenTimerRef.current) {
-          clearTimeout(pendingDetailOpenTimerRef.current)
-          pendingDetailOpenTimerRef.current = undefined
-        }
-        setPersistentIdleHidden(false)
-        setWakeSilencedUntil(0)
-        setNotchOpacity(1).catch(() => {})
-        useSessionStore.getState().setActiveSession(null)
-        setPanelState('hover')
-      }).then((fn) => { unlisten = fn }).catch(() => {})
+    listenTauriEvent<'tray' | 'question-shortcut'>('tray-open-agentbro', ({ payload }) => {
+      if (cancelled) return
+      detailModeRef.current = false
+      detailBackGuardUntilRef.current = 0
+      openedQuestionFromKeyboardRef.current = payload === 'question-shortcut'
+      nativeHoverInsideRef.current = true
+      interactionLockUntilRef.current = Date.now() + 700
+      if (leaveTimerRef.current) {
+        clearTimeout(leaveTimerRef.current)
+        leaveTimerRef.current = undefined
+      }
+      if (expandTimerRef.current) {
+        clearTimeout(expandTimerRef.current)
+        expandTimerRef.current = undefined
+      }
+      if (pendingDetailOpenTimerRef.current) {
+        clearTimeout(pendingDetailOpenTimerRef.current)
+        pendingDetailOpenTimerRef.current = undefined
+      }
+      setPersistentIdleHidden(false)
+      setWakeSilencedUntil(0)
+      setNotchOpacity(1).catch(() => {})
+      useSessionStore.getState().setActiveSession(null)
+      setPanelState('hover')
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
     }).catch(() => {})
 
     return () => {
+      cancelled = true
       unlisten?.()
     }
   }, [setPanelState, setWakeSilencedUntil])
+
+  useEffect(() => {
+    if (panelState === 'collapsed') openedQuestionFromKeyboardRef.current = false
+  }, [panelState])
 
   // Track sessions needing blocking attention.
   const blockingAttentionCount = useMemo(
@@ -597,8 +608,13 @@ export function NotchPanel() {
 
     if (blockingAttentionCount === 0 && previousAttentionCount > 0 && panelState === 'hover') {
       collapseTimerRef.current = setTimeout(() => {
-        const current = useSessionStore.getState().panelState
-        if (current === 'hover' && !hasInputDraftRef.current) setPanelState('collapsed')
+        const current = useSessionStore.getState()
+        if (current.panelState === 'hover'
+          && !hasInputDraftRef.current
+          && !current.sessionList.some(sessionNeedsAttention)
+          && !isBlockingOverlay(current.activeOverlay)) {
+          setPanelState('collapsed')
+        }
       }, 800)
     }
 
@@ -900,7 +916,10 @@ export function NotchPanel() {
 
   // Mouse leave
   const handleMouseLeave = useCallback(() => {
+    if (previousBlockingHitboxRef.current) return
     if (Date.now() < interactionLockUntilRef.current) return
+    if (openedQuestionFromKeyboardRef.current && document.hasFocus()) return
+    openedQuestionFromKeyboardRef.current = false
     nativeHoverInsideRef.current = false
     if (isDragging) return
     if (expandTimerRef.current) {
@@ -926,18 +945,18 @@ export function NotchPanel() {
       }
       overlayDismissPendingRef.current = null
     }
-    if (!autoCollapse) return
-    if (hasInputDraftRef.current) return
+    if (!autoCollapse || leaveTimerRef.current) return
     const currentPanelState = useSessionStore.getState().panelState
     if (currentPanelState === 'hover' || currentPanelState === 'expanded') {
       const delay = collapseDelay > 0 ? collapseDelay : dwellDuration
       leaveTimerRef.current = setTimeout(() => {
+        leaveTimerRef.current = undefined
+        if (Date.now() < interactionLockUntilRef.current || hasInputDraftRef.current) return
         const current = useSessionStore.getState().panelState
         if (current === 'hover' || current === 'expanded') {
           detailModeRef.current = false
           detailBackGuardUntilRef.current = 0
           markActiveBlockingOverlayInline()
-          if (hasInputDraftRef.current) return
           setNotchFocusable(false).catch(() => {})
           setPanelState('collapsed')
         }
@@ -985,6 +1004,12 @@ export function NotchPanel() {
   }, [requestNativeIgnoreCursorEvents])
 
   useEffect(() => {
+    if (panelState !== 'hover' || activeOverlay || !islandEnabled || layoutPreview || islandSurfaceMode === 'pet') {
+      previousBlockingHitboxRef.current = null
+    }
+  }, [activeOverlay, islandEnabled, islandSurfaceMode, layoutPreview, panelState])
+
+  useEffect(() => {
     if (!isTauri()) return
     if (islandSurfaceMode === 'pet') {
       requestNativeIgnoreCursorEvents(true, { force: true })
@@ -999,10 +1024,13 @@ export function NotchPanel() {
       if (cancelled || inFlight || isDragging) return
       inFlight = true
       try {
-        const probe = nativeHoverProbeRef.current
-        const { width, height, anchorOffsetX } = probe
+        const { width, height, anchorOffsetX } = nativeHoverProbeRef.current
+        const previousHitbox = previousBlockingHitboxRef.current
         const isOver = await isCursorOverNotch(width, height, anchorOffsetX)
-        if (cancelled) return
+        if (cancelled || previousBlockingHitboxRef.current !== previousHitbox) return
+        const isOverPrevious = previousHitbox && !isOver
+          && await isCursorOverNotch(previousHitbox.width, previousHitbox.height, previousHitbox.anchorOffsetX)
+        if (cancelled || previousBlockingHitboxRef.current !== previousHitbox) return
         const currentProbe = nativeHoverProbeRef.current
         if (width !== currentProbe.width || height !== currentProbe.height || anchorOffsetX !== currentProbe.anchorOffsetX) return
         const currentPanelState = useSessionStore.getState().panelState
@@ -1019,6 +1047,10 @@ export function NotchPanel() {
             && (currentProbe.passesOutside || (currentPanelState === 'collapsed' && !visibleFeedbackOverlay))
           )
         requestNativeIgnoreCursorEvents(ignoreTransparentHost)
+        if (isOverPrevious) return
+        if (previousHitbox && (!isOver || hoverContentRef.current)) {
+          previousBlockingHitboxRef.current = null
+        }
         const wasOver = nativeHoverInsideRef.current
         if (isOver && !wasOver) {
           requestNativeIgnoreCursorEvents(false, { force: true })
@@ -1062,6 +1094,18 @@ export function NotchPanel() {
     requestNativeIgnoreCursorEvents(false, { force: true })
   }, [activeOverlay, interaction.isHidden, islandEnabled, islandSurfaceMode, isDragging, panelState, preparingOpen, requestNativeIgnoreCursorEvents])
 
+  const returnToSessionList = useCallback((fromKeyboard?: boolean, options?: { keepActiveSession?: boolean }) => {
+    if (fromKeyboard === false && Date.now() < detailBackGuardUntilRef.current) return
+    const latest = useSessionStore.getState()
+    if (latest.panelState !== 'expanded') return
+    detailModeRef.current = false
+    detailBackGuardUntilRef.current = 0
+    setPendingSubagentOpen(null)
+    setNavigationFocus(fromKeyboard === false ? null : { view: 'list', sessionId: latest.activeSessionId })
+    if (!options?.keepActiveSession) latest.setActiveSession(null)
+    setPanelState('hover')
+  }, [setPanelState])
+
   // Keyboard shortcuts
   useEffect(() => {
     function findShortcut(action: string) {
@@ -1081,7 +1125,30 @@ export function NotchPanel() {
       }
     }
 
+    function replyTarget(e: KeyboardEvent) {
+      const store = useSessionStore.getState()
+      const hitbox = hitboxRef.current
+      if (!hitbox || hitbox.dataset.islandHidden === 'true' || store.panelState === 'collapsed'
+        || e.defaultPrevented || e.repeat || getInputFocusTarget(e.target)) return
+
+      // The queue advances before AnimatePresence mounts the next interactive layer.
+      const card = hitbox.querySelector<HTMLElement>('[data-blocking-overlay-id]:not([inert])')
+      if (card) {
+        if (activeOverlay && card.dataset.blockingOverlayId === activeOverlay.id && store.activeOverlay?.id === activeOverlay.id) {
+          return { overlay: activeOverlay }
+        }
+        return
+      }
+
+      if (!activeSession || store.activeSessionId !== activeSession.id) return
+      const rows = hitbox.querySelectorAll<HTMLElement>('[data-inline-reply-session-id]')
+      if (Array.from(rows).some((row) => row.dataset.inlineReplySessionId === activeSession.id && !row.closest('[inert]'))) {
+        return { session: activeSession }
+      }
+    }
+
     const handler = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return
       const store = useSessionStore.getState()
 
       // Progressive ESC
@@ -1097,9 +1164,7 @@ export function NotchPanel() {
             setPanelState('collapsed')
           }
         } else if (store.panelState === 'expanded') {
-          detailModeRef.current = false
-          setNotchFocusable(false).catch(() => {})
-          setPanelState('hover')
+          returnToSessionList(true, { keepActiveSession: true })
         } else if (store.panelState === 'hover') {
           detailModeRef.current = false
           setNotchFocusable(false).catch(() => {})
@@ -1145,32 +1210,31 @@ export function NotchPanel() {
         return
       }
 
-      const active = store.activeSessionId ? store.sessions[store.activeSessionId] : null
-
-      // Approve action
       const approveBinding = findShortcut('approve-action')
-      if (approveBinding && shortcutMatchesEvent(approveBinding.keys, e) && active?.phase === 'waiting_approval') {
-        e.preventDefault()
-        if (active.planContent || active.planTitle) {
-          respondPlan(active.id, 'acceptEdits')
-          useSessionStore.getState().clearPlan(active.id)
-        } else {
-          answerDisplayedPermission(active.id, active.pendingPermission, true)
-        }
-        return
-      }
-
-      // Reject action
       const rejectBinding = findShortcut('reject-action')
-      if (rejectBinding && shortcutMatchesEvent(rejectBinding.keys, e) && active?.phase === 'waiting_approval') {
-        e.preventDefault()
-        if (active.planContent || active.planTitle) {
-          respondPlan(active.id, 'manual')
-          useSessionStore.getState().clearPlan(active.id)
-        } else {
-          answerDisplayedPermission(active.id, active.pendingPermission, false)
+      const approve = approveBinding && shortcutMatchesEvent(approveBinding.keys, e)
+      const reject = rejectBinding && shortcutMatchesEvent(rejectBinding.keys, e)
+      if (approve || reject) {
+        const target = replyTarget(e)
+        const overlay = target?.overlay
+        const active = target?.session
+        if (overlay?.type === 'permission') {
+          e.preventDefault()
+          void answerDisplayedPermission(overlay.sessionId, overlay.data as PermissionRequest, Boolean(approve))
+        } else if (overlay?.type === 'plan') {
+          e.preventDefault()
+          void answerDisplayedPlan(overlay.sessionId, overlay.data as PlanIdentity, approve ? 'acceptEdits' : 'manual')
+        } else if (active?.phase === 'waiting_approval') {
+          e.preventDefault()
+          if (active.planContent || active.planTitle) {
+            void answerDisplayedPlan(active.id, active, approve ? 'acceptEdits' : 'manual')
+          } else {
+            void answerDisplayedPermission(active.id, active.pendingPermission, Boolean(approve))
+          }
         }
-        return
+        if (target) {
+          return
+        }
       }
 
       const nextBinding = findShortcut('next-session')
@@ -1206,21 +1270,24 @@ export function NotchPanel() {
       // Primary modifier + 1/2/3 selects an option.
       const num = parseInt(e.key, 10)
       if (primaryModifierPressed(e) && num >= 1 && num <= 3) {
-        const activeQuestion = active?.pendingQuestion
-        const options = active && !activeQuestion?.multiSelect ? activeQuestion?.options : undefined
-        if (active && options && options[num - 1]) {
+        const target = replyTarget(e)
+        const overlay = target?.overlay
+        const question = overlay?.type === 'question' ? overlay.data as QuestionIdentity : target?.session?.pendingQuestion
+        const sessionId = overlay?.sessionId ?? target?.session?.id
+        if (!question || question.multiSelect || (question.questions?.length ?? 0) > 1) return
+        const option = question.options?.[num - 1]
+        if (sessionId && option) {
           e.preventDefault()
-          respondQuestion(active.id, options[num - 1])
-          useSessionStore.getState().clearQuestion(active.id)
+          void answerDisplayedQuestion(sessionId, question, typeof option === 'string' ? option : option.label)
         }
       }
     }
 
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [escSilenceDuration, markActiveBlockingOverlayInline, setPanelState, setWakeSilencedUntil, shortcuts])
+  }, [activeOverlay, activeSession, escSilenceDuration, markActiveBlockingOverlayInline, returnToSessionList, setPanelState, setWakeSilencedUntil, shortcuts])
 
-  const handleSessionClick = (sessionId: string, options?: { forceDetail?: boolean }) => {
+  const handleSessionClick = (sessionId: string, options?: { forceDetail?: boolean; fromKeyboard?: boolean }) => {
     if (!clickToDetail && !options?.forceDetail) {
       setNotchFocusable(false).catch(() => {})
       jumpToTerminal(sessionId).catch((error) => console.warn('[notch] jumpToTerminal:', error))
@@ -1231,7 +1298,7 @@ export function NotchPanel() {
       pendingDetailOpenTimerRef.current = undefined
     }
     requestNativeIgnoreCursorEvents(false, { force: true })
-    setNotchFocusable(true).catch(() => {})
+    if (!options?.fromKeyboard || !document.hasFocus()) setNotchFocusable(true).catch(() => {})
     detailModeRef.current = true
     const now = Date.now()
     interactionLockUntilRef.current = now + 1200
@@ -1250,23 +1317,10 @@ export function NotchPanel() {
       pendingDetailOpenTimerRef.current = undefined
       detailModeRef.current = true
       nativeHoverInsideRef.current = true
+      setNavigationFocus(options?.fromKeyboard ? { view: 'detail', sessionId } : null)
       useSessionStore.getState().setActiveSession(sessionId)
       setPanelState('expanded')
     }, 0)
-
-    getChatHistoryTail(sessionId, { limit: 50 })
-      .then((slice) => {
-        if (slice.messages.length > 0) {
-          const messages = mapParsedMessages(slice.messages)
-          useSessionStore.getState().setChatHistory(sessionId, messages, {
-            hasMore: slice.hasMore,
-            firstMessageId: slice.firstMessageId ?? undefined,
-            totalCount: slice.totalCount,
-            transcriptPath: slice.transcriptPath ?? undefined,
-          })
-        }
-      })
-      .catch((e) => console.warn('[notch] getChatHistoryTail:', e))
   }
 
   const handleSubagentClick = (sessionId: string, subagent: SubagentInfo) => {
@@ -1277,6 +1331,7 @@ export function NotchPanel() {
   const handleCollapse = useCallback(() => {
     detailModeRef.current = false
     detailBackGuardUntilRef.current = 0
+    setNavigationFocus(null)
     if (pendingDetailOpenTimerRef.current) {
       clearTimeout(pendingDetailOpenTimerRef.current)
       pendingDetailOpenTimerRef.current = undefined
@@ -1344,6 +1399,10 @@ export function NotchPanel() {
     }
     const overlay = useSessionStore.getState().activeOverlay
     if (overlay) {
+      if (isTauri() && isWindowsPlatform() && isBlockingOverlay(overlay)) {
+        // The old footer can sit below the new list in the same Windows viewport.
+        previousBlockingHitboxRef.current = nativeHoverProbeRef.current
+      }
       useSessionStore.getState().dismissOverlay(overlay.id)
     }
     nativeHoverInsideRef.current = true
@@ -1688,7 +1747,7 @@ export function NotchPanel() {
     options?: { force?: boolean },
   ) {
     if (isWindowsPlatform() && (activeDragRef.current || pendingDragEndRef.current)) return
-    const key = nativeHostResizeKey(width, height, horizontalOffset, displayId)
+    const key = nativeHostResizeKey(width, height, horizontalOffset, displayId, displayRevisionRef.current)
     nativeHostResizeTargetRef.current = { key, width, height, horizontalOffset, displayId }
     if (!options?.force && lastNativeHostResizeKeyRef.current === key) {
       onComplete(hostAnchorOffsetXRef.current)
@@ -1786,7 +1845,7 @@ export function NotchPanel() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [hostTargetHitboxWidth, hostTargetHitboxHeight, hostUsesStableCanvas, effectiveHorizontalOffset, displayMonitor, finishPreparedOpen, islandAnimationScale, isDragging, preparingOpen, requestNativeHostResize, updateHostAnchorOffset])
+  }, [hostTargetHitboxWidth, hostTargetHitboxHeight, hostUsesStableCanvas, effectiveHorizontalOffset, displayMonitor, displayRevision, finishPreparedOpen, islandAnimationScale, isDragging, preparingOpen, requestNativeHostResize, updateHostAnchorOffset])
 
   useEffect(() => {
     if (!isTauri() || displayMonitor !== 'auto' || isDragging) return
@@ -1988,6 +2047,7 @@ export function NotchPanel() {
       } as CSSProperties}
     >
       <div
+        ref={hitboxRef}
         className="notch-hitbox"
         data-island-hidden={islandHidden ? 'true' : 'false'}
         onPointerEnter={() => handleMouseEnter('dom')}
@@ -2005,7 +2065,7 @@ export function NotchPanel() {
           animate={{
             ...(!windowsIsland && renderedGeometry),
             x: shellX,
-            opacity: layoutPreview ? 1 : displayChanging || islandHidden ? 0 : 1,
+            opacity: layoutPreview || !islandHidden ? 1 : 0,
           }}
           transition={panelTransition}
           onPointerDown={handlePointerDown}
@@ -2059,6 +2119,7 @@ export function NotchPanel() {
                   <IslandLayer
                     key={`alert-${activeOverlay.id}`}
                     className="notch-panel__alert-content"
+                    data-blocking-overlay-id={activeOverlay.id}
                     data-overlay-type={activeOverlay.type}
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
@@ -2130,6 +2191,8 @@ export function NotchPanel() {
                         jumpToTerminal(id).catch((error) => console.warn('[notch] jumpToTerminal:', error))
                       }}
                       focusFilteredEmpty={focusFilteredEmpty}
+                      restoreFocusTo={navigationFocus?.view === 'list' ? navigationFocus.sessionId : undefined}
+                      onFocusRestored={clearNavigationFocus}
                     />
                   </IslandLayer>
                 )}
@@ -2145,17 +2208,13 @@ export function NotchPanel() {
                     transition={scaledContentTransition}
                   >
                     <ChatView
+                      focusBack={navigationFocus?.view === 'detail' && navigationFocus.sessionId === activeSession?.id}
+                      onFocusRestored={clearNavigationFocus}
                       initialSubagentId={pendingSubagentOpen?.sessionId === useSessionStore.getState().activeSessionId ? pendingSubagentOpen.agentId : undefined}
                       onInitialSubagentHandled={() => setPendingSubagentOpen(null)}
                       onInputDraftStateChange={setHasInputDraft}
-                      onBack={() => {
-                      if (Date.now() < detailBackGuardUntilRef.current) return
-                      detailModeRef.current = false
-                      detailBackGuardUntilRef.current = 0
-                      setPendingSubagentOpen(null)
-                      useSessionStore.getState().setActiveSession(null)
-                      setPanelState('hover')
-                    }} />
+                      onBack={returnToSessionList}
+                    />
                   </IslandLayer>
                 )}
               </AnimatePresence>
