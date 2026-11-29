@@ -119,6 +119,11 @@ public static class AgentBroSmokeInput {
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr window);
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    public static bool IsTopmost(IntPtr window) { return (GetWindowLong(window, -20) & 0x00000008) != 0; }
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
 
@@ -359,14 +364,16 @@ function Find-IslandSessionOpener([Windows.Automation.AutomationElement]$Group) 
     Find-IslandButton $Group { param($Name) $Name -eq $title }
 }
 
-function Close-StartupSettings {
-    $settings = Wait-IslandValue 'the first-run Settings window' {
-        foreach ($window in Get-IslandWindows) {
-            if (Find-IslandButton $window { param($Name) $Name -eq 'Start AgentBro' }) {
-                return $window
-            }
+function Find-FirstRunSettings {
+    foreach ($window in Get-IslandWindows) {
+        if (Find-IslandButton $window { param($Name) $Name -eq 'Start AgentBro' }) {
+            return $window
         }
     }
+}
+
+function Close-StartupSettings {
+    $settings = Wait-IslandValue 'the first-run Settings window' { Find-FirstRunSettings }
     $handle = $settings.Current.NativeWindowHandle
     $close = $settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
     $close.Close()
@@ -374,6 +381,29 @@ function Close-StartupSettings {
         -not (Get-IslandWindows | Where-Object { $_.Current.NativeWindowHandle -eq $handle })
     }
     Write-Output 'Closed the first-run Settings window before exercising the Island.'
+}
+
+function Restore-FirstRunSettings([Windows.Automation.AutomationElement]$Settings) {
+    $handle = [IntPtr]$Settings.Current.NativeWindowHandle
+    $pattern = $Settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+    $pattern.SetWindowVisualState([Windows.Automation.WindowVisualState]::Normal)
+    $null = Wait-IslandValue 'the restored first-run Settings window' {
+        [AgentBroSmokeInput]::IsWindowVisible($handle) -and -not [AgentBroSmokeInput]::IsIconic($handle)
+    }
+    if ([AgentBroSmokeInput]::GetForegroundWindow() -ne $handle) {
+        $bounds = $Settings.Current.BoundingRectangle
+        $scale = [AgentBroSmokeInput]::GetDpiForWindow($handle) / 96.0
+        $x = [int]($bounds.Left + 65 * $scale)
+        $y = [int]($bounds.Top + 15 * $scale)
+        if ([AgentBroSmokeInput]::WindowAtPoint($x, $y) -ne $handle -or
+            -not [AgentBroSmokeInput]::SetCursorPos($x, $y)) {
+            throw 'Could not reach the first-run Settings title bar'
+        }
+        [AgentBroSmokeInput]::Click()
+    }
+    $null = Wait-IslandValue 'first-run Settings in front of the Island' {
+        [AgentBroSmokeInput]::GetForegroundWindow() -eq $handle -and [AgentBroSmokeInput]::IsTopmost($handle)
+    }
 }
 
 function Find-ReopenedSettings {
@@ -1387,11 +1417,24 @@ $originalCursor = [AgentBroSmokeInput+Point]::new()
 $cursorSaved = [AgentBroSmokeInput]::GetCursorPos([ref]$originalCursor)
 $island = $null
 $islandWindow = $null
+$firstRunSettings = $null
 try {
     if ($VerifyStartupReopen) {
         Test-InstalledSettingsRelaunch
     } elseif ($CloseStartupSettings) {
         Close-StartupSettings
+    } else {
+        $configPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'agentbro\config.json'
+        if (-not (Test-Path -LiteralPath $configPath) -or
+            -not (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json).analyticsConsentPromptCompleted) {
+            $firstRunSettings = Wait-IslandValue 'the first-run Settings window' { Find-FirstRunSettings }
+            $handle = [IntPtr]$firstRunSettings.Current.NativeWindowHandle
+            $pattern = $firstRunSettings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+            $pattern.SetWindowVisualState([Windows.Automation.WindowVisualState]::Minimized)
+            $null = Wait-IslandValue 'first-run Settings minimized and no longer topmost' {
+                [AgentBroSmokeInput]::IsIconic($handle) -and -not [AgentBroSmokeInput]::IsTopmost($handle)
+            }
+        }
     }
     $islandWindow = Wait-IslandValue 'the visible native Island region' { Find-VisibleIsland }
     if ($VerifyDisplayChange) {
@@ -1448,6 +1491,22 @@ try {
             (Find-IslandButton $island { param($Name) $Name -eq 'Back to sessions' })
     }
     Write-Output 'Windows Island rendered the Claude Code activity and opened its session with native mouse input.'
+    if ($firstRunSettings) {
+        . (Join-Path $PSScriptRoot 'test-windows-pack-manifest.ps1')
+        Restore-FirstRunSettings $firstRunSettings
+        Complete-InstalledFirstRun $firstRunSettings -Keyboard
+        $null = Wait-IslandValue 'the original session detail in front of normal Settings' {
+            $back = Find-IslandButton $island { param($Name) $Name -eq 'Back to sessions' }
+            if ($back -and (Test-IslandVisibleText $island $ProjectName)) {
+                $bounds = $back.Current.BoundingRectangle
+                if (-not $bounds.IsEmpty) {
+                    [AgentBroSmokeInput]::WindowAtPoint([int]($bounds.Left + $bounds.Width / 2),
+                        [int]($bounds.Top + $bounds.Height / 2)) -eq $islandWindow.Handle
+                }
+            }
+        }
+        Write-Output 'The original Island session returned in front of Settings after completing first-run setup.'
+    }
     $attemptCount = if ($TracePermissionUi) { 6 } else { 1 }
     foreach ($attempt in 1..$attemptCount) {
         Write-Output "Windows approval attempt $attempt of $attemptCount."

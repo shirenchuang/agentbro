@@ -8,7 +8,7 @@ interface ModalDialogProps {
   overlayClassName: string
   busy?: boolean
   initialFocusRef?: RefObject<HTMLElement | null>
-  onCancel: () => void
+  onCancel?: () => void
 }
 
 export function ModalDialog({ children, titleId, overlayClassName, busy, initialFocusRef, onCancel }: ModalDialogProps) {
@@ -29,9 +29,10 @@ export function ModalDialog({ children, titleId, overlayClassName, busy, initial
       ref={dialogRef}
       className={`sm2__modal-overlay ${overlayClassName}`}
       aria-labelledby={titleId}
+      aria-busy={busy}
       onClick={(event) => {
         event.stopPropagation()
-        if (event.target === event.currentTarget && !busy) onCancel()
+        if (event.target === event.currentTarget && !busy) onCancel?.()
       }}
       onKeyDown={(event) => {
         if (event.key === 'Escape') event.stopPropagation()
@@ -39,7 +40,7 @@ export function ModalDialog({ children, titleId, overlayClassName, busy, initial
       onCancel={(event) => {
         event.preventDefault()
         event.stopPropagation()
-        if (!busy) onCancel()
+        if (!busy) onCancel?.()
       }}
     >
       {children}

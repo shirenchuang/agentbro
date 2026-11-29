@@ -133,6 +133,8 @@ describe('settings island menu', () => {
     })
     render(<SettingsApp onClose={vi.fn()} />)
 
+    expect(screen.getByRole('dialog', { name: 'settings.welcomeTitle' })).toHaveAttribute('open')
+    expect(screen.getByRole('radio', { name: /settings.surfaceIsland/ })).toHaveFocus()
     fireEvent.click(screen.getByRole('radio', { name: /settings.surfacePet/ }))
     fireEvent.click(screen.getByRole('button', { name: 'settings.welcomeContinue' }))
 

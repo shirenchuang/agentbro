@@ -5306,6 +5306,8 @@ pub async fn complete_first_run_setup(
     else {
         return Ok(state.config_store.get());
     };
+    #[cfg(target_os = "windows")]
+    crate::set_windows_first_run_settings_topmost(&app, false);
     if let Err(error) = sync_island_surface_options(
         app,
         &config,
