@@ -46,14 +46,16 @@ static BOOL CALLBACK print_app_window(HWND window, LPARAM context) {
     return TRUE;
 }
 
-static void print_startup_windows(DWORD process_id) {
+static bool print_startup_windows(DWORD process_id) {
     WindowSnapshot snapshot{process_id, 0};
-    if (!EnumWindows(print_app_window, reinterpret_cast<LPARAM>(&snapshot))) {
+    const bool enumerated = EnumWindows(print_app_window, reinterpret_cast<LPARAM>(&snapshot)) != FALSE;
+    if (!enumerated) {
         std::printf("Could not enumerate desktop windows: %lu\n", GetLastError());
     } else {
         std::printf("Sampled %u AgentBro top-level windows (including hidden windows)\n", snapshot.roots);
     }
     std::fflush(stdout);
+    return enumerated;
 }
 
 static void print_frame(HANDLE process, DWORD64 address) {
@@ -139,8 +141,8 @@ int wmain(int argc, wchar_t** argv) {
     const DWORD process_id = std::wcstoul(argv[1], &rest, 10);
     if (process_id == 0 || *rest != L'\0') return 2;
 
-    print_startup_windows(process_id);
-    if (std::wcscmp(argv[2], L"--windows-only") == 0) return 0;
+    const bool enumerated = print_startup_windows(process_id);
+    if (std::wcscmp(argv[2], L"--windows-only") == 0) return enumerated ? 0 : 3;
     HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, process_id);
     if (!process) {
         std::fprintf(stderr, "OpenProcess failed: %lu\n", GetLastError());

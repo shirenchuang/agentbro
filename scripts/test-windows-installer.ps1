@@ -504,11 +504,14 @@ if ($VerifyStartupFailure) {
 }
 
 if ($VerifyDrag) { $env:AGENTBRO_TRACE_ISLAND_DRAG = '1' }
-function Wait-AppCondition([string]$Description, [scriptblock]$Condition) {
+function Wait-AppCondition([string]$Description, [scriptblock]$Condition, [switch]$SampleStartupWindows) {
     $deadline = (Get-Date).AddSeconds(45)
     do {
         if ($app.HasExited) {
             throw "AgentBro exited with code $($app.ExitCode) while waiting for $Description"
+        }
+        if ($SampleStartupWindows -and $startupSampler) {
+            Write-StartupWindowSnapshot $Description
         }
         if (& $Condition) {
             return
@@ -538,6 +541,17 @@ function Build-LocalStartupSampler {
     }
 
     Join-Path $stage 'windows-startup-stacks.exe'
+}
+
+function Write-StartupWindowSnapshot([string]$Description) {
+    $tree = (& $startupSampler $app.Id '--windows-only' | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'The native startup window snapshot failed' }
+    if ($tree -ne $startupWindowTrace.Latest -or $Description -ne $startupWindowTrace.Stage) {
+        Write-Host "Startup window snapshot while waiting for $Description at $([DateTimeOffset]::UtcNow.ToString('O')):"
+        Write-Host $tree
+        $startupWindowTrace.Latest = $tree
+        $startupWindowTrace.Stage = $Description
+    }
 }
 
 function Write-LocalStartupStacks {
@@ -738,30 +752,18 @@ $startupSampler = if ($VerifyStartupStackSampler) {
 }
 $app = Start-Process -FilePath $appPath -WorkingDirectory $installDir -PassThru `
     -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-$startupWindowTrace = @{ Latest = $null }
+$startupWindowTrace = @{ Latest = $null; Stage = $null }
 $hookReady = $false
 $desktopReady = $false
 try {
     Wait-AppCondition 'the installed app to listen on its Hook port' {
-        if ($startupSampler) {
-            $tree = (& $startupSampler $app.Id '--windows-only' | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0) { throw 'The native startup window snapshot failed' }
-            if ($tree -ne $startupWindowTrace.Latest) {
-                Write-Host "Startup window snapshot at $([DateTimeOffset]::UtcNow.ToString('O')):"
-                Write-Host $tree
-                $startupWindowTrace.Latest = $tree
-            }
-        }
         Get-NetTCPConnection -LocalPort $port -State Listen -OwningProcess $app.Id -ErrorAction SilentlyContinue
-    }
+    } -SampleStartupWindows
     $hookReady = $true
-    if ($VerifyStartupLock) {
-        Test-DuplicateStartup 'active-primary'
-    }
     if ($VerifyStartupOrder) {
         Wait-AppCondition 'the installed Windows desktop setup to finish' {
             Select-String -LiteralPath $stdoutPath -SimpleMatch 'Startup: Windows desktop setup complete' -Quiet
-        }
+        } -SampleStartupWindows
         $desktopReady = $true
         $listener = Select-String -LiteralPath $stdoutPath -SimpleMatch "Listening on TCP: 127.0.0.1:$port" |
             Select-Object -First 1
@@ -771,6 +773,9 @@ try {
             throw 'The Hook listener did not start before Windows created the Island WebView.'
         }
         Write-Output 'The Hook listener opened before the Island WebView, and desktop setup completed.'
+    }
+    if ($VerifyStartupLock) {
+        Test-DuplicateStartup 'active-primary'
     }
     if ($VerifyStartupStackSampler) {
         Write-StartupStacks
