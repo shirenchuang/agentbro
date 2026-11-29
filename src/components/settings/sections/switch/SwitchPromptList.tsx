@@ -1,18 +1,23 @@
 import { useEffect, useState } from 'react'
 import { useSwitchStore } from '../../../../stores/switchStore'
 import { SwitchPromptEditor } from './SwitchPromptEditor'
-import type { SwitchPrompt } from '../../../../services/switchApi'
+import type { SwitchAppType, SwitchPrompt } from '../../../../services/switchApi'
 
 export function SwitchPromptList() {
-  const { prompts, activeAppType, error, loadPrompts, deletePrompt, togglePrompt, applyPrompts, clearError } = useSwitchStore()
+  const appType = useSwitchStore((state) => state.activeAppType)
+  return <PromptListForApp key={appType} appType={appType} />
+}
+
+function PromptListForApp({ appType }: { appType: SwitchAppType }) {
+  const { prompts, promptsLoading, error, loadPrompts, deletePrompt, togglePrompt, applyPrompts, clearError } = useSwitchStore()
   const [editingPrompt, setEditingPrompt] = useState<SwitchPrompt | null>(null)
   const [showEditor, setShowEditor] = useState(false)
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<SwitchPrompt | null>(null)
   const [applying, setApplying] = useState(false)
 
   useEffect(() => {
-    loadPrompts()
-  }, [activeAppType, loadPrompts])
+    void loadPrompts(appType)
+  }, [appType, loadPrompts])
 
   useEffect(() => {
     if (error) {
@@ -37,20 +42,25 @@ export function SwitchPromptList() {
   }
 
   const confirmDelete = () => {
-    if (confirmDeleteId) {
-      deletePrompt(confirmDeleteId)
-      setConfirmDeleteId(null)
+    if (pendingDelete) {
+      void deletePrompt(pendingDelete.app_type, pendingDelete.id)
+      setPendingDelete(null)
     }
   }
 
   const handleApply = async () => {
     setApplying(true)
-    await applyPrompts()
+    await applyPrompts(appType)
     setApplying(false)
   }
 
   if (showEditor) {
-    return <SwitchPromptEditor prompt={editingPrompt} onClose={handleEditorClose} />
+    return (
+      <>
+        {error && <div className="switch-error">{error}</div>}
+        <SwitchPromptEditor prompt={editingPrompt} onClose={handleEditorClose} />
+      </>
+    )
   }
 
   return (
@@ -74,7 +84,9 @@ export function SwitchPromptList() {
         </div>
       </div>
 
-      {prompts.length === 0 && (
+      {promptsLoading && <div className="switch-loading">加载中...</div>}
+
+      {!promptsLoading && prompts.length === 0 && (
         <div className="switch-empty">
           <span>当前未配置任何 Prompt</span>
           <button type="button" className="switch-btn switch-btn--primary" onClick={handleNew}>
@@ -92,7 +104,7 @@ export function SwitchPromptList() {
                   <input
                     type="checkbox"
                     checked={p.enabled}
-                    onChange={() => togglePrompt(p.id)}
+                    onChange={() => togglePrompt(p.app_type, p.id)}
                   />
                 </label>
                 <div>
@@ -104,7 +116,7 @@ export function SwitchPromptList() {
                 <button type="button" className="switch-btn switch-btn--small" onClick={() => handleEdit(p)}>
                   编辑
                 </button>
-                <button type="button" className="switch-btn switch-btn--small switch-btn--danger" onClick={() => setConfirmDeleteId(p.id)}>
+                <button type="button" className="switch-btn switch-btn--small switch-btn--danger" onClick={() => setPendingDelete(p)}>
                   删除
                 </button>
               </div>
@@ -116,12 +128,12 @@ export function SwitchPromptList() {
         ))}
       </div>
 
-      {confirmDeleteId && (
+      {pendingDelete && (
         <div className="switch-confirm-overlay">
           <div className="switch-confirm-dialog">
             <p>确定删除该 Prompt？此操作不可撤销。</p>
             <div className="switch-confirm-dialog__actions">
-              <button type="button" className="switch-btn" onClick={() => setConfirmDeleteId(null)}>取消</button>
+              <button type="button" className="switch-btn" onClick={() => setPendingDelete(null)}>取消</button>
               <button type="button" className="switch-btn switch-btn--danger" onClick={confirmDelete}>删除</button>
             </div>
           </div>

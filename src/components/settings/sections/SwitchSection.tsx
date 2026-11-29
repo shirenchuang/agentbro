@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { SettingSection } from '../SettingSection'
+import { useSwitchStore } from '../../../stores/switchStore'
 import { SwitchAppTabs } from './switch/SwitchAppTabs'
 import { SwitchProviderList } from './switch/SwitchProviderList'
 import { SwitchImportPanel } from './switch/SwitchImportPanel'
@@ -15,6 +16,7 @@ const NAV_ITEMS: { id: SwitchView; label: string }[] = [
 ]
 
 export function SwitchSection() {
+  const appType = useSwitchStore((state) => state.activeAppType)
   const [view, setView] = useState<SwitchView>('providers')
 
   return (
@@ -39,14 +41,14 @@ export function SwitchSection() {
         {view === 'providers' && (
           <>
             <SwitchAppTabs />
-            <SwitchProviderList />
+            <SwitchProviderList key={appType} appType={appType} />
           </>
         )}
 
         {view === 'health' && (
           <>
             <SwitchAppTabs />
-            <SwitchHealthPanel />
+            <SwitchHealthPanel key={appType} appType={appType} />
           </>
         )}
 

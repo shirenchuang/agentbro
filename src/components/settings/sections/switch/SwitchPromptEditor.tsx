@@ -9,6 +9,7 @@ interface Props {
 
 export function SwitchPromptEditor({ prompt, onClose }: Props) {
   const { activeAppType, createPrompt, updatePrompt } = useSwitchStore()
+  const [appType] = useState(prompt?.app_type ?? activeAppType)
   const isNew = !prompt
 
   const [name, setName] = useState(prompt?.name ?? '')
@@ -22,7 +23,7 @@ export function SwitchPromptEditor({ prompt, onClose }: Props) {
     setSaving(true)
     const data: SwitchPrompt = {
       id: prompt?.id ?? crypto.randomUUID(),
-      app_type: activeAppType,
+      app_type: appType,
       name: name.trim(),
       content: content,
       description: description || null,
@@ -33,12 +34,8 @@ export function SwitchPromptEditor({ prompt, onClose }: Props) {
     }
 
     try {
-      if (isNew) {
-        await createPrompt(data)
-      } else {
-        await updatePrompt(data)
-      }
-      onClose()
+      const saved = await (isNew ? createPrompt(data) : updatePrompt(data))
+      if (saved) onClose()
     } finally {
       setSaving(false)
     }

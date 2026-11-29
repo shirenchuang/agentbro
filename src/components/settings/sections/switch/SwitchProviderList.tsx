@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSwitchStore } from '../../../../stores/switchStore'
 import { SwitchProviderEditor } from './SwitchProviderEditor'
 import { switchApi } from '../../../../services/switchApi'
-import type { SwitchProvider } from '../../../../services/switchApi'
+import type { SwitchAppType, SwitchProvider } from '../../../../services/switchApi'
 
 const AVATAR_COLORS = ['#007AFF', '#5856D6', '#FF9500', '#34C759', '#FF3B30', '#AF52DE', '#FF2D55', '#5AC8FA']
 
@@ -30,16 +30,20 @@ function getProviderUrl(p: SwitchProvider): string | null {
   return null
 }
 
-export function SwitchProviderList() {
-  const { providers, loading, error, loadProviders, setCurrent, deleteProvider, duplicateProvider, activeAppType, clearError } = useSwitchStore()
+export function SwitchProviderList({ appType }: { appType: SwitchAppType }) {
+  const { providers, loading, error, loadProviders, setCurrent, deleteProvider, duplicateProvider, clearError } = useSwitchStore()
   const [editingProvider, setEditingProvider] = useState<SwitchProvider | null>(null)
   const [showEditor, setShowEditor] = useState(false)
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<SwitchProvider | null>(null)
   const [testingId, setTestingId] = useState<string | null>(null)
 
+  const lifetime = useRef<AbortController | null>(null)
   useEffect(() => {
-    loadProviders()
-  }, [activeAppType, loadProviders])
+    const controller = new AbortController()
+    lifetime.current = controller
+    void loadProviders(appType)
+    return () => controller.abort()
+  }, [appType, loadProviders])
 
   useEffect(() => {
     if (error) {
@@ -64,29 +68,35 @@ export function SwitchProviderList() {
   }
 
   const confirmDelete = () => {
-    if (confirmDeleteId) {
-      deleteProvider(confirmDeleteId)
-      setConfirmDeleteId(null)
+    if (pendingDelete) {
+      void deleteProvider(pendingDelete.app_type, pendingDelete.id)
+      setPendingDelete(null)
     }
   }
 
-  const handleSpeedTest = async (id: string) => {
-    setTestingId(id)
+  const handleSpeedTest = async (provider: SwitchProvider) => {
+    const signal = lifetime.current?.signal
+    const stillVisible = () => !signal?.aborted && useSwitchStore.getState().activeAppType === provider.app_type
+    setTestingId(provider.id)
     try {
-      const result = await switchApi.speedTest(activeAppType, id)
-      if (result.success) {
-        alert(`测速成功: ${result.latency_ms}ms`)
-      } else {
-        alert(`测速失败: ${result.error || '未知错误'}`)
+      const result = await switchApi.speedTest(provider.app_type, provider.id)
+      if (stillVisible()) {
+        alert(result.success ? `测速成功: ${result.latency_ms}ms` : `测速失败: ${result.error || '未知错误'}`)
       }
     } catch (e) {
-      alert(`测速出错: ${e}`)
+      if (stillVisible()) alert(`测速出错: ${e}`)
+    } finally {
+      if (stillVisible()) setTestingId(null)
     }
-    setTestingId(null)
   }
 
   if (showEditor) {
-    return <SwitchProviderEditor provider={editingProvider} onClose={handleEditorClose} />
+    return (
+      <>
+        {error && <div className="switch-error">{error}</div>}
+        <SwitchProviderEditor provider={editingProvider} onClose={handleEditorClose} />
+      </>
+    )
   }
 
   return (
@@ -154,7 +164,7 @@ export function SwitchProviderList() {
                     type="button"
                     className="switch-icon-btn switch-icon-btn--enable"
                     title="启用"
-                    onClick={() => setCurrent(p.id)}
+                    onClick={() => setCurrent(p.app_type, p.id)}
                   >
                     <span>▶</span>
                   </button>
@@ -171,7 +181,7 @@ export function SwitchProviderList() {
                   type="button"
                   className="switch-icon-btn"
                   title="复制"
-                  onClick={() => duplicateProvider(p.id)}
+                  onClick={() => duplicateProvider(p.app_type, p.id)}
                 >
                   <span>📋</span>
                 </button>
@@ -180,7 +190,7 @@ export function SwitchProviderList() {
                   className="switch-icon-btn"
                   title="测速"
                   disabled={testingId === p.id}
-                  onClick={() => handleSpeedTest(p.id)}
+                  onClick={() => handleSpeedTest(p)}
                 >
                   <span>{testingId === p.id ? '⏳' : '🔬'}</span>
                 </button>
@@ -188,7 +198,7 @@ export function SwitchProviderList() {
                   type="button"
                   className="switch-icon-btn switch-icon-btn--danger"
                   title="删除"
-                  onClick={() => setConfirmDeleteId(p.id)}
+                  onClick={() => setPendingDelete(p)}
                 >
                   <span>🗑</span>
                 </button>
@@ -198,12 +208,12 @@ export function SwitchProviderList() {
         })}
       </div>
 
-      {confirmDeleteId && (
+      {pendingDelete && (
         <div className="switch-confirm-overlay">
           <div className="switch-confirm-dialog">
             <p>确定删除该供应商？此操作不可撤销。</p>
             <div className="switch-confirm-dialog__actions">
-              <button type="button" className="switch-btn" onClick={() => setConfirmDeleteId(null)}>
+              <button type="button" className="switch-btn" onClick={() => setPendingDelete(null)}>
                 取消
               </button>
               <button type="button" className="switch-btn switch-btn--danger" onClick={confirmDelete}>
