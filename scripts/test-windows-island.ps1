@@ -1495,6 +1495,17 @@ try {
         . (Join-Path $PSScriptRoot 'test-windows-pack-manifest.ps1')
         Restore-FirstRunSettings $firstRunSettings
         Complete-InstalledFirstRun $firstRunSettings -Keyboard
+        Move-ToIslandHoverPoint $islandWindow.Handle $island
+        $recovered = Wait-IslandValue 'the original session in the Island after first-run setup' {
+            if (Test-IslandVisibleText $island $ProjectName) {
+                $back = Find-IslandButton $island { param($Name) $Name -eq 'Back to sessions' }
+                if ($back) { return $back }
+            }
+            & $findSession
+        }
+        if ($recovered.Current.Name -ne 'Back to sessions') {
+            Click-IslandElement $recovered 'the original Island session after first-run setup' -CenterAfterLayout
+        }
         $null = Wait-IslandValue 'the original session detail in front of normal Settings' {
             $back = Find-IslandButton $island { param($Name) $Name -eq 'Back to sessions' }
             if ($back -and (Test-IslandVisibleText $island $ProjectName)) {
