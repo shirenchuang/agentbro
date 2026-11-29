@@ -136,6 +136,15 @@ async fn notify_expand(state: tauri::State<'_, commands::AppState>) -> Result<()
 async fn set_notch_focusable(app: tauri::AppHandle, focusable: bool) -> Result<(), String> {
     let handle = app.clone();
     app.run_on_main_thread(move || {
+        #[cfg(target_os = "windows")]
+        if focusable
+            && handle
+                .get_webview_window("settings")
+                .is_some_and(|settings| settings.is_focused().unwrap_or(false))
+            && windows_first_run_pending(&handle)
+        {
+            return;
+        }
         if let Some(window) = handle.get_webview_window("notch") {
             #[cfg(target_os = "macos")]
             {
@@ -2680,16 +2689,19 @@ fn show_settings_window_on_main_thread(
 #[cfg(target_os = "windows")]
 fn set_windows_first_run_settings_topmost(app: &tauri::AppHandle, focused: bool) {
     if let Some(settings) = app.get_webview_window("settings") {
-        let topmost = focused
-            && !app
-                .state::<AppState>()
-                .config_store
-                .get()
-                .analytics_consent_prompt_completed;
+        let topmost = focused && windows_first_run_pending(app);
         if let Err(error) = settings.set_always_on_top(topmost) {
             log::warn!("Could not update first-run Settings window order: {error}");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_first_run_pending(app: &tauri::AppHandle) -> bool {
+    !app.state::<AppState>()
+        .config_store
+        .get()
+        .analytics_consent_prompt_completed
 }
 
 #[cfg(target_os = "windows")]
