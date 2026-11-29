@@ -1934,6 +1934,130 @@ os.replace = _agentbro_fail_link_activation
     }
 
     #[test]
+    fn remote_pack_replacement_keeps_applied_agents_and_reports_each_sync() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("isolated remote home");
+        let home = fixture.path();
+        let center = home.join(".agentbro/skills");
+        for skill in ["old", "replacement", "additional"] {
+            write_remote_skill(&center.join(skill), skill, "center\n");
+        }
+        let upsert = |members: &[&str], name: &str| {
+            run_script(
+                home,
+                "execute_upsert_skill_pack",
+                serde_json::json!({"pack":{"id":"team","name":name,"skillIds":members},"deferSync":true}),
+            )
+        };
+        let query = || {
+            run_script(
+                home,
+                "get_skill_pack_detail",
+                serde_json::json!({"packId":"team"}),
+            )
+        };
+        let agent_status = |detail: &Value, id: &str| {
+            detail["appliedAgents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["agentId"] == id)
+                .unwrap_or_else(|| panic!("Missing applied Agent {id}: {detail}"))
+                .clone()
+        };
+        upsert(&["old"], "Team");
+        let args = serde_json::json!({"packId":"team","targetAgents":["codex","claude-code"],"requestedMode":"copy"});
+        run_script(home, "execute_apply_skill_pack", args);
+        let state_path = home.join(".agentbro/skill-manager-remote.json");
+        let mut state: Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        state["packs"]["team"]["appliedAgents"] = serde_json::json!(["claude-code"]);
+        state["packs"]["team"]["agentSyncs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("claude-code");
+        state["packTargetClaims"]["team"]
+            .as_object_mut()
+            .unwrap()
+            .remove("claude-code::old");
+        std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let codex = home.join(".codex/skills");
+        let old = codex.join("old/SKILL.md");
+        let replacement = codex.join("replacement");
+        write_remote_skill(&replacement, "replacement", "local\n");
+
+        let pending = upsert(&["replacement"], "Team");
+        assert_eq!(pending["pendingSyncCount"], 2);
+        assert_eq!(agent_status(&pending, "codex")["syncedRevision"], 1);
+        assert_eq!(agent_status(&pending, "claude-code")["memberCount"], 0);
+        assert!(old.is_file());
+        let pending = upsert(&["replacement", "additional"], "Team");
+        assert_eq!(pending["revision"], 3);
+        assert_eq!(agent_status(&pending, "codex")["syncedRevision"], 1);
+
+        let result = run_script(
+            home,
+            "execute_sync_skill_pack_to_agents",
+            serde_json::json!({"packId":"team"}),
+        );
+        assert_eq!(result["status"], "partial");
+        let detail = query();
+        assert_eq!(detail["failedSyncCount"], 1);
+        assert_eq!(agent_status(&detail, "codex")["syncStatus"], "failed");
+        assert_eq!(agent_status(&detail, "codex")["syncedRevision"], 1);
+        assert!(agent_status(&detail, "codex")["syncError"].is_string());
+        assert_eq!(agent_status(&detail, "claude-code")["syncedRevision"], 3);
+        assert!(old.is_file());
+
+        let resolve = |decision| {
+            let mut args = serde_json::json!({"packId":"team","targetAgents":["codex"],"requestedMode":"copy"});
+            args["reviewedPreview"] = run_script(home, "preview_apply_skill_pack", args.clone());
+            args["blockerDecisions"] = serde_json::json!([
+                {"skillId":"replacement","agentId":"codex","action":decision}
+            ]);
+            run_script(home, "execute_apply_skill_pack", args);
+        };
+        resolve("skip");
+        assert_eq!(agent_status(&query(), "codex")["syncStatus"], "pending");
+        assert_eq!(agent_status(&query(), "codex")["syncedRevision"], 1);
+        assert!(std::fs::read_to_string(replacement.join("SKILL.md"))
+            .unwrap()
+            .ends_with("local\n"));
+
+        resolve("overwrite");
+        assert!(std::fs::read_to_string(replacement.join("SKILL.md"))
+            .unwrap()
+            .ends_with("center\n"));
+        assert!(old.is_file());
+        let details = run_script(
+            home,
+            "get_agent_detail_v2",
+            serde_json::json!({"agentId":"codex"}),
+        );
+        let previous = details["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["skillId"] == "old")
+            .unwrap();
+        assert_eq!(previous["claims"][0]["claimType"], "direct");
+        let renamed = upsert(&["replacement", "additional"], "Team renamed");
+        assert_eq!(renamed["revision"], 3);
+        assert_eq!(renamed["syncStatus"], "synced");
+        assert_eq!(agent_status(&renamed, "codex")["syncedRevision"], 3);
+
+        let updated = run_script(
+            home,
+            "execute_upsert_skill_pack",
+            serde_json::json!({"pack":{"id":"team","skillIds":["replacement","additional","old"]}}),
+        );
+        assert_eq!(updated["revision"], 4);
+        assert_eq!(updated["pendingSyncCount"], 0);
+        assert_eq!(agent_status(&updated, "codex")["syncedRevision"], 4);
+        assert_eq!(agent_status(&updated, "claude-code")["syncedRevision"], 4);
+    }
+
+    #[test]
     fn remote_direct_pack_move_and_revoke_keep_unrelated_targets_and_claims() {
         let home = std::env::temp_dir().join(format!(
             "agentbro-remote-direct-pack-move-{}",
