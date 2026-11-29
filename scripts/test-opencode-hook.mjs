@@ -58,8 +58,16 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
     sockets.add(socket)
     socket.on('error', () => {})
     socket.once('close', () => sockets.delete(socket))
-    const lines = createInterface({ input: socket })
-    lines.once('line', (line) => observed.push({ payload: JSON.parse(line), socket }))
+    socket.setEncoding('utf8')
+    let message = ''
+    function readHook(data) {
+      message += data
+      const end = message.indexOf('\n')
+      if (end < 0) return
+      socket.off('data', readHook)
+      observed.push({ payload: JSON.parse(message.slice(0, end)), socket })
+    }
+    socket.on('data', readHook)
   })
   let releaseProvider
   let paused
