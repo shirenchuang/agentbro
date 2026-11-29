@@ -28,12 +28,14 @@ import './HoverList.css'
 
 interface HoverListProps {
   sessions: SessionState[]
-  onSessionClick: (sessionId: string) => void
+  onSessionClick: (sessionId: string, options?: { fromKeyboard: boolean }) => void
   onSubagentClick?: (sessionId: string, subagent: SubagentInfo) => void
   onJumpToTerminal?: (sessionId: string) => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
   focusFilteredEmpty?: boolean
   hideBrandFooter?: boolean
+  restoreFocusTo?: string | null
+  onFocusRestored?: () => void
 }
 
 type InlinePermissionRequest = Omit<PermissionRequest, 'toolInput'> & { toolInput?: unknown }
@@ -1170,7 +1172,7 @@ function SessionCard({
   activeOverlay,
 }: {
   session: SessionState
-  onSessionClick: (id: string) => void
+  onSessionClick: HoverListProps['onSessionClick']
   onSubagentClick?: (sessionId: string, subagent: SubagentInfo) => void
   onJumpToTerminal?: (id: string) => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
@@ -1233,6 +1235,12 @@ function SessionCard({
   const handleCardAction = (event: MouseEvent<HTMLDivElement>) => {
     if (!shouldIgnoreOpen(event.target)) runIslandAction(event, handleOpen)
   }
+  const handleTitleAction = (event: MouseEvent<HTMLButtonElement>) => {
+    runIslandAction(event, () => {
+      if (event.type === 'click') onSessionClick(session.id, { fromKeyboard: true })
+      else handleOpen()
+    })
+  }
   const handleJump = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault()
     event.stopPropagation()
@@ -1280,7 +1288,9 @@ function SessionCard({
                 id={titleId}
                 type="button"
                 className="hover-list__session-title"
-                {...islandActionProps(handleOpen)}
+                data-session-title-id={session.id}
+                onMouseDown={handleTitleAction}
+                onClick={handleTitleAction}
               >
                 {title}
               </button>
@@ -1461,6 +1471,8 @@ export function HoverList({
   onInputDraftStateChange,
   focusFilteredEmpty = false,
   hideBrandFooter = false,
+  restoreFocusTo,
+  onFocusRestored,
 }: HoverListProps) {
   const { t } = useTranslation()
   const isPresent = useIsPresent()
@@ -1475,6 +1487,7 @@ export function HoverList({
   const animDuration = (HOVER_SPEED_MS[hoverSpeed] ?? 0.2) * islandAnimationScale
 
   const [showAll, setShowAll] = useState(false)
+  const listRef = useRef<HTMLDivElement>(null)
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const selectedSessionIdRef = useRef<string | null>(null)
 
@@ -1486,8 +1499,19 @@ export function HoverList({
   }, [sessions])
 
   const totalSessions = sorted.length
+  const restoreIndex = restoreFocusTo ? sorted.findIndex(({ id }) => id === restoreFocusTo) : -1
+  if (!showAll && maxVisibleSessions > 0 && restoreIndex >= maxVisibleSessions) setShowAll(true)
   const isLimited = maxVisibleSessions > 0 && !showAll && totalSessions > maxVisibleSessions
   const visibleSessions = isLimited ? sorted.slice(0, maxVisibleSessions) : sorted
+
+  useLayoutEffect(() => {
+    if (!isPresent || restoreFocusTo === undefined || !listRef.current) return
+    const titles = Array.from(listRef.current.querySelectorAll<HTMLButtonElement>('[data-session-title-id]'))
+      .filter((button) => !button.closest('[inert]'))
+    const target = titles.find((button) => button.dataset.sessionTitleId === restoreFocusTo) ?? titles[0] ?? listRef.current
+    target.focus()
+    onFocusRestored?.()
+  }, [isPresent, onFocusRestored, restoreFocusTo])
 
   useLayoutEffect(() => {
     if (!isPresent || visibleSessions.length === 0) return
@@ -1524,7 +1548,7 @@ export function HoverList({
 
   if (sorted.length === 0) {
     return (
-      <div className="hover-list__empty">
+      <div className="hover-list__empty" ref={listRef} tabIndex={-1}>
         <div className="hover-list__empty-orbit" aria-hidden>
           <span className="hover-list__empty-pulse" />
           <img className="hover-list__empty-logo" src={emptyLogoSrc} alt="" />
@@ -1552,7 +1576,7 @@ export function HoverList({
   }
 
   return (
-    <div className="hover-list">
+    <div className="hover-list" ref={listRef} tabIndex={-1}>
       {hookNotification && (
         <div className={`hover-list__hook-notice hover-list__hook-notice--${hookNotification}`}>
           <span className="hover-list__hook-dot" />

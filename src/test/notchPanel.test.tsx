@@ -189,6 +189,7 @@ describe('NotchPanel island shell', () => {
       islandAnimationScale: 1,
       islandSurfaceMode: 'island',
       maxPanelHeight: 600,
+      maxVisibleSessions: useConfigStore.getInitialState().maxVisibleSessions,
       collapsedWidthScale: 100,
       compactPillWidth: useConfigStore.getInitialState().compactPillWidth,
       customNotchHeight: useConfigStore.getInitialState().customNotchHeight,
@@ -1130,7 +1131,49 @@ describe('NotchPanel island shell', () => {
 
     expect(useSessionStore.getState().panelState).toBe('hover')
     expect(useSessionStore.getState().wakeSilencedUntil).toBe(0)
-    expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'agentbro · Port dynamic island' })).toHaveFocus()
+  })
+
+  it.each(['Escape', 'Back'])('restores the original session title after a keyboard %s and list reordering', async (exit) => {
+    const keyboard = userEvent.setup()
+    useConfigStore.setState({ maxVisibleSessions: 1 })
+    mountIsland(null, { sessionTitle: 'Keyboard workspace' })
+    const title = 'agentbro · Keyboard workspace'
+    screen.getByRole('button', { name: title }).focus()
+    await keyboard.keyboard('{Enter}')
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    expect(back).toHaveFocus()
+    expect(fireEvent.keyDown(back, { key: 'Enter', repeat: true })).toBe(false)
+
+    const current = useSessionStore.getState().sessions.s1
+    const next = session({
+      id: 's2', sessionTitle: 'New approval', phase: 'waiting_approval',
+      pendingPermission: { toolName: 'Read', toolUseId: 'reorder-test', toolInput: '{}' },
+    })
+    act(() => useSessionStore.setState({ sessions: { s1: current, s2: next }, sessionList: [next, current] }))
+    expect(back).toHaveFocus()
+    tauriMocks.setNotchFocusable.mockClear()
+    await keyboard.keyboard(exit === 'Escape' ? '{Escape}' : '[Space]')
+
+    expect(await screen.findByRole('button', { name: title })).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'agentbro · New approval' })).toBeInTheDocument()
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(tauriMocks.setNotchFocusable).not.toHaveBeenCalledWith(false)
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+  })
+
+  it('moves focus to a remaining session when the open detail disappears', async () => {
+    mountIsland(null, { sessionTitle: 'Closing session' })
+    const keyboard = userEvent.setup()
+    screen.getByRole('button', { name: 'agentbro · Closing session' }).focus()
+    await keyboard.keyboard('{Enter}')
+    expect(await screen.findByRole('button', { name: 'notch.back' })).toHaveFocus()
+
+    const remaining = session({ id: 's2', sessionTitle: 'Remaining session' })
+    act(() => useSessionStore.setState({
+      sessions: { s2: remaining }, sessionList: [remaining], activeSessionId: null,
+    }))
+    expect(await screen.findByRole('button', { name: 'agentbro · Remaining session' })).toHaveFocus()
   })
 
   it('renders task-completion feedback as an AgentBro-style panel', () => {

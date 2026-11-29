@@ -335,6 +335,33 @@ describe('ApprovalBar composer gating', () => {
     expect(setNotchFocusable).toHaveBeenLastCalledWith(false)
   })
 
+  it.each(['another control', 'an exiting detail'])('keeps native focus when the composer yields to %s', (destination) => {
+    vi.useFakeTimers()
+    try {
+      const onAllow = vi.fn()
+      const { container } = render(
+        <div>
+          <ApprovalBar session={session()} onAllow={onAllow} onAllowAlways={vi.fn()} onDeny={vi.fn()} onSendMessage={vi.fn()} />
+          <button type="button">Back</button>
+        </div>,
+      )
+      const input = screen.getByRole('textbox')
+      input.focus()
+      expect(setNotchFocusable).toHaveBeenCalledWith(true)
+
+      if (destination === 'another control') {
+        screen.getByRole('button', { name: 'Back' }).focus()
+      } else {
+        input.blur()
+        container.querySelector('.approval-bar')?.setAttribute('inert', '')
+      }
+      vi.advanceTimersByTime(250)
+      expect(setNotchFocusable).not.toHaveBeenCalledWith(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('renders the default text input for a Codex.app session when app-server is live', () => {
     useSessionStore.getState().setCodexAppServerLive(true)
     const onSendMessage = vi.fn()

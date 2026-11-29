@@ -11,7 +11,7 @@ import './ChatHeader.css'
 interface ChatHeaderProps {
   session: SessionState
   backRef?: Ref<HTMLButtonElement>
-  onBack: () => void
+  onBack: (fromKeyboard: boolean) => void
   onJump?: () => void
 }
 
@@ -25,7 +25,15 @@ export function ChatHeader({ session, backRef, onBack, onJump }: ChatHeaderProps
 
   return (
     <div className="chat-header">
-      <button ref={backRef} className="chat-header__back" onClick={onBack} aria-label={t('notch.back')}>
+      <button
+        ref={backRef}
+        className="chat-header__back"
+        onClick={(event) => onBack(event.detail === 0)}
+        onKeyDown={(event) => {
+          if (event.repeat && event.key === 'Enter') event.preventDefault()
+        }}
+        aria-label={t('notch.back')}
+      >
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
           <path d="M10 2L4 8l6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
         </svg>

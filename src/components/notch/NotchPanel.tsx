@@ -328,6 +328,8 @@ export function NotchPanel() {
   const [measuredHoverContentHeight, setMeasuredHoverContentHeight] = useState(0)
   const [focusedSessionIds, setFocusedSessionIds] = useState<Set<string> | null>(null)
   const [pendingSubagentOpen, setPendingSubagentOpen] = useState<{ sessionId: string; agentId: string } | null>(null)
+  const [navigationFocus, setNavigationFocus] = useState<{ view: 'detail' | 'list'; sessionId: string | null } | null>(null)
+  const clearNavigationFocus = useCallback(() => setNavigationFocus(null), [])
   const [preparingOpen, setPreparingOpen] = useState(false)
   const [keepCompactAfterActive, setKeepCompactAfterActive] = useState(false)
   const [inlineBlockingOverlayIds, setInlineBlockingOverlayIds] = useState<Set<string>>(() => new Set())
@@ -1093,6 +1095,18 @@ export function NotchPanel() {
     requestNativeIgnoreCursorEvents(false, { force: true })
   }, [activeOverlay, interaction.isHidden, islandEnabled, islandSurfaceMode, isDragging, panelState, preparingOpen, requestNativeIgnoreCursorEvents])
 
+  const returnToSessionList = useCallback((fromKeyboard?: boolean, options?: { keepActiveSession?: boolean }) => {
+    if (fromKeyboard === false && Date.now() < detailBackGuardUntilRef.current) return
+    const latest = useSessionStore.getState()
+    if (latest.panelState !== 'expanded') return
+    detailModeRef.current = false
+    detailBackGuardUntilRef.current = 0
+    setPendingSubagentOpen(null)
+    setNavigationFocus(fromKeyboard === false ? null : { view: 'list', sessionId: latest.activeSessionId })
+    if (!options?.keepActiveSession) latest.setActiveSession(null)
+    setPanelState('hover')
+  }, [setPanelState])
+
   // Keyboard shortcuts
   useEffect(() => {
     function findShortcut(action: string) {
@@ -1151,9 +1165,7 @@ export function NotchPanel() {
             setPanelState('collapsed')
           }
         } else if (store.panelState === 'expanded') {
-          detailModeRef.current = false
-          setNotchFocusable(false).catch(() => {})
-          setPanelState('hover')
+          returnToSessionList(true, { keepActiveSession: true })
         } else if (store.panelState === 'hover') {
           detailModeRef.current = false
           setNotchFocusable(false).catch(() => {})
@@ -1274,9 +1286,9 @@ export function NotchPanel() {
 
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [activeOverlay, activeSession, escSilenceDuration, markActiveBlockingOverlayInline, setPanelState, setWakeSilencedUntil, shortcuts])
+  }, [activeOverlay, activeSession, escSilenceDuration, markActiveBlockingOverlayInline, returnToSessionList, setPanelState, setWakeSilencedUntil, shortcuts])
 
-  const handleSessionClick = (sessionId: string, options?: { forceDetail?: boolean }) => {
+  const handleSessionClick = (sessionId: string, options?: { forceDetail?: boolean; fromKeyboard?: boolean }) => {
     if (!clickToDetail && !options?.forceDetail) {
       setNotchFocusable(false).catch(() => {})
       jumpToTerminal(sessionId).catch((error) => console.warn('[notch] jumpToTerminal:', error))
@@ -1287,7 +1299,7 @@ export function NotchPanel() {
       pendingDetailOpenTimerRef.current = undefined
     }
     requestNativeIgnoreCursorEvents(false, { force: true })
-    setNotchFocusable(true).catch(() => {})
+    if (!options?.fromKeyboard || !document.hasFocus()) setNotchFocusable(true).catch(() => {})
     detailModeRef.current = true
     const now = Date.now()
     interactionLockUntilRef.current = now + 1200
@@ -1306,6 +1318,7 @@ export function NotchPanel() {
       pendingDetailOpenTimerRef.current = undefined
       detailModeRef.current = true
       nativeHoverInsideRef.current = true
+      setNavigationFocus(options?.fromKeyboard ? { view: 'detail', sessionId } : null)
       useSessionStore.getState().setActiveSession(sessionId)
       setPanelState('expanded')
     }, 0)
@@ -1333,6 +1346,7 @@ export function NotchPanel() {
   const handleCollapse = useCallback(() => {
     detailModeRef.current = false
     detailBackGuardUntilRef.current = 0
+    setNavigationFocus(null)
     if (pendingDetailOpenTimerRef.current) {
       clearTimeout(pendingDetailOpenTimerRef.current)
       pendingDetailOpenTimerRef.current = undefined
@@ -2192,6 +2206,8 @@ export function NotchPanel() {
                         jumpToTerminal(id).catch((error) => console.warn('[notch] jumpToTerminal:', error))
                       }}
                       focusFilteredEmpty={focusFilteredEmpty}
+                      restoreFocusTo={navigationFocus?.view === 'list' ? navigationFocus.sessionId : undefined}
+                      onFocusRestored={clearNavigationFocus}
                     />
                   </IslandLayer>
                 )}
@@ -2207,17 +2223,13 @@ export function NotchPanel() {
                     transition={scaledContentTransition}
                   >
                     <ChatView
+                      focusBack={navigationFocus?.view === 'detail' && navigationFocus.sessionId === activeSession?.id}
+                      onFocusRestored={clearNavigationFocus}
                       initialSubagentId={pendingSubagentOpen?.sessionId === useSessionStore.getState().activeSessionId ? pendingSubagentOpen.agentId : undefined}
                       onInitialSubagentHandled={() => setPendingSubagentOpen(null)}
                       onInputDraftStateChange={setHasInputDraft}
-                      onBack={() => {
-                      if (Date.now() < detailBackGuardUntilRef.current) return
-                      detailModeRef.current = false
-                      detailBackGuardUntilRef.current = 0
-                      setPendingSubagentOpen(null)
-                      useSessionStore.getState().setActiveSession(null)
-                      setPanelState('hover')
-                    }} />
+                      onBack={returnToSessionList}
+                    />
                   </IslandLayer>
                 )}
               </AnimatePresence>
