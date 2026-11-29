@@ -2,7 +2,7 @@
 import { useEffect, useRef, useCallback, useState, type FocusEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SessionState } from '../../types/agent'
-import { getPermissionReply, planKey, questionKey, useSessionStore } from '../../stores/sessionStore'
+import { getPermissionReply, planKey, questionKey, setFollowUpDraft, useSessionStore } from '../../stores/sessionStore'
 import { restoreNotchWebviewFocus, setNotchFocusable } from '../../services/tauriApi'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
@@ -29,6 +29,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   const { t } = useTranslation()
   const codexAppServerLive = useSessionStore((state) => state.codexAppServerLive)
   const permissionReply = useSessionStore((state) => getPermissionReply(state, session.id, session.pendingPermission))
+  const followUp = useSessionStore((state) => state.followUpDrafts.get(session.id))
   const sendingPermission = permissionReply !== undefined && permissionReply.error === undefined
   const inputRef = useRef<HTMLInputElement>(null)
   const permissionButtonsRef = useCallback((buttons: HTMLDivElement | null) => {
@@ -91,7 +92,9 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
     selected: number[]
     answers: Record<number, number | number[]>
   }>({ key: '', selected: [], answers: {} })
-  const draft = draftState.scope === draftScope ? draftState.value : ''
+  const isFollowUp = !hasPlan && !pendingQuestionKey
+  const draft = isFollowUp ? followUp?.draft?.text ?? '' : draftState.scope === draftScope ? draftState.value : ''
+  const sendingFollowUp = isFollowUp && Boolean(followUp?.sending)
   const hasDraft = draft.trim().length > 0
   const selected = questionState.key === questionScope ? questionState.selected : []
   const answers = questionState.key === questionScope ? questionState.answers : {}
@@ -126,11 +129,9 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   }, [clearComposerBlur])
 
   const sendDraft = useCallback(() => {
-    const val = draft.trim()
-    if (!val) return
+    if (!draft.trim() || sendingFollowUp) return
     onSendMessage(draft)
-    if (!hasPlan && !pendingQuestionKey) setDraftState({ scope: draftScope, value: '' })
-  }, [draft, draftScope, hasPlan, onSendMessage, pendingQuestionKey])
+  }, [draft, onSendMessage, sendingFollowUp])
 
   const handleSendButton = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     runIslandAction(event, () => {
@@ -374,11 +375,13 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
           data-has-draft={hasDraft ? 'true' : 'false'}
           placeholder={t('notch.typeMessage')}
           value={draft}
-          onChange={(e) => setDraftState({ scope: draftScope, value: e.target.value })}
+          onChange={(e) => setFollowUpDraft(session.id, e.target.value)}
           onKeyDown={handleDraftKeyDown}
         />
         <button
           className="approval-bar__send"
+          disabled={sendingFollowUp}
+          aria-busy={sendingFollowUp}
           onMouseDown={handleSendButton}
           onClick={handleSendButton}
           aria-label={t('notch.send')}

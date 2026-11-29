@@ -113,6 +113,7 @@ function mountIsland(activeOverlay: OverlayItem | null = null, sessionOverrides:
     permissionReplies: new Map(),
     questionReplies: new Map(),
     planReplies: new Map(),
+    followUpDrafts: new Map(),
     rateLimits: undefined,
     hookNotification: null,
     wakeSilencedUntil: 0,
@@ -1564,6 +1565,100 @@ describe('NotchPanel island shell', () => {
     fireEvent.mouseDown(screen.getByRole('button', { name: 'notch.send' }))
 
     await waitFor(() => expect(tauriMocks.sendMessage).toHaveBeenCalledWith('s1', 'continue please'))
+  })
+
+  it('keeps a failed follow-up draft and blocks duplicate sends while waiting', async () => {
+    const firstSend = deferred()
+    tauriMocks.sendMessage.mockReturnValueOnce(firstSend.promise)
+    mountIsland()
+
+    const title = 'agentbro · Port dynamic island'
+    fireEvent.click(screen.getByRole('button', { name: title }))
+    const input = await screen.findByPlaceholderText('notch.typeMessage')
+    const send = screen.getByRole('button', { name: 'notch.send' })
+    fireEvent.change(input, { target: { value: 'Check the test output' } })
+    fireEvent.mouseDown(send)
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(tauriMocks.sendMessage).toHaveBeenCalledExactlyOnceWith('s1', 'Check the test output')
+    expect(input).toHaveValue('Check the test output')
+    expect(send).toBeDisabled()
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    await waitFor(() => expect(input).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: title }))
+    const reopened = await screen.findByPlaceholderText('notch.typeMessage')
+    expect(reopened).toHaveValue('Check the test output')
+    expect(screen.getByRole('button', { name: 'notch.send' })).toBeDisabled()
+
+    await act(async () => { firstSend.reject(new Error('Terminal disconnected')) })
+    expect(screen.getByRole('alert')).toHaveTextContent('Terminal disconnected')
+    expect(reopened).toHaveValue('Check the test output')
+    expect(screen.getByRole('button', { name: 'notch.send' })).not.toBeDisabled()
+
+    fireEvent.keyDown(reopened, { key: 'Enter' })
+    await waitFor(() => expect(reopened).toHaveValue(''))
+    expect(tauriMocks.sendMessage).toHaveBeenNthCalledWith(2, 's1', 'Check the test output')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByText('Check the test output')).toBeInTheDocument()
+  })
+
+  it('keeps follow-up errors and newer edits with the session that owns them', async () => {
+    const firstSend = deferred()
+    const secondSend = deferred()
+    tauriMocks.sendMessage.mockReturnValueOnce(firstSend.promise).mockReturnValueOnce(secondSend.promise)
+    useConfigStore.setState({
+      shortcuts: [{ action: 'next-session', label: 'Next Session', keys: 'CommandOrControl+]' }],
+    })
+    mountIsland()
+    const second = session({ id: 's2', sessionTitle: 'Second workspace' })
+    act(() => {
+      const first = useSessionStore.getState().sessions.s1
+      useSessionStore.setState({ sessions: { s1: first, s2: second }, sessionList: [first, second] })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const input = await screen.findByPlaceholderText('notch.typeMessage')
+    const nextSession = () => fireEvent.keyDown(input, { key: ']', ...primaryModifierKeyEvent() })
+
+    fireEvent.change(input, { target: { value: 'First follow-up' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    nextSession()
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+    expect(input).toHaveValue('')
+
+    fireEvent.change(input, { target: { value: 'Second follow-up' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.change(input, { target: { value: 'Newer draft in the second session' } })
+    await act(async () => { firstSend.reject(new Error('First session disconnected')) })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await act(async () => { secondSend.resolve() })
+    expect(input).toHaveValue('Newer draft in the second session')
+    expect(tauriMocks.sendMessage).toHaveBeenNthCalledWith(2, 's2', 'Second follow-up')
+
+    nextSession()
+    expect(input).toHaveValue('First follow-up')
+    expect(screen.getByRole('alert')).toHaveTextContent('First session disconnected')
+  })
+
+  it('keeps a permission that arrives while the follow-up command is pending', async () => {
+    const sending = deferred()
+    tauriMocks.sendMessage.mockReturnValueOnce(sending.promise)
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const input = await screen.findByPlaceholderText('notch.typeMessage')
+    fireEvent.change(input, { target: { value: 'Read the project status' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    act(() => useSessionStore.getState().replaceAllSessions([{
+      ...useSessionStore.getState().sessions.s1,
+      phase: 'waiting_approval',
+      pendingPermission: { toolUseId: 'new-approval', toolName: 'Read', toolInput: '{}' },
+    }]))
+
+    await act(async () => { sending.resolve() })
+    const current = useSessionStore.getState().sessions.s1
+    expect(current.phase).toBe('waiting_approval')
+    expect(current.pendingPermission?.toolUseId).toBe('new-approval')
   })
 
   it('keeps a failed detail reply and its draft available for retry', async () => {

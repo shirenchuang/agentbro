@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
 import { useIsPresent } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
-import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planReplyError, questionReplyError, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
+import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, dismissFollowUpError, getPermissionReply, planReplyError, questionReplyError, sendDisplayedFollowUp, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
 import { getChatHistoryTail, getSubagentChatHistory } from '../../services/tauriApi'
 import { mapParsedMessages } from '../../hooks/useTauri'
@@ -13,7 +13,7 @@ import { CollapsedGroup } from './CollapsedGroup'
 import { ApprovalBar } from './ApprovalBar'
 import { TokenBar } from './TokenBar'
 import type { ChatMessage, SessionState, SubagentInfo, ToolStatus } from '../../types/agent'
-import { sendMessage, jumpToTerminal, setNotchFocusable } from '../../services/tauriApi'
+import { jumpToTerminal, setNotchFocusable } from '../../services/tauriApi'
 import { getAgentDisplayName } from '../../utils/sessionDisplay'
 import './ChatView.css'
 
@@ -132,8 +132,11 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
   }, [focusBack, onFocusRestored, restorePermissionFocus])
   const [userScrolled, setUserScrolled] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(false)
-  const [sendError, setSendError] = useState<string | null>(null)
   const hasPlan = Boolean(activeSession?.planTitle || activeSession?.planContent)
+  const sendError = useSessionStore((state) => {
+    if (!activeSession || hasPlan || activeSession.pendingQuestion || activeSession.pendingPermission) return undefined
+    return state.followUpDrafts.get(activeSession.id)?.error
+  })
   const replyError = useSessionStore((state) => {
     if (!activeSession) return undefined
     if (hasPlan) return planReplyError(state, activeSession.id, activeSession)
@@ -254,30 +257,21 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
   }
 
   const handleSend = async (msg: string) => {
-    if (!activeSession) return
-    if (!msg.trim()) return
-    setSendError(null)
-    try {
-      if (hasPlan || activeSession.pendingQuestion) {
-        const delivered = hasPlan
-          ? await answerDisplayedPlan(activeSession.id, activeSession, 'feedback', msg)
-          : await answerDisplayedQuestion(activeSession.id, activeSession.pendingQuestion, msg)
-        if (!delivered) return
-        const current = useSessionStore.getState().sessions[activeSession.id]
-        if (current?.phase !== 'processing' || current.pendingQuestion || current.pendingPermission || current.planTitle || current.planContent) return
-      } else {
-        await sendMessage(activeSession.id, msg)
-      }
-      // Add user message to local chat
-      useSessionStore.getState().updateSession({
-        type: 'user_message',
-        sessionId: activeSession.id,
-        content: msg,
-      })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      setSendError(message || t('notch.sendFailed', '发送失败'))
+    if (!activeSession || !msg.trim()) return
+    const { id, pendingQuestion } = activeSession
+    if (!hasPlan && !pendingQuestion) {
+      await sendDisplayedFollowUp(id, msg)
+      return
     }
+
+    const delivered = hasPlan
+      ? await answerDisplayedPlan(id, activeSession, 'feedback', msg)
+      : await answerDisplayedQuestion(id, pendingQuestion, msg)
+    if (!delivered) return
+    const store = useSessionStore.getState()
+    const current = store.sessions[id]
+    if (current?.phase !== 'processing' || current.pendingQuestion || current.pendingPermission || current.planTitle || current.planContent) return
+    store.updateSession({ type: 'user_message', sessionId: id, content: msg })
   }
 
   const handleJump = () => {
@@ -440,11 +434,11 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
         </button>
       )}
 
-      {!currentSubagentHistory && (sendError || replyError !== undefined) && (
+      {!currentSubagentHistory && (sendError !== undefined || replyError !== undefined) && (
         <div role="alert" className="chat-view__send-error">
-          <span>{sendError || replyError || t('notch.unexpectedError')}</span>
-          {sendError && (
-            <button type="button" onClick={() => setSendError(null)}>
+          <span>{replyError ?? (sendError || t('notch.sendFailed', '发送失败'))}</span>
+          {replyError === undefined && sendError !== undefined && (
+            <button type="button" onClick={() => dismissFollowUpError(activeSession.id)}>
               {t('notch.dismiss', '关闭')}
             </button>
           )}
