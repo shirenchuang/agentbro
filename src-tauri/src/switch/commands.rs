@@ -53,6 +53,9 @@ pub async fn switch_set_current(
     id: String,
 ) -> Result<(), String> {
     let at: SwitchAppType = app_type.parse().map_err(|e: String| e)?;
+    if at == SwitchAppType::OpenCode {
+        return live_writer::activate_opencode(&state.switch_db, &id).map_err(|e| format!("{e:#}"));
+    }
     providers::set_current(&state.switch_db, &at, &id).map_err(|e| e.to_string())?;
     if let Some(provider) =
         providers::get_provider(&state.switch_db, &at, &id).map_err(|e| e.to_string())?

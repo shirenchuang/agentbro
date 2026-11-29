@@ -29,18 +29,19 @@ async function waitFor(read, description, timeout = 30_000) {
   throw new Error('Timed out waiting for ' + description)
 }
 
-function completionProvider(waitForTurn) {
+function completionProvider(waitForTurn, reply) {
   return createHttpServer(async (request, response) => {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
     const body = JSON.parse(Buffer.concat(chunks))
-    if (request.url !== '/v1/chat/completions' || body.model !== 'echo') {
+    if (request.url !== '/v1/chat/completions' || body.model !== 'echo'
+      || request.headers.authorization !== 'Bearer local-fixture') {
       response.writeHead(400).end('Unexpected fixture model request')
       return
     }
     await waitForTurn()
     response.writeHead(200, { 'Content-Type': 'text/event-stream' })
-    for (const [delta, finish] of [[{ role: 'assistant', content: answer }, null], [{}, 'stop']]) {
+    for (const [delta, finish] of [[{ role: 'assistant', content: reply }, null], [{}, 'stop']]) {
       const frame = {
         id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'echo',
         choices: [{ index: 0, delta, finish_reason: finish }],
@@ -51,7 +52,7 @@ function completionProvider(waitForTurn) {
   })
 }
 
-export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, bridge, installHook) {
+export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, bridge, configure) {
   const observed = []
   const sockets = new Set()
   const hook = createTcpServer((socket) => {
@@ -73,7 +74,8 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
   let paused
   const pauseProvider = () => { paused = new Promise((resolve) => { releaseProvider = resolve }) }
   if (modern) pauseProvider()
-  const provider = completionProvider(() => paused)
+  const provider = completionProvider(() => paused, answer)
+  const previousProvider = completionProvider(() => paused, 'Reply from the previous provider')
   const portReservation = createTcpServer()
   const stream = new AbortController()
   let processExited
@@ -82,6 +84,7 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
   try {
     const hookPort = await listen(hook)
     const providerPort = await listen(provider)
+    const previousProviderPort = await listen(previousProvider)
     const serverPort = await listen(portReservation)
     await new Promise((resolve) => portReservation.close(resolve))
     const directories = ['Project 一', 'Project 二'].map((name) => {
@@ -98,6 +101,7 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
       AGENTBRO_HOOK_SOCKET: join(isolatedHome, 'no-live-socket'),
       AGENTBRO_HOOK_PORT: String(hookPort),
       AGENTBRO_OPENCODE_TEST_BRIDGE: bridge,
+      AGENTBRO_OPENCODE_SWITCH_ENDPOINT: 'http://127.0.0.1:' + providerPort + '/v1',
       OPENCODE_PASSWORD: password,
       OPENCODE_SERVER_PASSWORD: password,
       OPENCODE_DISABLE_AUTOUPDATE: 'true',
@@ -114,13 +118,15 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
         packages: { '': { dependencies: { '@opencode-ai/plugin': '1.19.6' } } },
       }))
     }
-    const baseURL = 'http://127.0.0.1:' + providerPort + '/v1'
+    const baseURL = 'http://127.0.0.1:' + previousProviderPort + '/v1'
     const models = { echo: { name: 'Fixture Echo' } }
-    const providers = modern
-      ? { providers: { fixture: { env: ['AGENTBRO_FIXTURE_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL }, models } } }
-      : { provider: { fixture: { npm: '@ai-sdk/openai-compatible', name: 'Fixture', options: { baseURL, apiKey: 'local-fixture' }, models } } }
-    writeFileSync(join(config, 'opencode.json'), JSON.stringify({ ...providers, model: 'fixture/echo' }))
-    installHook(env)
+    const settings = { provider: { fixture: { npm: '@ai-sdk/openai-compatible', name: 'Fixture', options: { baseURL, apiKey: 'local-fixture' }, models } } }
+    if (modern) {
+      settings.providers = { fixture: { env: ['AGENTBRO_FIXTURE_KEY'], package: '@opencode/ai/providers/openai-compatible', settings: { baseURL }, models } }
+    }
+    writeFileSync(join(config, 'opencode.json'), JSON.stringify(settings))
+    writeFileSync(join(config, 'opencode.jsonc'), '{\n  // Preserve higher-priority user settings.\n  "model": "fixture/echo",\n}\n')
+    configure(env)
 
     child = spawn(binary, ['--print-logs', 'serve', '--hostname', '127.0.0.1', '--port', String(serverPort)], {
       cwd: directories[0], env, windowsHide: true,
@@ -240,7 +246,7 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
       await waitFor(() => hooksFor(otherId).find((event) => event.event === 'Interrupt'), 'turn interruption')
       assert.equal(hooksFor(otherId).filter((event) => event.event === 'Stop').length, 1)
     }
-    console.log('Verified installed OpenCode ' + (modern ? '2.x turns, projects and decisions' : '1.x turns'))
+    console.log('Verified OpenCode provider switch and installed ' + (modern ? '2.x turns, projects and decisions' : '1.x turns'))
   } catch (error) {
     console.error(logs.trim().split(/\r?\n/).slice(-60).join('\n'))
     console.error(observed.map(({ payload }) => [payload.event, payload.session_id, payload.cwd]))
@@ -260,6 +266,8 @@ export async function testOpenCodeHook(binary, profile, fixtureEnv, modern, brid
     hook.close()
     provider.closeAllConnections()
     provider.close()
+    previousProvider.closeAllConnections()
+    previousProvider.close()
     portReservation.close()
   }
 }

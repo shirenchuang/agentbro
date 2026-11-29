@@ -54,7 +54,7 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - name: Test migration and Hooks with native OpenCode 1.x and 2.x
+      - name: Test migration, Hooks and provider switching with native OpenCode 1.x and 2.x
         run: node scripts/test-opencode-conversation-migration.mjs
 
   windows-check:
@@ -121,7 +121,7 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::zcode_history::tests'
       - name: Test project conversation migration
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::session_migration::'
-      - name: Test migration and Hooks with native OpenCode 1.x and 2.x
+      - name: Test migration, Hooks and provider switching with native OpenCode 1.x and 2.x
         run: node scripts/test-opencode-conversation-migration.mjs
       - name: Test concurrent Island preference saves
         run: |
@@ -157,6 +157,8 @@ jobs:
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::profiles::tests::opencode_registration_
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::opencode_task_start_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::live_writer::tests::opencode_
       - name: Test session snapshot ordering and pending requests
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact hooks::session_store::tests::pushed_and_polled_session_snapshots_share_revisions_across_store_clones

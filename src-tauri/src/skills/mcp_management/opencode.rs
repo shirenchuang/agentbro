@@ -1,5 +1,6 @@
 use super::{read_only_capabilities, McpInventory, McpServerDraft, McpServerEntry, McpTransport};
-use regex::{Captures, Regex};
+use crate::agents::opencode_config::parse_jsonc;
+use regex::Regex;
 use reqwest::Url;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -124,46 +125,6 @@ fn server_entry(name: &str, value: &Value, path: &Path, native: bool) -> Option<
         editable: false,
         source_kind: "configured".into(),
     })
-}
-
-fn parse_jsonc(content: &str) -> Result<Value, serde_json::Error> {
-    static COMMENTS: OnceLock<Regex> = OnceLock::new();
-    static TRAILING_COMMAS: OnceLock<Regex> = OnceLock::new();
-    let comments = COMMENTS.get_or_init(|| {
-        Regex::new(r#"(?s)("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/"#).expect("static JSONC regex")
-    });
-    let json = comments.replace_all(
-        content.trim_start_matches('\u{feff}'),
-        |captures: &Captures| {
-            captures.get(1).map_or_else(
-                || {
-                    captures[0]
-                        .chars()
-                        .map(|ch| if matches!(ch, '\r' | '\n') { ch } else { ' ' })
-                        .collect()
-                },
-                |quoted| quoted.as_str().to_string(),
-            )
-        },
-    );
-    let trailing_commas = TRAILING_COMMAS.get_or_init(|| {
-        Regex::new(r#""(?:\\.|[^"\\])*"|,(\s*[}\]])"#).expect("static JSONC regex")
-    });
-    let json = trailing_commas.replace_all(&json, |captures: &Captures| {
-        if let (Some(token), Some(closing)) = (captures.get(0), captures.get(1)) {
-            if json[..token.start()]
-                .trim_end()
-                .ends_with(|ch| !matches!(ch, '{' | '[' | ':' | ','))
-            {
-                return closing.as_str().to_string();
-            }
-        }
-        captures[0].to_string()
-    });
-    if json.trim().is_empty() {
-        return Ok(Value::Object(Default::default()));
-    }
-    serde_json::from_str(&json)
 }
 
 #[cfg(test)]
