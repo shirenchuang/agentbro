@@ -3696,7 +3696,38 @@ mod tests {
             HookInstallHealth::NeedsReinstall
         );
 
-        std::fs::write(bridge, include_bytes!("deepseek_harness_bridge.js")).unwrap();
+        std::fs::write(&bridge, include_bytes!("deepseek_harness_bridge.js")).unwrap();
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NeedsReinstall
+        );
+
+        let endpoint = crate::hook_endpoint::current();
+        let package_manifest = bridge.with_file_name("package.json");
+        std::fs::write(
+            &package_manifest,
+            serde_json::to_vec(&serde_json::json!({
+                "agentbroHookPort": if endpoint.tcp_port == 12345 { 12346 } else { 12345 },
+                "agentbroHookSocket": format!("{}.other", endpoint.socket_path)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(is_installed_at(&profile, &manifest));
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NeedsReinstall
+        );
+
+        std::fs::write(
+            package_manifest,
+            serde_json::to_vec(&serde_json::json!({
+                "agentbroHookPort": endpoint.tcp_port,
+                "agentbroHookSocket": endpoint.socket_path
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             install_health(&profile, &manifest),
             HookInstallHealth::Installed

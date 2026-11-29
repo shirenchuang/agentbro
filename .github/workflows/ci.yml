@@ -36,7 +36,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Test DeepSeek Harness approval withdrawal
+      - name: Test the installed DeepSeek Harness endpoint and approval withdrawal
         run: node --test scripts/test-deepseek-harness-bridge.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -63,7 +63,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Test DeepSeek Harness approval withdrawal
+      - name: Test the installed DeepSeek Harness endpoint and approval withdrawal
         run: node --test scripts/test-deepseek-harness-bridge.mjs
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

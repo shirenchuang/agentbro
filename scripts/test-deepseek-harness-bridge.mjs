@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 
-test('ending a Harness turn withdraws only its approval', { timeout: 8_000 }, async (t) => {
+test('the installed Harness endpoint carries activity and withdraws only the ended approval', { timeout: 8_000 }, async (t) => {
   const windows = process.platform === 'win32'
   const directory = await mkdtemp(join(windows ? tmpdir() : '/tmp', 'ab-dsh-'))
   const connections = new Set()
@@ -36,9 +36,10 @@ test('ending a Harness turn withdraws only its approval', { timeout: 8_000 }, as
 
   server.listen(windows ? { host: '127.0.0.1', port: 0 } : endpoint)
   await once(server, 'listening')
-  process.env.AGENTBRO_HOOK_SOCKET = endpoint
+  process.env.AGENTBRO_HOOK_SOCKET = join(directory, 'other.sock')
   await writeFile(join(directory, 'package.json'), JSON.stringify({
-    type: 'module', agentbroHookPort: server.address().port,
+    type: 'module',
+    ...(windows ? { agentbroHookPort: server.address().port } : { agentbroHookSocket: endpoint }),
   }))
   const plugin = join(directory, 'index.js')
   await copyFile(new URL('../src-tauri/src/agents/deepseek_harness_bridge.js', import.meta.url), plugin)
