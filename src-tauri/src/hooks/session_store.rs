@@ -309,6 +309,8 @@ pub struct SessionState {
     pub terminal: String,
     pub phase: SessionPhase,
     pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
     pub duration: i64,
     pub tokens: TokenUsage,
     pub rate_limits: Option<RateLimitInfo>,
@@ -372,6 +374,7 @@ impl SessionState {
             terminal,
             phase: SessionPhase::Ready,
             started_at: Utc::now().timestamp(),
+            last_activity_at: None,
             duration: 0,
             tokens: TokenUsage::default(),
             rate_limits: None,
@@ -595,6 +598,7 @@ impl SessionStore {
                 Entry::Occupied(mut entry) => {
                     let current = entry.get_mut();
                     current.phase = observed.phase;
+                    current.last_activity_at = observed.last_activity_at;
                     current.description = observed.description;
                     current.session_title = observed.session_title;
                     current.term_bundle_id = observed.term_bundle_id;
