@@ -167,6 +167,8 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE diagnosis_'
       - name: Test verification and restore of locked project Skills
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::project_lock::'
+      - name: Test project Skill installation with directory junctions and copy failures
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::project_skill_install_'
       - name: Test offline Skill Pack ZIP migration
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::pack_archive::tests

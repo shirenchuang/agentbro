@@ -1741,15 +1741,15 @@ impl Service {
                     .to_string(),
             );
         }
-        let root = PathBuf::from(&row.root_path);
-        if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
-            return Err("The registered project directory is unavailable or points to a different location.".to_string());
-        }
-        let skills_dir = project_agent_skills_dir(&root, agent_id)?;
-        std::fs::create_dir_all(&skills_dir)
-            .map_err(|e| format!("mkdir {}: {}", skills_dir.display(), e))?;
+        let skills_dir = project_agent_skills_dir(Path::new(&row.root_path), agent_id, true)?;
         for skill_id in skill_ids {
-            self.install_one_center_skill_to_project(&skill_id, &skills_dir, &requested_mode)?;
+            self.install_one_center_skill_to_project(
+                &row,
+                agent_id,
+                &skill_id,
+                &skills_dir,
+                &requested_mode,
+            )?;
         }
         self.scan_registered_project(&row)
     }
@@ -1955,6 +1955,8 @@ impl Service {
 
     fn install_one_center_skill_to_project(
         &self,
+        project: &ProjectRow,
+        agent_id: &str,
         skill_id: &str,
         skills_dir: &Path,
         requested_mode: &str,
@@ -1964,7 +1966,14 @@ impl Service {
             .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
         let center = Path::new(&row.center_path);
         let target = skills_dir.join(skill_id);
-        let source_hash = fsutil::hash_dir(center);
+        let check_destination = || {
+            let current = project_agent_skills_dir(Path::new(&project.root_path), agent_id, false)?;
+            if current != skills_dir {
+                return Err("The project Skills directory changed during installation. Reload the project and try again.".to_string());
+            }
+            Ok(())
+        };
+        check_destination()?;
         if target.exists() || target.is_symlink() {
             let target_hash = if let Some(resolved) = fsutil::resolved_symlink_target(&target) {
                 fsutil::hash_dir(&resolved)
@@ -1973,7 +1982,7 @@ impl Service {
             } else {
                 String::new()
             };
-            if target_hash == source_hash {
+            if target_hash == fsutil::hash_dir(center) {
                 return Ok(());
             }
             return Err(format!(
@@ -1981,13 +1990,15 @@ impl Service {
                 target.display()
             ));
         }
+        let staging = TempInstallDir::create_hidden_in(skills_dir)?;
+        let staged = staging.path().join("skill");
         match requested_mode {
             "link" => {
-                let linked = fsutil::try_symlink(center, &target)?;
+                let linked = fsutil::try_symlink(center, &staged)?;
                 if !linked {
                     let policy = self.effective_link_fail_policy()?;
                     if policy == "copy" {
-                        fsutil::copy_dir_recursive(center, &target)?;
+                        fsutil::copy_dir_recursive(center, &staged)?;
                     } else {
                         return Err(format!(
                             "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
@@ -1996,10 +2007,33 @@ impl Service {
                     }
                 }
             }
-            "copy" => fsutil::copy_dir_recursive(center, &target)?,
+            "copy" => fsutil::copy_dir_recursive(center, &staged)?,
             other => return Err(format!("Unknown mode: {other}")),
         }
-        Ok(())
+        if !fsutil::is_skill_dir(&staged) {
+            return Err(format!(
+                "The center Skill is missing SKILL.md: {}",
+                center.display()
+            ));
+        }
+        self.db.with_conn(|conn| {
+            let registered: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND root_path = ?2)",
+                    params![project.id, project.root_path],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !registered {
+                return Err(
+                    "The project changed during installation. Reload the project and try again."
+                        .to_string(),
+                );
+            }
+            check_destination()?;
+            crate::data_dir::rename_path_if_absent(&staged, &target)
+                .map_err(|error| format!("Install project Skill at {}: {error}", target.display()))
+        })
     }
 
     fn scan_claude_project(
@@ -7460,15 +7494,58 @@ fn project_agent_issue(agent_id: &str, kind: &str, path: &Path) -> ProjectHealth
     }
 }
 
-fn project_agent_skills_dir(root: &Path, agent_id: &str) -> Result<PathBuf, String> {
-    match agent_id {
-        "claude-code" => Ok(root.join(".claude").join("skills")),
-        "codex" => Ok(root.join(".agents").join("skills")),
-        "kimi" => Ok(root.join(".kimi-code").join("skills")),
-        other => Err(format!(
-            "Project-level skills are not supported for {other} yet."
-        )),
+fn project_agent_skills_dir(root: &Path, agent_id: &str, create: bool) -> Result<PathBuf, String> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    let config_dir = match agent_id {
+        "claude-code" => ".claude",
+        "codex" => ".agents",
+        "kimi" => ".kimi-code",
+        other => {
+            return Err(format!(
+                "Project-level skills are not supported for {other} yet."
+            ))
+        }
+    };
+    if root.canonicalize().ok().as_deref() != Some(root) || !root.is_dir() {
+        return Err(
+            "The registered project directory is unavailable or points to a different location."
+                .to_string(),
+        );
     }
+
+    let mut path = root.to_path_buf();
+    for segment in [config_dir, "skills"] {
+        let candidate = path.join(segment);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(error) if create && error.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(&candidate) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(format!("Create {}: {error}", candidate.display())),
+                }
+            }
+            Err(error) => return Err(format!("Inspect {}: {error}", candidate.display())),
+        }
+        path = candidate
+            .canonicalize()
+            .map_err(|error| format!("Resolve {}: {error}", candidate.display()))?;
+        if !path.starts_with(root) || (segment == "skills" && path == root) {
+            return Err(format!(
+                "The project Skills path points outside the project directory: {}",
+                candidate.display()
+            ));
+        }
+        if !path.is_dir() {
+            return Err(format!(
+                "Project Skills path is not a directory: {}",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(path)
 }
 
 fn existing_config_paths(paths: &[PathBuf]) -> Vec<String> {
