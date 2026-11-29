@@ -11,6 +11,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -1063,7 +1064,7 @@ def publish_new_skill(staged, destination):
 
 def atomic_replace_skill_directory(
     source, destination, after_replace=None, preserve_symlinks=False, link=False,
-    before_replace=None, create_only=False,
+    before_replace=None, create_only=False, allow_retained_backup=False,
 ):
     source = pathlib.Path(source)
     destination = pathlib.Path(destination)
@@ -1157,13 +1158,16 @@ def atomic_replace_skill_directory(
                 remove_path(backup)
             except Exception as cleanup_error:
                 keep_recovery = True
-                raise ValueError(
+                message = (
                     "Atomic Skill replacement succeeded but its old destination backup "
                     "could not be cleaned. Recovery artifacts retained at "
                     + str(recovery_root)
                     + ": "
                     + str(cleanup_error)
-                ) from cleanup_error
+                )
+                if not allow_retained_backup:
+                    raise ValueError(message) from cleanup_error
+                print(message, file=sys.stderr)
         return expected_hash
     finally:
         if recovery_root.exists() and not keep_recovery:
@@ -1309,15 +1313,6 @@ def remove_shared_skill_path(path):
     if center_symlink_dependents(path):
         raise ValueError("Dependent center Skill links still reference the shared source")
     remove_path(path)
-
-
-def copy_or_link(source, target, mode):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if mode == "link":
-        target.symlink_to(source, target_is_directory=True)
-        return "link"
-    shutil.copytree(source, target, symlinks=True)
-    return "copy"
 
 
 def skill_target_scope(agent_id, root):
@@ -2283,7 +2278,31 @@ def execute_adopt(agent_id, unmanaged_id, option, renamed_id=None):
     if agent_id == SHARED_SKILLS_AGENT_ID:
         source = shared_skill_mutation_path(source)
     skill_id = safe_id(renamed_id if option == "rename" else preview["inferredSkillId"])
+    if skill_id in (".", ".."):
+        raise ValueError("Invalid Skill identifier")
     target = center_path() / skill_id
+
+    def record_import():
+        previous = STATE["sources"].get(skill_id)
+        STATE["sources"][skill_id] = {
+            "sourceType": "agent_import",
+            "sourceUri": None,
+            "sourceRef": None,
+            "importedFromAgent": agent_id,
+            "importedFromPath": str(source),
+            "installedVia": "remote_adopt",
+            "createdAt": now(),
+            "updatedAt": now(),
+        }
+        try:
+            save_state()
+        except Exception:
+            if previous is None:
+                STATE["sources"].pop(skill_id, None)
+            else:
+                STATE["sources"][skill_id] = previous
+            raise
+
     if agent_id == SHARED_SKILLS_AGENT_ID:
         detach_center_symlink_dependents(source)
         source = shared_skill_mutation_path(source)
@@ -2302,41 +2321,41 @@ def execute_adopt(agent_id, unmanaged_id, option, renamed_id=None):
             target,
             after_replace=lambda: remove_shared_skill_path(source),
         )
-        STATE["sources"][skill_id] = {
-            "sourceType": "agent_import",
-            "sourceUri": None,
-            "sourceRef": None,
-            "importedFromAgent": agent_id,
-            "importedFromPath": str(source),
-            "installedVia": "remote_adopt",
-            "createdAt": now(),
-            "updatedAt": now(),
-        }
-        save_state()
+        record_import()
         return skill_id
-    if target.exists() and option == "center_over_agent":
-        remove_path(source)
-        copy_or_link(target, source, STATE["settings"]["defaultDistributeMode"])
+
+    source_fingerprint = distribution_fingerprint(source)
+    target_fingerprint = distribution_fingerprint(target)
+
+    def verify_import():
+        ensure_reviewed_distribution_path(source, source_fingerprint)
+        ensure_reviewed_distribution_path(target, target_fingerprint)
+
+    if option == "center_over_agent":
+        atomic_replace_skill_directory(
+            target, source, preserve_symlinks=True,
+            link=STATE["settings"]["defaultDistributeMode"] == "link", before_replace=verify_import,
+        )
         return skill_id
-    if target.exists() and option == "overwrite_center":
-        remove_path(target)
-    elif target.exists() and option not in ("overwrite_center",):
+    target_present = path_present(target)
+    if target_present and option != "overwrite_center":
         raise ValueError("Center Skill already exists: " + skill_id)
-    shutil.copytree(source, target, symlinks=True)
-    STATE["sources"][skill_id] = {
-        "sourceType": "agent_import",
-        "sourceUri": None,
-        "sourceRef": None,
-        "importedFromAgent": agent_id,
-        "importedFromPath": str(source),
-        "installedVia": "remote_adopt",
-        "createdAt": now(),
-        "updatedAt": now(),
-    }
-    if option in ("import_link", "import_cleanup"):
-        remove_path(source)
-        copy_or_link(target, source, "link" if option == "import_link" else "copy")
-    save_state()
+
+    def finish_import():
+        if option in ("import_link", "import_cleanup"):
+            atomic_replace_skill_directory(
+                target, source, preserve_symlinks=True, link=option == "import_link",
+                before_replace=lambda: ensure_reviewed_distribution_path(source, source_fingerprint),
+                after_replace=record_import, allow_retained_backup=True,
+            )
+        else:
+            ensure_reviewed_distribution_path(source, source_fingerprint)
+            record_import()
+
+    atomic_replace_skill_directory(
+        source, target, preserve_symlinks=True, before_replace=verify_import,
+        after_replace=finish_import, create_only=not target_present, allow_retained_backup=True,
+    )
     return skill_id
 
 

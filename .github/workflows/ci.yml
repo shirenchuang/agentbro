@@ -141,6 +141,8 @@ jobs:
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact hooks::session_store::tests::clearing_a_permission_keeps_the_separate_question_waiting
       - name: Test Agent and Skill metadata writes
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::registry::tests'
+      - name: Test Skill adoption rollback and link fallback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact skills::v2::tests::windows_skill_paths_adoption_restores_existing_skills_after_registration_fails'
       - name: Test Skill Manager recovery snapshots
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::snapshot_'
       - name: Test Skill Manager diagnosis repairs
