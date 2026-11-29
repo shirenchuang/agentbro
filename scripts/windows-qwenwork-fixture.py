@@ -9,6 +9,7 @@ root = Path(sys.argv[1])
 mode = sys.argv[2]
 now = time.time_ns() // 1_000_000
 desk_path = root / "host-agent-responses.db"
+flash_path = root / ".harness" / "flash-cli" / "qwenwork" / "qwenwork.db"
 
 if mode == "resume":
     with sqlite3.connect(desk_path) as database:
@@ -18,8 +19,14 @@ if mode == "resume":
         )
         if updated.rowcount != 1:
             raise RuntimeError("Did not find the waiting desktop task")
+elif mode == "progress-flash":
+    with sqlite3.connect(flash_path) as database:
+        updated = database.execute("UPDATE message SET time_updated = ? WHERE id = 'live-prompt'", (now,))
+        if updated.rowcount != 1:
+            raise RuntimeError("Did not find the Flash task")
 elif mode == "seed":
     live_at = now - 120_000
+    inactive_at = now - 6 * 60_000
     stale_session_at = now - 45 * 60_000
     completed_at = now - 60_000
     flash_title = "QwenWork Flash smoke task"
@@ -32,9 +39,8 @@ elif mode == "seed":
         )
         database.execute("INSERT INTO desk_turns VALUES ('live-desk', 'waiting_interaction', 1, ?)", (live_at,))
 
-    flash_root = root / ".harness" / "flash-cli" / "qwenwork"
-    flash_root.mkdir(parents=True)
-    with sqlite3.connect(flash_root / "qwenwork.db") as database:
+    flash_path.parent.mkdir(parents=True)
+    with sqlite3.connect(flash_path) as database:
         database.executescript("""
             CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
@@ -56,7 +62,7 @@ elif mode == "seed":
         database.execute("INSERT INTO session VALUES ('live-flash', ?, ?, NULL, NULL)", (flash_title, stale_session_at))
         database.execute(
             "INSERT INTO message VALUES ('live-prompt', 'live-flash', ?, ?, ?)",
-            (live_at, live_at, '{"role":"user"}'),
+            (inactive_at, inactive_at, '{"role":"user"}'),
         )
 
     print(json.dumps({

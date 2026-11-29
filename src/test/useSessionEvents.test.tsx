@@ -150,6 +150,52 @@ describe('useSessionEvents', () => {
     expect(tauri.getSessionSnapshot).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps QwenWork active on fresh progress and idle on an unchanged stale snapshot', async () => {
+    vi.useFakeTimers()
+    const startedAt = Date.now()
+    const minute = 60_000
+    const islandState = useSessionStore.getState
+    const observe = (lastActivityAt: number, phase = 'processing') => ({
+      ...makeSession(phase),
+      id: 'qwenwork-cn:job',
+      agentType: 'qwenwork-cn',
+      startedAt,
+      lastActivityAt,
+    })
+    const current = () => islandState().sessions['qwenwork-cn:job']
+    useConfigStore.setState({ idleTimeoutMinutes: 5 })
+    tauri.getSessionSnapshot.mockResolvedValueOnce({ revision: 1, sessions: [observe(startedAt)] })
+    renderHook(() => useSessionEvents())
+    await vi.waitFor(() => expect(current()?.phase).toBe('processing'))
+    const emit = tauri.listen.mock.calls[0][1]
+
+    const progressAt = startedAt + 4 * minute
+    vi.setSystemTime(progressAt)
+    act(() => emit({ payload: { revision: 2, sessions: [observe(progressAt)] } }))
+    vi.setSystemTime(startedAt + 6 * minute)
+    act(() => islandState().applyIdleTimeout())
+    expect(current().phase).toBe('processing')
+    expect(current().lastActivityAt).toBe(progressAt)
+
+    vi.setSystemTime(startedAt + 10 * minute)
+    act(() => islandState().applyIdleTimeout())
+    expect(current().phase).toBe('idle')
+    const idleSince = current().idleSince
+    tauri.getSessionSnapshot.mockResolvedValueOnce({ revision: 3, sessions: [observe(progressAt)] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(tauri.getSessionSnapshot).toHaveBeenCalledTimes(2)
+    expect(current().phase).toBe('idle')
+    expect(current().idleSince).toBe(idleSince)
+
+    act(() => emit({ payload: { revision: 4, sessions: [observe(Date.now())] } }))
+    expect(current().phase).toBe('processing')
+    expect(current().idleSince).toBeUndefined()
+    act(() => emit({ payload: { revision: 5, sessions: [observe(progressAt, 'waiting_input')] } }))
+    expect(current().phase).toBe('waiting_input')
+    act(() => emit({ payload: { revision: 6, sessions: [observe(Date.now(), 'done')] } }))
+    expect(current().phase).toBe('done')
+  })
+
   it('ignores an older native update after another surface has resolved the request', async () => {
     const resolved = makeSession('processing')
     tauri.getSessionSnapshot.mockResolvedValue({ revision: 1, sessions: [resolved] })

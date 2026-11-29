@@ -1442,10 +1442,17 @@ function Test-InstalledQwenWork([Windows.Automation.AutomationElement]$Island) {
         $null = Wait-IslandValue 'the waiting QwenWork desktop task among completed history' {
             Find-IslandSessionGroup $Island { param($Name) $Name -eq $labels.agent } $labels.waiting
         }
-        $null = Wait-IslandValue 'the running QwenWork Flash task with recent messages and stale session metadata' {
-            Find-IslandSessionGroup $Island { param($Name) $Name.Contains($labels.flashTitle) } $labels.running
+        $flashTask = { param($Name) $Name.Contains($labels.flashTitle) }
+        $null = Wait-IslandValue 'the idle QwenWork Flash task beyond the activity timeout' {
+            $group = Find-IslandSessionGroup $Island $flashTask
+            if ($group -and -not (Test-IslandVisibleText $group $labels.running)) { $group }
         }
-        Write-Output 'The installed Island kept the waiting desktop task and the recently active Flash task visible amid completed history.'
+        & python $fixture $root progress-flash
+        if ($LASTEXITCODE -ne 0) { throw 'Could not refresh the QwenWork Flash activity timestamp' }
+        $null = Wait-IslandValue 'the running QwenWork Flash task with recent messages and stale session metadata' {
+            Find-IslandSessionGroup $Island $flashTask $labels.running
+        }
+        Write-Output 'The installed Island kept the waiting desktop task visible and resumed the idle Flash task after a timestamp-only change.'
 
         & python $fixture $root resume
         if ($LASTEXITCODE -ne 0) { throw 'Could not resume the waiting QwenWork fixture' }

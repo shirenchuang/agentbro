@@ -588,6 +588,14 @@ function sessionActivityAnchor(session: SessionState, now: number): number {
     ?? now
 }
 
+function isPastIdleTimeout(session: SessionState, timeoutMs: number, now: number): boolean {
+  if (timeoutMs <= 0) return false
+  if (session.phase !== 'ready' && session.phase !== 'processing' && session.phase !== 'compacting') return false
+  if (session.activeTools.some((tool) => tool.status === 'running')) return false
+  const lastActivityAt = timestampToMs(session.lastActivityAt ?? session.startedAt) ?? now
+  return now - lastActivityAt > timeoutMs
+}
+
 function didBackendActivityChange(incoming: SessionState, existing?: SessionState): boolean {
   if (!existing) return true
   const passivePhaseRefresh = (incoming.phase === 'ready' && existing.phase === 'idle')
@@ -1045,6 +1053,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
     const remoteNewPromptSessionIds = new Set<string>()
     const suppressed = options?.suppressed === true
     const now = Date.now()
+    const idleTimeoutMs = useConfigStore.getState().idleTimeoutMinutes * 60_000
 
     set((state) => {
       const sessions: Record<string, SessionState> = {}
@@ -1059,9 +1068,10 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         const activityChanged = isActivityPhase(incoming.phase) || (incoming.phase === 'ready' && Boolean(existing))
           ? didBackendActivityChange(incoming, existing)
           : false
-        const basePhase = incoming.phase === 'ready' && existing?.phase === 'idle' && !activityChanged
-          ? 'idle'
-          : incoming.phase
+        const shouldShowIdle = incoming.lastActivityAt !== undefined
+          ? isPastIdleTimeout(incoming, idleTimeoutMs, now)
+          : incoming.phase === 'ready' && existing?.phase === 'idle' && !activityChanged
+        const basePhase = shouldShowIdle ? 'idle' : incoming.phase
         const hasCompactingHint = isCompactingContextText(incoming.description) || isCompactingContextText(incoming.lastToolName)
         const phase = basePhase === 'processing' && hasCompactingHint && existing?.phase !== 'compacting'
           ? 'compacting'
@@ -1389,7 +1399,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
 
   applyIdleTimeout: (now = Date.now()) => {
     const idleTimeoutMinutes = useConfigStore.getState().idleTimeoutMinutes
-    const timeoutMs = idleTimeoutMinutes * 60 * 1000
+    const timeoutMs = idleTimeoutMinutes * 60_000
     let changed = false
     let shouldSave = false
 
@@ -1397,10 +1407,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       const sessions = { ...state.sessions }
       if (idleTimeoutMinutes > 0) {
         for (const session of Object.values(state.sessions)) {
-          if (session.phase !== 'ready' && session.phase !== 'processing' && session.phase !== 'compacting') continue
-          if (session.activeTools.some((tool) => tool.status === 'running')) continue
-          const lastActivityAt = timestampToMs(session.lastActivityAt ?? session.startedAt) ?? now
-          if (now - lastActivityAt <= timeoutMs) continue
+          if (!isPastIdleTimeout(session, timeoutMs, now)) continue
           sessions[session.id] = {
             ...session,
             phase: 'idle',

@@ -267,6 +267,7 @@ fn reconcile(
         let existing = store.get_session(id);
         if existing.as_ref().is_some_and(|session| {
             session.phase == turn.phase
+                && session.last_activity_at == Some(turn.updated)
                 && session.description.as_deref() == Some(turn.description)
                 && session.session_title == turn.title
         }) {
@@ -283,6 +284,7 @@ fn reconcile(
             cfg!(target_os = "macos").then(|| "cn.qwenwork.desktop.mac".to_string());
         observed.session_title = turn.title.clone();
         observed.phase = turn.phase.clone();
+        observed.last_activity_at = Some(turn.updated);
         observed.description = Some(turn.description.to_string());
         updates.push(observed);
     }
@@ -306,6 +308,82 @@ mod tests {
         id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
         time_updated INTEGER, data TEXT
     );";
+
+    #[test]
+    fn publishes_new_desk_and_flash_activity_during_an_unchanged_phase() {
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("QwenWork test home");
+        let root = fixture.path();
+        let flash_root = root.join(".harness/flash-cli/qwenwork");
+        std::fs::create_dir_all(&flash_root).unwrap();
+        let desk = Connection::open(root.join(DATABASE)).unwrap();
+        let flash = Connection::open(flash_root.join(FLASH_DATABASE)).unwrap();
+        desk.execute_batch(SCHEMA).unwrap();
+        flash.execute_batch(FLASH_SCHEMA).unwrap();
+        let first = 1_800_000_000_000_i64;
+        let progress = first + 240_000;
+        desk.execute(
+            "INSERT INTO desk_turns VALUES ('desk', 'in_progress', 1, ?1)",
+            [first],
+        )
+        .unwrap();
+        flash
+            .execute(
+                "INSERT INTO session VALUES ('flash', 'Working', ?1, NULL, NULL)",
+                [first],
+            )
+            .unwrap();
+        flash
+            .execute_batch(&format!(
+                r#"INSERT INTO message VALUES
+               ('user', 'flash', {first}, {first}, '{{"role":"user"}}'),
+               ('reply', 'flash', {first}, {first}, '{{"role":"assistant","parentID":"user"}}');"#,
+            ))
+            .unwrap();
+        let store = SessionStore::new();
+        let mut visible = HashSet::new();
+        let mut cached = HashMap::new();
+        let mut observe = |at| {
+            reconcile(
+                &store,
+                &mut visible,
+                &mut cached,
+                read_recent_turns(root, at),
+                at,
+            );
+        };
+        observe(first);
+        assert_eq!(store.update_request_count(), 1);
+        desk.execute("UPDATE desk_turns SET updated_at = ?1", [progress])
+            .unwrap();
+        flash
+            .execute(
+                "UPDATE message SET time_updated = ?1 WHERE id = 'reply'",
+                [progress],
+            )
+            .unwrap();
+
+        observe(progress);
+        assert_eq!(
+            store.update_request_count(),
+            2,
+            "activity alone must publish one snapshot"
+        );
+        for id in ["qwenwork-cn:desk", "qwenwork-cn:flash:flash"] {
+            let session = store.get_session(id).unwrap();
+            assert_eq!(session.phase, SessionPhase::Processing);
+            assert_eq!(
+                serde_json::to_value(session).unwrap()["lastActivityAt"],
+                progress
+            );
+        }
+        observe(progress + 2_000);
+        assert_eq!(
+            store.update_request_count(),
+            2,
+            "unchanged activity should stay quiet"
+        );
+    }
 
     #[test]
     fn flash_uses_prompt_and_reply_activity_when_session_metadata_is_stale() {

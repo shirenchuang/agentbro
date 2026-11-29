@@ -196,6 +196,7 @@ function transformSession(bs: BackendSession): SessionState {
     terminal: bs.terminal,
     phase: bs.phase as SessionState['phase'],
     startedAt: bs.startedAt,
+    lastActivityAt: bs.lastActivityAt ?? undefined,
     duration: bs.duration,
     tokens: bs.tokens,
     rateLimits: bs.rateLimits ?? undefined,
