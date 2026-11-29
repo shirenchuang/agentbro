@@ -307,6 +307,70 @@ function Find-VisibleIsland {
     }
 }
 
+function Test-CoveredIslandHover([IntPtr]$WindowHandle, [Windows.Automation.AutomationElement]$Region) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $desktop = [Windows.Automation.AutomationElement]::RootElement.Current.BoundingRectangle
+    if (-not [AgentBroSmokeInput]::SetCursorPos([int]$desktop.Left + 24, [int]$desktop.Bottom - 70)) {
+        throw 'Could not move the pointer away before covering the Island'
+    }
+    $scale = [AgentBroSmokeInput]::GetDpiForWindow($WindowHandle) / 96.0
+    $native = Wait-IslandValue 'the compact Island before covering it' {
+        $bounds = $Region.Current.BoundingRectangle
+        $frame = [AgentBroSmokeInput+Rect]::new()
+        if (-not $bounds.IsEmpty -and $bounds.Height -le 68 * $scale -and
+            [AgentBroSmokeInput]::GetWindowRect($WindowHandle, [ref]$frame)) { $frame }
+    }
+    $x = [int](($native.Left + $native.Right) / 2)
+    $y = $native.Top + [int](12 * $scale)
+    $cover = [Windows.Forms.Form]::new()
+    try {
+        $cover.Text = 'Island cover fixture'
+        $cover.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
+        $cover.StartPosition = [Windows.Forms.FormStartPosition]::Manual
+        $cover.ShowInTaskbar = $false
+        $cover.TopMost = $true
+        $cover.Bounds = [Drawing.Rectangle]::new($x - 100, $y - 12, 200, 180)
+        $cover.Show()
+        $coverHandle = $cover.Handle
+        $activationY = $y + 120
+        if ([AgentBroSmokeInput]::WindowAtPoint($x, $activationY) -ne $coverHandle -or
+            -not [AgentBroSmokeInput]::SetCursorPos($x, $activationY)) {
+            throw 'Could not reach the covering window outside the Island'
+        }
+        [AgentBroSmokeInput]::Click()
+        $null = Wait-IslandValue 'the covering window in the foreground' {
+            [Windows.Forms.Application]::DoEvents()
+            [AgentBroSmokeInput]::GetForegroundWindow() -eq $coverHandle
+        }
+        if ([AgentBroSmokeInput]::WindowAtPoint($x, $y) -ne $coverHandle -or
+            -not [AgentBroSmokeInput]::SetCursorPos($x, $y)) {
+            throw 'The covering window did not receive the pointer over the Island'
+        }
+
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            [Windows.Forms.Application]::DoEvents()
+            $bounds = $Region.Current.BoundingRectangle
+            if ((-not $bounds.IsEmpty -and $bounds.Height -gt 68 * $scale) -or
+                [AgentBroSmokeInput]::GetForegroundWindow() -ne $coverHandle) {
+                throw "The covered Island reacted to hover at ($x, $y). Panel height: $($bounds.Height). $([AgentBroSmokeInput]::DescribeForegroundFocus())."
+            }
+            Start-Sleep -Milliseconds 60
+        } while ($timer.Elapsed.TotalMilliseconds -lt 1500)
+    } finally {
+        $cover.Dispose()
+    }
+    $null = Wait-IslandValue 'the Island expanded at the same point after uncovering it' {
+        $point = [AgentBroSmokeInput+Point]::new()
+        if (-not [AgentBroSmokeInput]::GetCursorPos([ref]$point) -or $point.X -ne $x -or $point.Y -ne $y) {
+            throw 'The pointer moved while verifying uncovered hover'
+        }
+        $bounds = $Region.Current.BoundingRectangle
+        -not $bounds.IsEmpty -and $bounds.Height -gt 68 * $scale
+    }
+    Write-Output 'Windows left the Island compact and kept focus on the covering window. Hover resumed at the same point after uncovering it.'
+}
+
 function Move-ToIslandHoverPoint([IntPtr]$WindowHandle, [Windows.Automation.AutomationElement]$Region) {
     $native = [AgentBroSmokeInput+Rect]::new()
     $dpi = [AgentBroSmokeInput]::GetDpiForWindow($WindowHandle)
@@ -1443,6 +1507,7 @@ try {
         $islandWindow = Wait-IslandValue 'the visible native Island region after the display mode change' { Find-VisibleIsland }
     }
     $island = $islandWindow.Element
+    Test-CoveredIslandHover $islandWindow.Handle $island
     Move-ToIslandHoverPoint $islandWindow.Handle $island
     if ($VerifyQwenWork) {
         Test-InstalledQwenWork $island

@@ -1913,10 +1913,19 @@ async fn is_cursor_over_notch(
         let right = left + hit_width.min(window_width_logical);
         let bottom = top + hit_height.min(window_height_logical);
 
-        Ok(cursor_x_logical >= left
+        let inside = cursor_x_logical >= left
             && cursor_x_logical <= right
             && cursor_y_logical >= top
-            && cursor_y_logical <= bottom)
+            && cursor_y_logical <= bottom;
+        #[cfg(target_os = "windows")]
+        if inside {
+            return platform::windows_display::window_is_uncovered_at(
+                &window,
+                cursor_x as i32,
+                cursor_y as i32,
+            );
+        }
+        Ok(inside)
     })
 }
 
