@@ -177,6 +177,44 @@ describe('sessionStore backend overlays', () => {
     store.replaceAllSessions([stale])
     expect(getRequest(useSessionStore.getState().sessions.s1)).toBe('next')
     expect(useSessionStore.getState().activeOverlay?.type).toBe(kind)
+
+    const permission = { toolUseId: 'new-permission', toolName: 'Read', toolInput: 'notes.txt' }
+    store.replaceAllSessions([{ ...stale, phase: 'waiting_approval', pendingPermission: permission }])
+    expect(getRequest(useSessionStore.getState().sessions.s1)).toBe('next')
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(permission)
+    expect(useSessionStore.getState().overlayQueue).toContainEqual(expect.objectContaining({ data: permission }))
+  })
+
+  it('applies new and withdrawn requests alongside an acknowledged permission', () => {
+    const permission = { toolUseId: 'resolved', toolName: 'Read', toolInput: 'notes.txt' }
+    const question = { toolUseId: 'question', question: 'Continue?', options: ['Yes'] }
+    const approval = session({ phase: 'waiting_approval', pendingPermission: permission })
+    const store = useSessionStore.getState()
+    store.replaceAllSessions([approval])
+    store.clearPermission('s1', permission)
+
+    store.replaceAllSessions([{ ...approval, pendingQuestion: question, description: 'Waiting for input' }])
+    expect(useSessionStore.getState().sessions.s1).toMatchObject({
+      phase: 'waiting_input', pendingQuestion: question, description: 'Waiting for input',
+    })
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
+    expect(useSessionStore.getState().activeOverlay?.data).toEqual(question)
+
+    store.replaceAllSessions([approval])
+    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    expect(useSessionStore.getState().sessions.s1.phase).toBe('processing')
+    expect(useSessionStore.getState().activeOverlay).toBeNull()
+  })
+
+  it('keeps the waiting state when clearing a permission with a question still present', () => {
+    const permission = { toolUseId: 'permission', toolName: 'Read', toolInput: 'notes.txt' }
+    const question = { toolUseId: 'question', question: 'Continue?', options: ['Yes'] }
+    const store = useSessionStore.getState()
+    store.replaceAllSessions([session({ phase: 'waiting_approval', pendingPermission: permission, pendingQuestion: question })])
+    store.clearPermission('s1', permission)
+
+    expect(useSessionStore.getState().sessions.s1).toMatchObject({ phase: 'waiting_input', pendingQuestion: question })
+    expect(useSessionStore.getState().activeOverlay?.data).toEqual(question)
   })
 
   it('keeps acknowledged request IDs scoped to the session and interaction type', async () => {

@@ -107,14 +107,44 @@ function rememberAcknowledgedId(
   })
 }
 
-function hasAcknowledgedInteraction(session: SessionState, acknowledged: AcknowledgedIds | undefined): boolean {
-  if (!acknowledged) return false
-  const pendingIds = [
-    ['permission', session.pendingPermission?.toolUseId],
-    ['question', session.pendingQuestion?.toolUseId],
-    ['plan', session.planRequestId],
-  ] as const
-  return pendingIds.some(([kind, id]) => id && acknowledged[kind]?.includes(id))
+function isWaitingPhase(phase: SessionState['phase']) {
+  return phase === 'waiting_approval' || phase === 'waiting_input'
+}
+
+function reconcileWaitingPhase(session: SessionState, fallback: SessionState['phase'] = 'processing'): SessionState {
+  if (!isWaitingPhase(session.phase)) return session
+  const hasApproval = Boolean(session.pendingPermission || session.planRequestId || session.planTitle || session.planContent)
+  const hasQuestion = Boolean(session.pendingQuestion || session.permissionInHostApp)
+  if (session.phase === 'waiting_approval' ? hasApproval : hasQuestion) return session
+  const phase = hasApproval ? 'waiting_approval' : hasQuestion ? 'waiting_input' : fallback
+  return { ...session, phase, unattendedSince: isWaitingPhase(phase) ? session.unattendedSince : undefined }
+}
+
+function reconcileAcknowledgedInteractions(
+  incoming: SessionState,
+  existing: SessionState | undefined,
+  acknowledged: AcknowledgedIds | undefined,
+): SessionState {
+  if (!acknowledged) return incoming
+  const permission = incoming.pendingPermission?.toolUseId
+  const question = incoming.pendingQuestion?.toolUseId
+  const plan = incoming.planRequestId
+  const stalePermission = permission && acknowledged.permission?.includes(permission)
+  const staleQuestion = question && acknowledged.question?.includes(question)
+  const stalePlan = plan && acknowledged.plan?.includes(plan)
+  if (!stalePermission && !staleQuestion && !stalePlan) return incoming
+
+  const next = { ...incoming }
+  if (stalePermission) next.pendingPermission = existing?.pendingPermission
+  if (staleQuestion) next.pendingQuestion = existing?.pendingQuestion
+  if (stalePlan) {
+    next.planRequestId = existing?.planRequestId
+    next.planTitle = existing?.planTitle
+    next.planContent = existing?.planContent
+    next.planPermissions = existing?.planPermissions
+  }
+  const fallback = existing && !isWaitingPhase(existing.phase) ? existing.phase : 'processing'
+  return reconcileWaitingPhase(next, fallback)
 }
 
 function samePermission(first: PermissionIdentity | undefined, second: PermissionIdentity | undefined): boolean {
@@ -1018,13 +1048,10 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
 
     set((state) => {
       const sessions: Record<string, SessionState> = {}
-      for (const incoming of newSessions) {
-        const prev = prevState.sessions[incoming.id]
-        const existing = state.sessions[incoming.id]
-        if (existing && hasAcknowledgedInteraction(incoming, state.acknowledgedInteractionIds.get(incoming.id))) {
-          sessions[incoming.id] = existing
-          continue
-        }
+      for (const snapshot of newSessions) {
+        const prev = prevState.sessions[snapshot.id]
+        const existing = state.sessions[snapshot.id]
+        const incoming = reconcileAcknowledgedInteractions(snapshot, existing, state.acknowledgedInteractionIds.get(snapshot.id))
         const enteredIdle = incoming.phase === 'idle' && existing?.phase !== 'idle'
         const enteredDone = incoming.phase === 'done' && existing?.phase !== 'done'
         const lastUserMessageChanged = Boolean(incoming.lastUserMessage)
@@ -1291,7 +1318,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       }
       const sessions = {
         ...state.sessions,
-        [sessionId]: { ...session, phase: 'processing' as const, pendingPermission: undefined, unattendedSince: undefined },
+        [sessionId]: reconcileWaitingPhase({ ...session, pendingPermission: undefined }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'permission'))
       return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
@@ -1306,13 +1333,9 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       if (!sameQuestion(session.pendingQuestion, question)) {
         return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
       }
-      let phase = session.phase
-      if (phase === 'waiting_input') {
-        phase = session.pendingPermission || session.planTitle || session.planContent ? 'waiting_approval' : 'processing'
-      }
       const sessions = {
         ...state.sessions,
-        [sessionId]: { ...session, phase, pendingQuestion: undefined, unattendedSince: phase === 'processing' ? undefined : session.unattendedSince },
+        [sessionId]: reconcileWaitingPhase({ ...session, pendingQuestion: undefined }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'question'))
       return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
@@ -1327,21 +1350,15 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       if (!samePlan(plan, session)) {
         return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
       }
-      let phase = session.phase
-      if (phase === 'waiting_approval' && !session.pendingPermission) {
-        phase = session.pendingQuestion ? 'waiting_input' : 'processing'
-      }
       const sessions = {
         ...state.sessions,
-        [sessionId]: {
+        [sessionId]: reconcileWaitingPhase({
           ...session,
-          phase,
           planRequestId: undefined,
           planTitle: undefined,
           planContent: undefined,
           planPermissions: undefined,
-          unattendedSince: phase === 'processing' ? undefined : session.unattendedSince,
-        },
+        }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'plan'))
       return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
