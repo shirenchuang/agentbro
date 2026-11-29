@@ -38,6 +38,20 @@ struct DistributionReplacement<'a> {
     managed_target_id: Option<&'a str>,
 }
 
+enum PackClaimScope<'a> {
+    Agent(&'a str),
+    ObsoleteForAgent(&'a str),
+    Member(&'a str),
+}
+
+struct PackRemovalClaim {
+    id: String,
+    target_id: String,
+    agent_id: String,
+    target_path: String,
+    has_other_claims: bool,
+}
+
 struct PreparedCenterSkillImport {
     preview: AddCenterSkillPreview,
     source_ref: Option<String>,
@@ -2806,31 +2820,6 @@ impl Service {
             )
             .map(|n| n as usize)
             .map_err(|e| e.to_string())
-        })
-    }
-
-    fn ensure_direct_claim_for_target(&self, target_id: &str) -> Result<(), String> {
-        let now = db::now_iso();
-        self.db.with_conn(|c| {
-            let exists = c
-                .query_row(
-                    "SELECT 1 FROM skill_target_claims WHERE target_id = ?1 AND claim_type = 'direct'",
-                    params![target_id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .is_some();
-            if exists {
-                return Ok(());
-            }
-            c.execute(
-                "INSERT INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
-                 VALUES (?1, ?2, 'direct', NULL, ?3)",
-                params![format!("clm-{}", uuid_short()), target_id, now],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
         })
     }
 
@@ -5898,7 +5887,7 @@ impl Service {
             return self.mark_pack_agent_status(pack_id, agent_id, revision, "synced", None);
         }
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        self.db.transaction(|tx| {
+        self.pack_removal_transaction(|tx, stage| {
             let current_revision: i64 = tx
                 .query_row(
                     "SELECT revision FROM skill_packs WHERE id = ?1",
@@ -5907,38 +5896,14 @@ impl Service {
                 )
                 .map_err(|error| error.to_string())?;
             if current_revision != revision {
-                return Err("Skill Pack membership changed. Sync the current revision again.".into());
+                return Err(
+                    "Skill Pack membership changed. Sync the current revision again.".into(),
+                );
             }
-            let mut stmt = tx.prepare(
-                "SELECT c.id, t.id, t.target_path, EXISTS (
-                    SELECT 1 FROM skill_target_claims other
-                    WHERE other.target_id = t.id AND other.id <> c.id
-                 )
-                 FROM skill_target_claims c JOIN skill_targets t ON t.id = c.target_id
-                 WHERE c.pack_id = ?1 AND t.agent_id = ?2 AND NOT EXISTS (
-                    SELECT 1 FROM skill_pack_members m WHERE m.pack_id = ?1 AND m.skill_id = t.skill_id
-                 )",
-            ).map_err(|error| error.to_string())?;
-            let obsolete = stmt
-                .query_map(params![pack_id, agent_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                })
-                .map_err(|error| error.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|error| error.to_string())?;
-
-            for (claim_id, target_id, target_path, has_other_claims) in obsolete {
-                if has_other_claims {
-                    tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [claim_id])
-                        .map_err(|error| error.to_string())?;
-                } else {
-                    self.remove_target_with_claims(tx, &target_id, agent_id, &target_path, fsutil::remove_path)?;
-                }
+            for claim in
+                pack_removal_claims(tx, pack_id, PackClaimScope::ObsoleteForAgent(agent_id))?
+            {
+                self.remove_pack_claim(tx, &claim, false, stage)?;
             }
             Self::write_pack_agent_status(tx, pack_id, agent_id, revision, "synced", None)
         })
@@ -6104,73 +6069,73 @@ impl Service {
         result
     }
 
-    /// Revoke a pack from an agent: remove only the pack's claims; delete the
-    /// target file only if no claims remain.
+    fn pack_removal_transaction<T>(
+        &self,
+        operation: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &mut fsutil::StageSkillRemoval<'_>,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.db.with_conn(|conn| {
+            fsutil::with_staged_skill_removals(|stage| {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|error| error.to_string())?;
+                let result = operation(&tx, stage)?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(result)
+            })
+        })
+    }
+
+    fn remove_pack_claim(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        claim: &PackRemovalClaim,
+        keep_standalone: bool,
+        stage: &mut fsutil::StageSkillRemoval<'_>,
+    ) -> Result<bool, String> {
+        if !keep_standalone && !claim.has_other_claims {
+            self.remove_target_with_claims(
+                tx,
+                &claim.target_id,
+                &claim.agent_id,
+                &claim.target_path,
+                stage,
+            )?;
+            return Ok(true);
+        }
+        if keep_standalone {
+            insert_target_claim(tx, &claim.target_id, &ClaimOrigin::Direct, &db::now_iso())?;
+        }
+        tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [&claim.id])
+            .map_err(|error| error.to_string())?;
+        Ok(false)
+    }
+
     pub fn remove_skill_pack_from_agent(
         &self,
         pack_id: &str,
         agent_id: &str,
     ) -> Result<RevokeResult, String> {
         let owner = agent_meta::skill_target_owner(agent_id);
-        let result = self.db.with_conn(|conn| {
-            fsutil::with_staged_skill_removals(|stage| {
-                let tx = conn
-                    .unchecked_transaction()
-                    .map_err(|error| error.to_string())?;
-                let claims = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT c.id, t.id, t.target_path, EXISTS (
-                            SELECT 1 FROM skill_target_claims other
-                            WHERE other.target_id = t.id AND other.id <> c.id
-                         )
-                         FROM skill_target_claims c JOIN skill_targets t ON t.id = c.target_id
-                         WHERE c.pack_id = ?1 AND t.agent_id = ?2
-                         ORDER BY t.target_path",
-                        )
-                        .map_err(|error| error.to_string())?;
-                    let rows = stmt
-                        .query_map(params![pack_id, owner], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, bool>(3)?,
-                            ))
-                        })
-                        .map_err(|error| error.to_string())?;
-                    rows.collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(|error| error.to_string())?
-                };
-                let mut removed_targets = 0;
-                for (claim_id, target_id, target_path, has_other_claims) in &claims {
-                    if *has_other_claims {
-                        tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [claim_id])
-                            .map_err(|error| error.to_string())?;
-                    } else {
-                        self.remove_target_with_claims(
-                            &tx,
-                            target_id,
-                            owner,
-                            target_path,
-                            &mut *stage,
-                        )?;
-                        removed_targets += 1;
-                    }
-                }
-                tx.execute(
-                    "DELETE FROM skill_pack_agent_syncs WHERE pack_id = ?1 AND agent_id = ?2",
-                    params![pack_id, owner],
-                )
-                .map_err(|error| error.to_string())?;
-                tx.commit().map_err(|error| error.to_string())?;
-                Ok(RevokeResult {
-                    pack_id: pack_id.to_string(),
-                    agent_id: agent_id.to_string(),
-                    removed_claims: claims.len(),
-                    removed_targets,
-                    preserved_targets: claims.len() - removed_targets,
-                })
+        let result = self.pack_removal_transaction(|tx, stage| {
+            let claims = pack_removal_claims(tx, pack_id, PackClaimScope::Agent(owner))?;
+            let mut removed_targets = 0;
+            for claim in &claims {
+                removed_targets += usize::from(self.remove_pack_claim(tx, claim, false, stage)?);
+            }
+            tx.execute(
+                "DELETE FROM skill_pack_agent_syncs WHERE pack_id = ?1 AND agent_id = ?2",
+                params![pack_id, owner],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(RevokeResult {
+                pack_id: pack_id.to_string(),
+                agent_id: agent_id.to_string(),
+                removed_claims: claims.len(),
+                removed_targets,
+                preserved_targets: claims.len() - removed_targets,
             })
         })?;
         if let Err(error) = self.scan_one_agent_into_db(agent_id) {
@@ -6189,53 +6154,26 @@ impl Service {
         if pack_id == DEFAULT_SKILL_PACK_ID {
             return Err("全量技能包始终包含中心库全部 Skills，不能编辑成员。".to_string());
         }
-        // Are there pack claims for this skill under this pack?
-        let applied = self.pack_applied_agent_count(pack_id)?;
-        if applied > 0 {
-            // revoke this skill's pack claims across all agents
-            let targets = self.db.with_conn(|c| {
-                let mut stmt = c
-                    .prepare(
-                        "SELECT t.id, t.agent_id FROM skill_target_claims c
-                         JOIN skill_targets t ON t.id = c.target_id
-                         WHERE c.pack_id = ?1 AND t.skill_id = ?2",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![pack_id, skill_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| e.to_string())?;
-                let mut v = Vec::new();
-                for r in rows {
-                    v.push(r.map_err(|e| e.to_string())?);
-                }
-                Ok(v)
-            })?;
-            for (target_id, agent_id) in targets {
-                if !also_remove_targets {
-                    self.ensure_direct_claim_for_target(&target_id)?;
-                }
-                self.db.with_conn(|c| {
-                    c.execute(
-                        "DELETE FROM skill_target_claims WHERE target_id = ?1 AND pack_id = ?2",
-                        params![target_id, pack_id],
-                    )
-                    .map_err(|e| e.to_string())
-                })?;
-                if also_remove_targets && self.count_claims(&target_id)? == 0 {
-                    self.remove_target_completely(&target_id)?;
-                }
-                self.scan_one_agent_into_db(&agent_id)?;
+        let agents = self.pack_removal_transaction(|tx, stage| {
+            let mut agents = BTreeSet::new();
+            for claim in pack_removal_claims(tx, pack_id, PackClaimScope::Member(skill_id))? {
+                self.remove_pack_claim(tx, &claim, !also_remove_targets, stage)?;
+                agents.insert(claim.agent_id);
             }
-        }
-        self.db.with_conn(|c| {
-            c.execute(
+            tx.execute(
                 "DELETE FROM skill_pack_members WHERE pack_id = ?1 AND skill_id = ?2",
                 params![pack_id, skill_id],
             )
-            .map_err(|e| e.to_string())
+            .map_err(|error| error.to_string())?;
+            Ok(agents)
         })?;
+        for agent_id in agents {
+            if let Err(error) = self.scan_one_agent_into_db(&agent_id) {
+                log::warn!(
+                    "Could not refresh Agent '{agent_id}' after Skill Pack member removal: {error}"
+                );
+            }
+        }
         self.refresh_snapshot_best_effort();
         Ok(())
     }
@@ -7222,6 +7160,47 @@ fn migrate_center_skills_best_effort(source: &Path, target: &Path) {
             );
         }
     }
+}
+
+fn pack_removal_claims(
+    conn: &rusqlite::Connection,
+    pack_id: &str,
+    scope: PackClaimScope<'_>,
+) -> Result<Vec<PackRemovalClaim>, String> {
+    let (condition, value) = match scope {
+        PackClaimScope::Agent(agent) => ("t.agent_id = ?2", agent),
+        PackClaimScope::Member(skill) => ("t.skill_id = ?2", skill),
+        PackClaimScope::ObsoleteForAgent(agent) => (
+            "t.agent_id = ?2 AND NOT EXISTS (
+                SELECT 1 FROM skill_pack_members m WHERE m.pack_id = ?1 AND m.skill_id = t.skill_id
+             )",
+            agent,
+        ),
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT c.id, t.id, t.agent_id, t.target_path, EXISTS (
+                SELECT 1 FROM skill_target_claims other
+                WHERE other.target_id = t.id AND other.id <> c.id
+             )
+             FROM skill_target_claims c JOIN skill_targets t ON t.id = c.target_id
+             WHERE c.pack_id = ?1 AND {condition}
+             ORDER BY t.agent_id, t.target_path",
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![pack_id, value], |row| {
+            Ok(PackRemovalClaim {
+                id: row.get(0)?,
+                target_id: row.get(1)?,
+                agent_id: row.get(2)?,
+                target_path: row.get(3)?,
+                has_other_claims: row.get(4)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())
 }
 
 fn insert_target_claim(

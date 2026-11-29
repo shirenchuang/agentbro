@@ -2697,6 +2697,180 @@ fn windows_skill_paths_pack_revocation_restores_files_and_claims_on_commit_failu
 }
 
 #[test]
+fn windows_skill_paths_pack_cleanup_restores_old_members_when_sync_finalization_fails() {
+    let (_home, svc, _lock) = fresh_service("pack-sync-cleanup-rollback");
+    let old_members = ["old-first", "old-second"];
+    for skill in old_members.into_iter().chain(["replacement"]) {
+        add_center_test_skill(&svc, skill, skill);
+    }
+    let mut pack = UpsertPackInput {
+        id: "team".into(),
+        name: "Team".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        skill_ids: old_members.map(String::from).into(),
+    };
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    svc.apply_skill_pack(&pack.id, vec!["codex".into()], "copy".into())
+        .unwrap();
+    pack.skill_ids = vec!["replacement".into()];
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    let agent = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TABLE reject_sync_commit (
+                   pack_id TEXT REFERENCES skill_packs(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER reject_pack_sync AFTER UPDATE ON skill_pack_agent_syncs
+                   WHEN NEW.status = 'synced'
+                   BEGIN INSERT INTO reject_sync_commit VALUES ('missing-pack'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let failed = svc.sync_skill_pack_to_agents(&pack.id, vec![]).unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed.agents[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("FOREIGN KEY"));
+    let detail = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(detail.applied_agents[0].synced_revision, 1);
+    for skill in old_members {
+        let target = &svc.get_skill_detail(skill).unwrap().targets[0];
+        assert_eq!(target.claims[0].pack_id.as_deref(), Some(pack.id.as_str()));
+        assert_eq!(
+            fs::read_to_string(agent.join(skill).join("reference.md")).unwrap(),
+            "center"
+        );
+    }
+    let replacement = svc.get_skill_detail("replacement").unwrap().targets[0]
+        .id
+        .clone();
+    assert!(agent.join("replacement/SKILL.md").is_file());
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_pack_sync; DROP TABLE reject_sync_commit;")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let synced = svc.sync_skill_pack_to_agents(&pack.id, vec![]).unwrap();
+    assert_eq!(synced.status, "synced");
+    assert_eq!(
+        svc.get_skill_detail("replacement").unwrap().targets[0].id,
+        replacement
+    );
+    for skill in old_members {
+        let detail = svc.get_skill_detail(skill).unwrap();
+        assert!(detail.targets.is_empty());
+        assert!(Path::new(&detail.summary.center_path)
+            .join("SKILL.md")
+            .is_file());
+        assert!(!agent.join(skill).exists());
+    }
+}
+
+#[test]
+fn windows_skill_paths_pack_cleanup_rolls_back_explicit_member_removal() {
+    let (_home, svc, _lock) = fresh_service("pack-member-cleanup-rollback");
+    let center = add_center_test_skill(&svc, "demo", "demo");
+    let agents = ["codex", "claude-code"];
+    svc.upsert_skill_pack(UpsertPackInput {
+        id: "team".into(),
+        name: "Team".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        skill_ids: vec!["demo".into()],
+    })
+    .unwrap();
+    svc.apply_skill_pack("team", agents.map(String::from).into(), "copy".into())
+        .unwrap();
+    let direct = svc
+        .preview_distribute_skill(
+            vec!["demo".into()],
+            vec!["claude-code".into()],
+            "copy".into(),
+        )
+        .unwrap();
+    svc.execute_distribute_skill(direct, ClaimOrigin::Direct)
+        .unwrap();
+    let before = svc.get_skill_detail("demo").unwrap().targets;
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_pack_member_removal BEFORE DELETE ON skill_pack_members
+             BEGIN SELECT RAISE(ABORT, 'test Pack member failure'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    for remove_files in [false, true] {
+        let error = svc
+            .remove_skill_from_pack("team", "demo", remove_files)
+            .unwrap_err();
+        assert!(error.contains("test Pack member failure"), "{error}");
+        assert_eq!(
+            svc.get_skill_pack_detail("team").unwrap().members[0].skill_id,
+            "demo"
+        );
+        let targets = svc.get_skill_detail("demo").unwrap().targets;
+        assert_eq!(targets.len(), before.len());
+        for target in targets {
+            let previous = before.iter().find(|old| old.id == target.id).unwrap();
+            assert_eq!(
+                target
+                    .claims
+                    .iter()
+                    .map(|claim| &claim.id)
+                    .collect::<Vec<_>>(),
+                previous
+                    .claims
+                    .iter()
+                    .map(|claim| &claim.id)
+                    .collect::<Vec<_>>()
+            );
+            assert!(Path::new(&target.target_path).join("SKILL.md").is_file());
+        }
+    }
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_pack_member_removal")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    svc.remove_skill_from_pack("team", "demo", true).unwrap();
+    assert!(svc
+        .get_skill_pack_detail("team")
+        .unwrap()
+        .members
+        .is_empty());
+    let targets = svc.get_skill_detail("demo").unwrap().targets;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].agent_id, "claude-code");
+    assert_eq!(targets[0].claims.len(), 1);
+    assert_eq!(targets[0].claims[0].claim_type, "direct");
+    assert!(Path::new(&targets[0].target_path)
+        .join("SKILL.md")
+        .is_file());
+    assert!(center.join("SKILL.md").is_file());
+    let codex = before
+        .iter()
+        .find(|target| target.agent_id == "codex")
+        .unwrap();
+    assert!(!Path::new(&codex.target_path).exists());
+}
+
+#[test]
 fn apply_pack_is_idempotent() {
     let (_home, svc, _lock) = fresh_service("idempotent");
     let src = write_skill(&svc.home.join("s"), "auth", "skill-authoring", Some("v1"));
