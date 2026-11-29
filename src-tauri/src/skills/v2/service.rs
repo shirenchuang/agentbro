@@ -2608,35 +2608,44 @@ impl Service {
         input: &AddCenterSkillInput,
         source_ref: Option<&str>,
     ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            Self::record_center_source(tx, skill_id, dest, source_dir, input, source_ref)
+        })
+    }
+
+    fn record_center_source(
+        tx: &rusqlite::Transaction<'_>,
+        skill_id: &str,
+        dest: &Path,
+        source_dir: &Path,
+        input: &AddCenterSkillInput,
+        source_ref: Option<&str>,
+    ) -> Result<(), String> {
         let fm = fsutil::read_frontmatter(dest);
         let hash = fsutil::hash_dir(dest);
         let now = db::now_iso();
         let source_uri = source_uri_for_candidate(input, source_dir);
-        self.db.transaction(|tx| {
-            upsert_skill_full(
-                tx,
-                skill_id,
-                fm.name().unwrap_or(skill_id),
-                fm.description(),
-                "skill",
-                &dest.display().to_string(),
-                &hash,
-                &serde_json::to_value(&fm.map).map_err(|e| e.to_string())?,
-                &now,
-            )?;
-            upsert_source(
-                tx,
-                skill_id,
-                &input.source_type,
-                source_uri.as_deref(),
-                source_ref,
-                input.imported_from_agent.as_deref(),
-                input.imported_from_path.as_deref(),
-                "agentbro",
-            )?;
-            Ok(())
-        })?;
-        Ok(())
+        upsert_skill_full(
+            tx,
+            skill_id,
+            fm.name().unwrap_or(skill_id),
+            fm.description(),
+            "skill",
+            &dest.display().to_string(),
+            &hash,
+            &serde_json::to_value(&fm.map).map_err(|e| e.to_string())?,
+            &now,
+        )?;
+        upsert_source(
+            tx,
+            skill_id,
+            &input.source_type,
+            source_uri.as_deref(),
+            source_ref,
+            input.imported_from_agent.as_deref(),
+            input.imported_from_path.as_deref(),
+            "agentbro",
+        )
     }
 
     fn skill_row(&self, skill_id: &str) -> Result<Option<SkillRow>, String> {
@@ -3818,217 +3827,255 @@ impl Service {
         option: &str,
         renamed_id: Option<String>,
     ) -> Result<String, String> {
+        let _import_guard = self
+            .center_import_lock
+            .lock()
+            .map_err(|_| "Could not lock the Skill library for import.".to_string())?;
         let preview = self.preview_adopt_agent_skill(agent_id, unmanaged_id)?;
         if !preview.options.iter().any(|o| o.value == option) {
             return Err(format!(
                 "Adopt option '{}' is not allowed for '{}'. Re-run preview and choose one of the suggested actions.",
-                option,
-                preview.inferred_skill_id
+                option, preview.inferred_skill_id
             ));
         }
         if option == "skip" {
-            return Ok(preview.inferred_skill_id.clone());
+            return Ok(preview.inferred_skill_id);
         }
+
         let src = Path::new(&preview.skill_path);
-        let shared_root = self.home.join(".agents").join("skills");
-        if agent_id == SHARED_SKILLS_AGENT_ID {
-            ensure_shared_adopt_source_unchanged(&shared_root, src, &preview.hash)?;
-        }
-        let center = self.center_path()?;
-        std::fs::create_dir_all(&center).map_err(|e| format!("center mkdir: {}", e))?;
-        let target_skill_id = match option {
-            "rename" => renamed_id
+        let target_skill_id = if option == "rename" {
+            renamed_id
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("{}-import", preview.inferred_skill_id)),
-            _ => preview.inferred_skill_id.clone(),
+                .unwrap_or_else(|| format!("{}-import", preview.inferred_skill_id))
+        } else {
+            preview.inferred_skill_id.clone()
         };
         let target_skill_id = fsutil::sanitize_id(&target_skill_id);
         if target_skill_id.is_empty() {
             return Err("Renamed skill id cannot be empty.".to_string());
         }
+        let dest = self.center_path()?.join(&target_skill_id);
+        let input = AddCenterSkillInput {
+            source_path: preview.skill_path.clone(),
+            source_type: "agent_import".into(),
+            source_uri: None,
+            imported_from_agent: Some(agent_id.to_string()),
+            imported_from_path: Some(preview.skill_path.clone()),
+            multi: None,
+            import_mode: Some("copy".into()),
+        };
+        if agent_id != SHARED_SKILLS_AGENT_ID {
+            self.adopt_owned_skill(&preview, &dest, &target_skill_id, option, &input)?;
+            return Ok(target_skill_id);
+        }
 
-        // 1. import into center (copy), recording agent_import source
-        let dest = center.join(&target_skill_id);
-        if agent_id == SHARED_SKILLS_AGENT_ID
-            && preview.center_has_same_id
-            && option != "overwrite_center"
-            && option != "rename"
-        {
+        let shared_root = self.home.join(".agents").join("skills");
+        ensure_shared_adopt_source_unchanged(&shared_root, src, &preview.hash)?;
+        if preview.center_has_same_id && option != "overwrite_center" && option != "rename" {
             let expected = preview.center_live_state.as_ref().ok_or_else(|| {
                 "Center skill state is unavailable; the shared source was preserved. Preview the adoption again."
                     .to_string()
             })?;
             ensure_shared_center_unchanged(&dest, expected)?;
         }
-        let mut wrote_center = if agent_id == SHARED_SKILLS_AGENT_ID {
-            prepare_shared_cleanup_destination(
-                &shared_root,
-                src,
-                &dest,
-                &preview.hash,
-                option == "import_cleanup",
-            )?
-        } else {
-            false
-        };
-        if dest.exists() {
-            if option == "overwrite_center" {
-                fsutil::remove_path(&dest)?;
-            } else if option == "rename" {
+        let detached_center = prepare_shared_cleanup_destination(
+            &shared_root,
+            src,
+            &dest,
+            &preview.hash,
+            option == "import_cleanup",
+        )?;
+        if dest.exists() && option != "overwrite_center" && option != "center_over_agent" {
+            if option == "rename" {
                 return Err(format!(
                     "A center skill already exists at '{}'.",
                     dest.display()
                 ));
-            } else if option == "center_over_agent" {
-                // Keep the center copy intact; the target replacement below will
-                // make the agent use this existing directory.
-            } else if !(preview.center_has_same_id && preview.can_quick_adopt) {
+            }
+            if !(preview.center_has_same_id && preview.can_quick_adopt) {
                 return Err(format!(
                     "A different center skill already exists at '{}'. Re-run preview and choose overwrite or rename.",
                     dest.display()
                 ));
-            } else {
-                // Same id + same hash: reuse the existing center copy instead of
-                // deleting and re-importing it.
             }
         }
         if !dest.exists() || option == "overwrite_center" {
-            fsutil::copy_dir_recursive(src, &dest)?;
-            wrote_center = true;
-        }
-        let expected_shared_center_state = if agent_id == SHARED_SKILLS_AGENT_ID {
-            Some(shared_center_live_state(&dest)?)
-        } else {
-            None
-        };
-        let record_center_import =
-            wrote_center || (agent_id == SHARED_SKILLS_AGENT_ID && option == "import_cleanup");
-        if record_center_import {
-            let now = db::now_iso();
-            let fm = fsutil::read_frontmatter(&dest);
-            let hash = fsutil::hash_dir(&dest);
-            let src_path_str = src.display().to_string();
-            let dest_path_str = dest.display().to_string();
-            self.db.transaction(|tx| {
-                upsert_skill_full(
-                    tx,
-                    &target_skill_id,
-                    fm.name().unwrap_or(&target_skill_id),
-                    fm.description(),
-                    "skill",
-                    &dest_path_str,
-                    &hash,
-                    &serde_json::to_value(&fm.map).map_err(|e| e.to_string())?,
-                    &now,
-                )?;
-                upsert_source(
-                    tx,
-                    &target_skill_id,
-                    "agent_import",
-                    None,
-                    None,
-                    Some(agent_id),
-                    Some(src_path_str.as_str()),
-                    "agentbro",
-                )?;
-                Ok(())
-            })?;
+            let fingerprint = distribution_target_fingerprint(&dest)?;
+            fsutil::replace_skill_directory_checked(
+                &dest,
+                |pending| fsutil::copy_dir_recursive(src, pending),
+                |previous| {
+                    ensure_shared_adopt_source_unchanged(&shared_root, src, &preview.hash)?;
+                    check_distribution_target(previous, &dest, Some(&fingerprint))
+                },
+                |()| self.record_source_after_write(&target_skill_id, &dest, src, &input, None),
+            )?;
+        } else if detached_center || option == "import_cleanup" {
+            self.record_source_after_write(&target_skill_id, &dest, src, &input, None)?;
         }
 
-        // 2. optionally replace agent file
-        match option {
-            "overwrite_center" | "rename" if agent_id == SHARED_SKILLS_AGENT_ID => {
-                ensure_shared_cleanup_ready(
-                    &shared_root,
-                    src,
-                    &preview.hash,
-                    &dest,
-                    expected_shared_center_state.as_ref(),
-                )?;
-                fsutil::remove_path(src)?;
-            }
-            "center_over_agent" if agent_id == SHARED_SKILLS_AGENT_ID => {
-                ensure_shared_cleanup_ready(
-                    &shared_root,
-                    src,
-                    &preview.hash,
-                    &dest,
-                    expected_shared_center_state.as_ref(),
-                )?;
-                fsutil::remove_path(src)?;
-            }
-            "import_keep" | "overwrite_center" | "rename" => {
-                let actual_mode = existing_target_mode(src);
-                self.upsert_target_managed(
-                    agent_id,
-                    &target_skill_id,
-                    src,
-                    actual_mode,
-                    actual_mode,
-                )?;
-            }
-            "import_link" => {
-                fsutil::remove_path(src)?;
-                let actual_mode = if fsutil::try_symlink(&dest, src)? {
-                    "link"
-                } else if self.effective_link_fail_policy()? == "copy" {
-                    fsutil::copy_dir_recursive(&dest, src)?;
-                    "copy"
-                } else {
-                    return Err(format!(
-                        "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
-                        src.display()
-                    ));
-                };
-                self.upsert_target_managed(agent_id, &target_skill_id, src, "link", actual_mode)?;
-            }
-            "center_over_agent" => {
-                fsutil::remove_path(src)?;
-                let actual_mode = if fsutil::try_symlink(&dest, src)? {
-                    "link"
-                } else if self.effective_link_fail_policy()? == "copy" {
-                    fsutil::copy_dir_recursive(&dest, src)?;
-                    "copy"
-                } else {
-                    return Err(format!(
-                        "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
-                        src.display()
-                    ));
-                };
-                self.upsert_target_managed(agent_id, &target_skill_id, src, "link", actual_mode)?;
-            }
-            "import_copy" => {
-                fsutil::remove_path(src)?;
-                fsutil::copy_dir_recursive(&dest, src)?;
-                self.upsert_target_managed(agent_id, &target_skill_id, src, "copy", "copy")?;
-            }
-            "import_cleanup" => {
-                if agent_id != SHARED_SKILLS_AGENT_ID {
-                    return Err(
-                        "Cleanup import is only available for shared .agents skills.".into(),
-                    );
-                }
-                ensure_shared_cleanup_ready(
-                    &shared_root,
-                    src,
-                    &preview.hash,
-                    &dest,
-                    expected_shared_center_state.as_ref(),
-                )?;
-                fsutil::remove_path(src)?;
-            }
-            _ => {}
-        }
-
-        // 3. clear the unmanaged record
+        let expected_center = shared_center_live_state(&dest)?;
+        ensure_shared_cleanup_ready(
+            &shared_root,
+            src,
+            &preview.hash,
+            &dest,
+            Some(&expected_center),
+        )?;
+        fsutil::remove_path(src)?;
         self.db.with_conn(|c| {
             c.execute(
                 "DELETE FROM unmanaged_items WHERE id = ?1",
-                params![unmanaged_id],
+                [&preview.unmanaged_id],
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            Ok(())
         })?;
         Ok(target_skill_id)
+    }
+
+    fn adopt_owned_skill(
+        &self,
+        preview: &AdoptPreview,
+        center: &Path,
+        skill_id: &str,
+        option: &str,
+        input: &AddCenterSkillInput,
+    ) -> Result<(), String> {
+        let agent_path = Path::new(&preview.skill_path);
+        let center_fingerprint = distribution_target_fingerprint(center)?;
+        let center_exists = center_fingerprint != "missing";
+        let write_center = option == "overwrite_center" || !center_exists;
+        if option == "center_over_agent" {
+            if !fsutil::is_skill_dir(center) {
+                return Err(format!(
+                    "Center skill '{}' is unavailable.",
+                    center.display()
+                ));
+            }
+        } else if center_exists && option != "overwrite_center" {
+            if option == "rename" {
+                return Err(format!(
+                    "A center skill already exists at '{}'.",
+                    center.display()
+                ));
+            }
+            if !(preview.center_has_same_id && preview.can_quick_adopt) {
+                return Err(format!(
+                    "A different center skill already exists at '{}'. Re-run preview and choose overwrite or rename.",
+                    center.display()
+                ));
+            }
+        }
+
+        let agent_fingerprint = distribution_target_fingerprint(agent_path)?;
+        let record = |install_mode, actual_mode| {
+            self.db.transaction(|tx| {
+                if write_center {
+                    Self::record_center_source(tx, skill_id, center, agent_path, input, None)?;
+                }
+                Self::record_managed_target(
+                    tx,
+                    &preview.agent_id,
+                    skill_id,
+                    agent_path,
+                    install_mode,
+                    actual_mode,
+                )?;
+                tx.execute(
+                    "DELETE FROM unmanaged_items WHERE id = ?1",
+                    [&preview.unmanaged_id],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+        };
+
+        let adopt_target = || {
+            if fsutil::hash_dir(agent_path) != preview.hash {
+                return Err(
+                    "Agent skill changed during adoption. Preview the adoption again.".into(),
+                );
+            }
+            let requested_mode = match option {
+                "import_link" | "center_over_agent" => "link",
+                "import_copy" => "copy",
+                _ => {
+                    let mode = existing_target_mode(agent_path);
+                    return record(mode, mode);
+                }
+            };
+            let already_linked =
+                agent_path.is_symlink() && !center.is_symlink() && paths_equal(agent_path, center);
+            if already_linked && requested_mode == "link" {
+                return record("link", "link");
+            }
+            if fsutil::is_path_within(agent_path, center) && !already_linked {
+                return Err(format!(
+                    "Center skill '{}' overlaps the Agent path '{}'.",
+                    center.display(),
+                    agent_path.display()
+                ));
+            }
+            let center_content = fsutil::hash_dir_contents(center);
+            fsutil::replace_skill_directory_checked(
+                agent_path,
+                |pending| {
+                    if requested_mode == "link" && fsutil::try_symlink(center, pending)? {
+                        return Ok("link");
+                    }
+                    if requested_mode == "link" && self.effective_link_fail_policy()? != "copy" {
+                        return Err(format!(
+                            "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
+                            agent_path.display()
+                        ));
+                    }
+                    fsutil::copy_dir_recursive(center, pending)?;
+                    if fsutil::hash_dir_contents(pending) != center_content {
+                        return Err(
+                            "Center skill changed during adoption. Preview the adoption again."
+                                .to_string(),
+                        );
+                    }
+                    Ok("copy")
+                },
+                |previous| {
+                    if fsutil::hash_dir_contents(center) != center_content {
+                        return Err(
+                            "Center skill changed during adoption. Preview the adoption again."
+                                .into(),
+                        );
+                    }
+                    check_distribution_target(previous, agent_path, Some(&agent_fingerprint))
+                },
+                |actual_mode| record(requested_mode, actual_mode),
+            )
+        };
+
+        if write_center {
+            let agent_content = fsutil::hash_dir_contents(agent_path);
+            fsutil::replace_skill_directory_checked(
+                center,
+                |pending| {
+                    fsutil::copy_dir_recursive(agent_path, pending)?;
+                    if fsutil::hash_dir_contents(pending) != agent_content {
+                        return Err(
+                            "Agent skill changed during adoption. Preview the adoption again."
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                },
+                |previous| {
+                    check_distribution_target(agent_path, agent_path, Some(&agent_fingerprint))?;
+                    check_distribution_target(previous, center, Some(&center_fingerprint))
+                },
+                |()| adopt_target(),
+            )
+        } else {
+            check_distribution_target(center, center, Some(&center_fingerprint))?;
+            adopt_target()
+        }
     }
 
     pub fn delete_unmanaged_agent_skill(
@@ -4117,48 +4164,67 @@ impl Service {
         install_mode: &str,
         actual_mode: &str,
     ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            Self::record_managed_target(
+                tx,
+                agent_id,
+                skill_id,
+                target_path,
+                install_mode,
+                actual_mode,
+            )
+        })
+    }
+
+    fn record_managed_target(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        skill_id: &str,
+        target_path: &Path,
+        install_mode: &str,
+        actual_mode: &str,
+    ) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        let center_hash = self
-            .skill_row(skill_id)?
-            .map(|r| r.current_hash)
+        let center_hash = tx
+            .query_row(
+                "SELECT current_hash FROM skills WHERE id = ?1",
+                [skill_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
             .unwrap_or_default();
         let now = db::now_iso();
-        let current_hash = if actual_mode == "copy" {
-            Some(fsutil::hash_dir(target_path))
-        } else {
-            None
-        };
-        self.db.transaction(|tx| {
-            tx.execute(
-                "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode, actual_mode, source_hash, current_hash, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)
-                 ON CONFLICT(skill_id, agent_id, target_path) DO UPDATE SET install_mode = excluded.install_mode, actual_mode = excluded.actual_mode, source_hash = excluded.source_hash, current_hash = excluded.current_hash, updated_at = excluded.updated_at",
-                params![
-                    format!("tgt-{}", uuid_short()),
-                    skill_id,
-                    agent_id,
-                    target_path.display().to_string(),
-                    install_mode,
-                    actual_mode,
-                    center_hash,
-                    current_hash,
-                    now
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
-                 SELECT 'clm-' || ?1, id, 'direct', NULL, ?2 FROM skill_targets
-                 WHERE skill_id = ?3 AND agent_id = ?4 AND target_path = ?5
-                   AND NOT EXISTS (
-                     SELECT 1 FROM skill_target_claims c
-                     WHERE c.target_id = skill_targets.id AND c.claim_type = 'direct'
-                   )",
-                params![uuid_short(), now, skill_id, agent_id, target_path.display().to_string()],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })?;
+        let current_hash = (actual_mode == "copy").then(|| fsutil::hash_dir(target_path));
+
+        tx.execute(
+            "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode, actual_mode, source_hash, current_hash, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)
+             ON CONFLICT(skill_id, agent_id, target_path) DO UPDATE SET install_mode = excluded.install_mode, actual_mode = excluded.actual_mode, source_hash = excluded.source_hash, current_hash = excluded.current_hash, updated_at = excluded.updated_at",
+            params![
+                format!("tgt-{}", uuid_short()),
+                skill_id,
+                agent_id,
+                target_path.display().to_string(),
+                install_mode,
+                actual_mode,
+                center_hash,
+                current_hash,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
+             SELECT 'clm-' || ?1, id, 'direct', NULL, ?2 FROM skill_targets
+             WHERE skill_id = ?3 AND agent_id = ?4 AND target_path = ?5
+               AND NOT EXISTS (
+                 SELECT 1 FROM skill_target_claims c
+                 WHERE c.target_id = skill_targets.id AND c.claim_type = 'direct'
+               )",
+            params![uuid_short(), now, skill_id, agent_id, target_path.display().to_string()],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 

@@ -1393,6 +1393,67 @@ pathlib.Path.mkdir = _agentbro_create_concurrent_target
     }
 
     #[test]
+    fn remote_adoption_restores_the_agent_skill_and_remains_retryable() {
+        const FAIL_AGENT_LINK: &str = r#"
+_agentbro_original_symlink_to = pathlib.Path.symlink_to
+def _agentbro_fail_adopt_link(destination, *args, **kwargs):
+    if ".codex" in destination.parts:
+        raise OSError("injected Agent link failure")
+    return _agentbro_original_symlink_to(destination, *args, **kwargs)
+pathlib.Path.symlink_to = _agentbro_fail_adopt_link
+"#;
+        const FAIL_STATE_WRITE: &str = r#"
+def _agentbro_fail_adopt_save(path, value):
+    raise OSError("injected adoption metadata failure")
+write_json_atomically = _agentbro_fail_adopt_save
+"#;
+        let fixture = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
+            .expect("isolated remote home");
+        let home = fixture.path();
+        let agent = home.join(".codex/skills/demo");
+        let center = home.join(".agentbro/skills/demo");
+        write_remote_skill(&agent, "Demo", "agent version");
+        let original = std::fs::read(agent.join("SKILL.md")).unwrap();
+        let args = serde_json::json!({"agentId":"codex","unmanagedId":"codex::demo","option":"import_link"});
+        let command = "execute_adopt_agent_skill";
+        for (fault, message) in [
+            (FAIL_AGENT_LINK, "injected Agent link failure"),
+            (FAIL_STATE_WRITE, "injected adoption metadata failure"),
+        ] {
+            let error = run_script_error_with_prelude(home, command, args.clone(), fault);
+            assert!(error.contains(message), "{error}");
+            assert_eq!(std::fs::read(agent.join("SKILL.md")).unwrap(), original);
+            assert!(!agent.is_symlink());
+            assert!(!center.exists());
+            assert!(recovery_artifacts(agent.parent().unwrap()).is_empty());
+            assert!(recovery_artifacts(center.parent().unwrap()).is_empty());
+        }
+        let script = render_script(command, args).unwrap().replace(
+            "\ntry:\n    RESPONSE = json_safe(dispatch())",
+            r#"
+_agentbro_original_remove_path = remove_path
+def _agentbro_retain_adopt_backup(path):
+    if pathlib.Path(path).name == "backup":
+        raise OSError("injected backup cleanup failure")
+    return _agentbro_original_remove_path(path)
+remove_path = _agentbro_retain_adopt_backup
+try:
+    RESPONSE = json_safe(dispatch())"#,
+        );
+        let output = execute_rendered_script(home, &script);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Recovery artifacts retained"));
+        assert_eq!(parse_script_output(output).unwrap(), "demo");
+        assert!(agent.is_symlink());
+        assert_eq!(std::fs::read(center.join("SKILL.md")).unwrap(), original);
+        let backups = recovery_artifacts(agent.parent().unwrap());
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read(backups[0].join("backup/SKILL.md")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
     fn remote_custom_agent_legacy_records_use_existing_defaults() {
         let home = crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir())
             .expect("temporary remote home");

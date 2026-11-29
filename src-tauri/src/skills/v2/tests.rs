@@ -4651,6 +4651,98 @@ fn adopt_import_keep_tracks_agent_skill_and_validates_option() {
 }
 
 #[test]
+fn windows_skill_paths_adoption_restores_existing_skills_after_registration_fails() {
+    let (_home, svc, _lock) = fresh_service("adoption-rollback");
+    let center = svc.center_path().unwrap();
+    let existing = add_center_test_skill(&svc, "existing", "existing");
+    let agent = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    let new_skill = write_skill(&agent, "new-skill", "new-skill", Some("agent version"));
+    let conflict = write_skill(&agent, "existing", "existing", Some("conflicting version"));
+    svc.refresh().unwrap();
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_adoption BEFORE INSERT ON skill_targets
+             BEGIN SELECT RAISE(ABORT, 'adoption registration failed'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let unmanaged_id = |path: &Path| {
+        svc.list_unmanaged()
+            .unwrap()
+            .into_iter()
+            .find(|item| Path::new(&item.path) == path)
+            .unwrap()
+            .id
+    };
+    let new_id = unmanaged_id(&new_skill);
+    let conflict_id = unmanaged_id(&conflict);
+    for option in ["import_copy", "import_link"] {
+        let error = svc
+            .execute_adopt_agent_skill("codex", &new_id, option, None)
+            .unwrap_err();
+        assert!(error.contains("adoption registration failed"));
+        assert_eq!(
+            fs::read_to_string(new_skill.join("reference.md")).unwrap(),
+            "agent version"
+        );
+        assert!(!new_skill.is_symlink());
+        assert!(!center.join("new-skill").exists());
+        assert_eq!(unmanaged_id(&new_skill), new_id);
+    }
+
+    let error = svc
+        .execute_adopt_agent_skill("codex", &conflict_id, "overwrite_center", None)
+        .unwrap_err();
+    assert!(error.contains("adoption registration failed"));
+    assert_eq!(
+        fs::read_to_string(existing.join("reference.md")).unwrap(),
+        "center"
+    );
+    assert_eq!(
+        fs::read_to_string(conflict.join("reference.md")).unwrap(),
+        "conflicting version"
+    );
+    assert_eq!(unmanaged_id(&conflict), conflict_id);
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_adoption")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        svc.execute_adopt_agent_skill("codex", &new_id, "import_link", None)
+            .unwrap(),
+        "new-skill"
+    );
+    let detail = svc.get_skill_detail("new-skill").unwrap();
+    assert_eq!(detail.targets[0].install_mode, "link");
+    assert_eq!(
+        detail.targets[0].actual_mode,
+        if cfg!(windows) { "copy" } else { "link" }
+    );
+    assert_eq!(
+        svc.execute_adopt_agent_skill("codex", &conflict_id, "overwrite_center", None)
+            .unwrap(),
+        "existing"
+    );
+    assert_eq!(
+        fs::read_to_string(existing.join("reference.md")).unwrap(),
+        "conflicting version"
+    );
+    assert!(svc
+        .list_unmanaged()
+        .unwrap()
+        .iter()
+        .all(|item| item.id != new_id && item.id != conflict_id));
+}
+
+#[test]
 fn delete_unmanaged_agent_skill_removes_local_copy_without_importing_center() {
     let (_home, svc, _lock) = fresh_service("delete-unmanaged-agent");
     let rogue = write_skill(
