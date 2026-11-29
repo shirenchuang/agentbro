@@ -11,6 +11,18 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+pub fn opencode_config_dir() -> PathBuf {
+    opencode_config_dir_for(&home())
+}
+
+pub fn opencode_config_dir_for(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("opencode")
+}
+
 pub fn claude_code_home_for(home: &Path) -> PathBuf {
     if home == crate::skills::v2::fsutil::home() {
         if let Some(configured) = crate::agents::claude_code::configured_config_root() {

@@ -927,12 +927,18 @@ pub fn configuration_url(profile: &AgentIntegrationProfile) -> PathBuf {
         "claude-code" => crate::agents::claude_code::default_config_root().join("settings.json"),
         "kimi" => crate::skills::agent_paths::kimi_code_home().join("config.toml"),
         "qoder-cli" => crate::skills::agent_paths::qoder_cli_home().join("settings.json"),
+        "opencode" => crate::skills::agent_paths::opencode_config_dir()
+            .join("plugins")
+            .join("agentbro.js"),
         "deepseek-harness" => DeepSeekHarnessAdapter::profile().join("package.json"),
         _ => resolve_home_path(profile.configuration_path),
     }
 }
 
 pub fn activation_url(profile: &AgentIntegrationProfile) -> Option<PathBuf> {
+    if matches!(profile.installation_kind, InstallationKind::PluginFile) {
+        return plugin_activation_path(profile, &configuration_url(profile));
+    }
     profile.activation_path.map(resolve_home_path)
 }
 
@@ -1084,10 +1090,7 @@ pub fn install_at(
             write_executable_hook_files(profile, path)?;
         }
         InstallationKind::PluginFile => {
-            write_plugin_file(profile, path)?;
-            if let Some(activation_path) = activation_url(profile) {
-                set_plugin_enabled(&activation_path, path, true)?;
-            }
+            update_plugin_file(profile, path, Some(&opencode_plugin_source(profile)?))?;
         }
         InstallationKind::PluginDirectory => {
             write_plugin_directory(profile, path)?;
@@ -1150,14 +1153,8 @@ pub fn install_custom_at_labeled(
     let has_label = engine_label.is_some() || config_root.is_some();
     if matches!(profile.installation_kind, InstallationKind::PluginFile) {
         hook_manager::ensure_bridge_binary()?;
-        if has_label {
-            write_plugin_file_labeled(profile, &target, engine_label, config_root)?;
-        } else {
-            write_plugin_file(profile, &target)?;
-        }
-        if let Some(activation_path) = custom_activation_path(profile, base_directory) {
-            set_plugin_enabled(&activation_path, &target, true)?;
-        }
+        let source = opencode_plugin_source_labeled(profile, engine_label, config_root)?;
+        update_plugin_file(profile, &target, Some(&source))?;
     } else if has_label {
         install_at_labeled(profile, &target, engine_label, config_root)?;
     } else {
@@ -1218,6 +1215,10 @@ fn custom_activation_path(
     None
 }
 
+fn plugin_activation_path(profile: &AgentIntegrationProfile, path: &Path) -> Option<PathBuf> {
+    custom_activation_path(profile, path.parent()?)
+}
+
 pub fn uninstall(profile: &AgentIntegrationProfile) -> Result<(), Box<dyn std::error::Error>> {
     uninstall_at(profile, &configuration_url(profile))
 }
@@ -1251,12 +1252,7 @@ pub fn uninstall_at(
             remove_executable_hook_files(profile, path)?;
         }
         InstallationKind::PluginFile => {
-            if contains_marker(path, profile) {
-                let _ = std::fs::remove_file(path);
-            }
-            if let Some(activation_path) = activation_url(profile) {
-                set_plugin_enabled(&activation_path, path, false)?;
-            }
+            update_plugin_file(profile, path, None)?;
         }
         InstallationKind::PluginDirectory => {
             if contains_marker(path, profile) {
@@ -1299,8 +1295,8 @@ pub fn is_installed_at(profile: &AgentIntegrationProfile, path: &Path) -> bool {
         InstallationKind::CursorSettings => cursor_settings_enabled(path),
         InstallationKind::PluginFile => {
             let has_plugin = contains_marker(path, profile);
-            let enabled = activation_url(profile)
-                .map(|activation_path| is_plugin_enabled(&activation_path, path))
+            let enabled = plugin_activation_path(profile, path)
+                .map(|activation_path| is_plugin_enabled(&activation_path, path).unwrap_or(false))
                 .unwrap_or(true);
             has_plugin && enabled
         }
@@ -1664,6 +1660,13 @@ fn plugin_file_health(profile: &AgentIntegrationProfile, path: &Path) -> HookIns
     };
     if !current.contains(&marker(profile)) {
         return HookInstallHealth::NotInstalled;
+    }
+    if let Some(activation_path) = plugin_activation_path(profile, path) {
+        match is_plugin_enabled(&activation_path, path) {
+            Ok(true) => {}
+            Ok(false) => return HookInstallHealth::NeedsReinstall,
+            Err(_) => return HookInstallHealth::SettingsCorrupted,
+        }
     }
     if let Some(status) = bridge_health() {
         return status;
@@ -2778,35 +2781,102 @@ fn event_names(events: &[HookEventDescriptor]) -> Vec<&'static str> {
     events.iter().map(|event| event.name).collect()
 }
 
-fn write_plugin_file(
+fn update_plugin_file(
     profile: &AgentIntegrationProfile,
     path: &Path,
+    source: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(parent) = path.parent() else {
-        return Err("Plugin path has no parent directory".into());
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITES
+        .lock()
+        .map_err(|_| "OpenCode Hook update lock is unavailable")?;
+    let previous = match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Some(std::fs::read_to_string(path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) => {
+            return Err(format!("OpenCode Hook must be a regular file: {}", path.display()).into())
+        }
+        Err(error) => return Err(error.into()),
     };
-    std::fs::create_dir_all(parent)?;
-    std::fs::write(path, opencode_plugin_source(profile)?)?;
+    if previous
+        .as_ref()
+        .is_some_and(|text| !text.contains(&marker(profile)))
+    {
+        return if source.is_some() {
+            Err(format!(
+                "An existing OpenCode plugin already uses {}",
+                path.display()
+            )
+            .into())
+        } else {
+            Ok(())
+        };
+    }
+    let activation = plugin_activation_path(profile, path);
+    let registration = activation
+        .as_deref()
+        .map(|config| plugin_registration_update(config, path, source.is_some()))
+        .transpose()?
+        .flatten();
+    let plugin_changed = previous.as_deref() != source;
+    if plugin_changed {
+        write_plugin_content(path, source)?;
+    }
+    if let (Some(config), Some(settings)) = (activation, registration) {
+        let result = replace_plugin_file(&config, &settings);
+        if let Err(error) = result {
+            if plugin_changed {
+                if let Err(rollback) = write_plugin_content(path, previous.as_deref()) {
+                    return Err(format!(
+                        "{error}. Could not restore the previous Hook: {rollback}"
+                    )
+                    .into());
+                }
+            }
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
-fn write_plugin_file_labeled(
-    profile: &AgentIntegrationProfile,
+fn write_plugin_content(
     path: &Path,
-    engine_label: Option<&str>,
-    config_root: Option<&str>,
+    source: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(parent) = path.parent() else {
-        return Err("Plugin path has no parent directory".into());
+    if let Some(content) = source {
+        replace_plugin_file(path, content.as_bytes())
+    } else {
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}
+
+fn replace_plugin_file(path: &Path, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let path = if path.exists() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
     };
-    std::fs::create_dir_all(parent)?;
-    let marker = marker(profile);
-    let args_json = bridge_args_json(profile)?;
-    let env_json = bridge_env_json_labeled(engine_label, config_root)?;
-    let enabled_events_json = enabled_event_names_json(profile)?;
-    let source =
-        opencode_plugin_source_from_parts(&marker, &args_json, &env_json, &enabled_events_json)?;
-    std::fs::write(path, source)?;
+    let parent = path
+        .parent()
+        .ok_or("OpenCode Hook file has no parent directory")?;
+    let stage = crate::skills::installer::TempInstallDir::create_hidden_in(parent)?;
+    let incoming = stage.path().join("config");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&incoming)?;
+    file.write_all(data)?;
+    drop(file);
+    if path.exists() {
+        std::fs::set_permissions(&incoming, std::fs::metadata(&path)?.permissions())?;
+    }
+    std::fs::rename(incoming, path)?;
     Ok(())
 }
 
@@ -2821,34 +2891,40 @@ fn write_plugin_directory(
     Ok(())
 }
 
-fn set_plugin_enabled(
+fn plugin_registration_update(
     activation_path: &Path,
     plugin_path: &Path,
     enabled: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut json = hook_manager::read_json_config(activation_path);
-    let plugin_specifier = format!("file://{}", plugin_path.display());
-    let plugin_path_string = plugin_path.display().to_string();
-    let existing = json
-        .get("plugin")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut plugins: Vec<Value> = existing
-        .into_iter()
-        .filter(|entry| {
-            let Some(value) = entry.as_str() else {
-                return true;
-            };
-            value != plugin_specifier && value != plugin_path_string
-        })
-        .collect();
-
-    if enabled {
-        plugins.push(Value::String(plugin_specifier));
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let mut json = read_json_config_for_update(activation_path)?;
+    let entries = plugin_entries(&json, activation_path)?;
+    let specifier = plugin_url(plugin_path)?;
+    let is_managed = |entry: &Value| registered_plugin_matches(entry, plugin_path, &specifier);
+    let mut managed = if enabled {
+        let mut preferred = entries
+            .iter()
+            .find(|entry| entry.is_array() && is_managed(entry))
+            .cloned()
+            .unwrap_or_else(|| Value::String(specifier.clone()));
+        if let Some(tuple) = preferred.as_array_mut() {
+            tuple[0] = Value::String(specifier.clone());
+        }
+        Some(preferred)
+    } else {
+        None
+    };
+    let mut plugins = Vec::with_capacity(entries.len() + 1);
+    for entry in entries {
+        if is_managed(entry) {
+            plugins.extend(managed.take());
+        } else {
+            plugins.push(entry.clone());
+        }
     }
-
+    plugins.extend(managed);
+    if plugins == entries {
+        return Ok(None);
+    }
     if plugins.is_empty() {
         if let Some(object) = json.as_object_mut() {
             object.remove("plugin");
@@ -2857,24 +2933,51 @@ fn set_plugin_enabled(
         json["plugin"] = Value::Array(plugins);
     }
 
-    hook_manager::write_json_config(activation_path, &json)
+    Ok(Some(serde_json::to_vec_pretty(&json)?))
 }
 
-fn is_plugin_enabled(activation_path: &Path, plugin_path: &Path) -> bool {
-    let json = hook_manager::read_json_config(activation_path);
-    let plugin_specifier = format!("file://{}", plugin_path.display());
-    let plugin_path_string = plugin_path.display().to_string();
-    json.get("plugin")
-        .and_then(Value::as_array)
-        .map(|plugins| {
-            plugins.iter().any(|entry| {
-                entry
-                    .as_str()
-                    .map(|value| value == plugin_specifier || value == plugin_path_string)
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+fn plugin_url(plugin_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    reqwest::Url::from_file_path(plugin_path)
+        .map(|url| url.to_string())
+        .map_err(|_| format!("Invalid OpenCode plugin path: {}", plugin_path.display()).into())
+}
+
+fn plugin_entries<'a>(
+    settings: &'a Value,
+    path: &Path,
+) -> Result<&'a [Value], Box<dyn std::error::Error>> {
+    match settings.get("plugin") {
+        Some(Value::Array(entries)) => Ok(entries),
+        None => Ok(&[]),
+        _ => Err(invalid_json_config(
+            path,
+            "the plugin setting must be an array",
+        )),
+    }
+}
+
+fn registered_plugin_matches(entry: &Value, path: &Path, url: &str) -> bool {
+    let value = entry
+        .as_str()
+        .or_else(|| entry.get(0).and_then(Value::as_str));
+    value.is_some_and(|value| {
+        value == url
+            || path.to_str() == Some(value)
+            || value
+                .strip_prefix("file://")
+                .is_some_and(|value| path.to_str() == Some(value))
+    })
+}
+
+fn is_plugin_enabled(
+    activation_path: &Path,
+    plugin_path: &Path,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let json = read_json_config_for_update(activation_path)?;
+    let url = plugin_url(plugin_path)?;
+    Ok(plugin_entries(&json, activation_path)?
+        .iter()
+        .any(|entry| registered_plugin_matches(entry, plugin_path, &url)))
 }
 
 fn build_managed_hook_entries(
@@ -3202,9 +3305,17 @@ def register(ctx):
 fn opencode_plugin_source(
     profile: &AgentIntegrationProfile,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    opencode_plugin_source_labeled(profile, None, None)
+}
+
+fn opencode_plugin_source_labeled(
+    profile: &AgentIntegrationProfile,
+    engine_label: Option<&str>,
+    config_root: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let marker = marker(profile);
     let args_json = bridge_args_json(profile)?;
-    let env_json = bridge_env_json()?;
+    let env_json = bridge_env_json_labeled(engine_label, config_root)?;
     let enabled_events_json = enabled_event_names_json(profile)?;
     opencode_plugin_source_from_parts(&marker, &args_json, &env_json, &enabled_events_json)
 }
@@ -3668,6 +3779,81 @@ export default server;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_registration_refuses_to_replace_malformed_settings() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let config = fixture.path().join("opencode.json");
+        let plugin = fixture.path().join("plugins").join("agentbro.js");
+        let profile = opencode_profile();
+        let original = format!("// {}\nconst previous = true;", marker(&profile));
+        std::fs::create_dir(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, &original).unwrap();
+        for invalid in [
+            r#"{"plugin":["my-plugin"],"mcp":{ "#,
+            r#"{"plugin":"keep this value","theme":"my-preset"}"#,
+        ] {
+            std::fs::write(&config, invalid).unwrap();
+            assert!(update_plugin_file(&profile, &plugin, Some("// new source")).is_err());
+            assert!(uninstall_at(&profile, &plugin).is_err());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), invalid);
+            assert_eq!(std::fs::read_to_string(&plugin).unwrap(), original);
+            assert_eq!(
+                install_health(&profile, &plugin),
+                HookInstallHealth::SettingsCorrupted
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_registration_repairs_legacy_urls_and_keeps_plugin_options() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let directory = fixture.path().join("配置 #");
+        let config = directory.join("opencode.json");
+        let plugin = directory.join("plugins").join("agentbro.js");
+        let profile = opencode_profile();
+        let source = format!("// {}", marker(&profile));
+        let legacy = format!("file://{}", plugin.display());
+        let url = reqwest::Url::from_file_path(&plugin).unwrap().to_string();
+        assert!(url.contains("%20%23"), "{url}");
+        let settings = serde_json::json!({
+            "plugin": ["unrelated-agentbro-helper", [legacy, {"example": true}], plugin],
+            "theme": "existing",
+        });
+        hook_manager::write_json_config(&config, &settings).unwrap();
+        update_plugin_file(&profile, &plugin, Some(&source)).unwrap();
+        let repaired = hook_manager::read_json_config(&config);
+        assert_eq!(
+            repaired["plugin"],
+            serde_json::json!(["unrelated-agentbro-helper", [url, {"example": true}]])
+        );
+        assert_eq!(repaired["theme"], "existing");
+        assert!(is_installed_at(&profile, &plugin));
+        uninstall_at(&profile, &plugin).unwrap();
+        assert!(!plugin.exists());
+        assert_eq!(
+            hook_manager::read_json_config(&config)["plugin"],
+            serde_json::json!(["unrelated-agentbro-helper"])
+        );
+    }
+
+    #[test]
+    fn opencode_registration_keeps_unmanaged_plugin_and_settings_bytes() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let config = fixture.path().join("opencode.json");
+        let plugin = fixture.path().join("agentbro.js");
+        let profile = opencode_profile();
+        let existing = r#"{ "theme" : "example", "plugin" : ["agentbro-helper"] }"#;
+        std::fs::write(&config, existing).unwrap();
+        std::fs::write(&plugin, "// local plugin").unwrap();
+        assert!(update_plugin_file(&profile, &plugin, Some("// new Hook")).is_err());
+        uninstall_at(&profile, &plugin).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), existing);
+        assert_eq!(std::fs::read_to_string(&plugin).unwrap(), "// local plugin");
+    }
 
     #[test]
     fn harness_hook_health_detects_an_outdated_installed_bridge() {

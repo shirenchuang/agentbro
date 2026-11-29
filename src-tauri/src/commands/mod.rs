@@ -668,9 +668,7 @@ fn catalog_supported_agent_usage_providers(enabled: bool) -> Vec<UsageProviderSt
 
 fn opencode_usage_provider_status(enabled: bool) -> UsageProviderStatus {
     let home = dirs::home_dir();
-    let config_dir = home
-        .as_ref()
-        .map(|home| home.join(".config").join("opencode"));
+    let config_dir = Some(crate::skills::agent_paths::opencode_config_dir());
     let auth_path = home.as_ref().map(|home| {
         home.join(".local")
             .join("share")

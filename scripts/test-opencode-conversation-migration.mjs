@@ -46,7 +46,7 @@ try {
       AGENTBRO_OPENCODE_TEST_BINARY: binary,
       AGENTBRO_OPENCODE_TEST_PROFILE: profile,
       OPENCODE_DB: join(profile, 'history.db'),
-      XDG_CONFIG_HOME: join(profile, 'config'),
+      XDG_CONFIG_HOME: join(profile, '配置 space'),
       XDG_CACHE_HOME: join(profile, 'cache'),
       XDG_DATA_HOME: join(profile, 'data'),
       XDG_STATE_HOME: join(profile, 'state'),
