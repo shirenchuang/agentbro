@@ -76,6 +76,11 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
     }
   }, [restorePermissionFocus])
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearComposerBlur = useCallback(() => {
+    clearTimeout(blurTimerRef.current ?? undefined)
+    blurTimerRef.current = null
+  }, [])
+  useEffect(() => clearComposerBlur, [clearComposerBlur])
   const hasPlan = Boolean(session.planTitle || session.planContent)
   const pendingQuestionKey = session.pendingQuestion ? questionKey(session.pendingQuestion) : ''
   const questionScope = `${session.id}:${pendingQuestionKey}`
@@ -102,20 +107,23 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
 
   const handleComposerFocus = useCallback((event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget)) return
-    if (blurTimerRef.current) {
-      clearTimeout(blurTimerRef.current)
-      blurTimerRef.current = null
-    }
+    clearComposerBlur()
     setNotchFocusable(true).catch(() => {})
-  }, [])
+  }, [clearComposerBlur])
 
   const handleComposerBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget)) return
+    const composer = event.currentTarget
+    clearComposerBlur()
     blurTimerRef.current = setTimeout(() => {
       blurTimerRef.current = null
+      if (!composer.isConnected || composer.closest('[inert]')) return
+      const doc = composer.ownerDocument
+      const active = doc.activeElement
+      if (doc.hasFocus() && active && active !== doc.body && active !== doc.documentElement) return
       setNotchFocusable(false).catch(() => {})
     }, 200)
-  }, [])
+  }, [clearComposerBlur])
 
   const sendDraft = useCallback(() => {
     const val = draft.trim()
@@ -126,13 +134,10 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
 
   const handleSendButton = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     runIslandAction(event, () => {
-      if (blurTimerRef.current) {
-        clearTimeout(blurTimerRef.current)
-        blurTimerRef.current = null
-      }
+      clearComposerBlur()
       sendDraft()
     })
-  }, [sendDraft])
+  }, [clearComposerBlur, sendDraft])
 
   const handleDraftKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter' && !isComposingKey(event.nativeEvent)) sendDraft()
