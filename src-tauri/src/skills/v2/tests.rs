@@ -1521,6 +1521,128 @@ fn windows_skill_paths_distribution_rolls_back_a_new_copy_if_registration_fails(
 }
 
 #[test]
+fn windows_skill_paths_distribution_preserves_an_overwrite_when_the_source_is_missing() {
+    for mode in ["copy", "link"] {
+        let (_home, svc, _lock) = fresh_service("missing-overwrite-source");
+        let center = add_center_test_skill(&svc, "source", "review");
+        let local = write_skill(
+            &svc.home.join(".claude/skills"),
+            "review",
+            "review",
+            Some("local"),
+        );
+        let mut preview = svc
+            .preview_distribute_skill(
+                vec!["review".into()],
+                vec!["claude-code".into()],
+                mode.into(),
+            )
+            .unwrap();
+        assert_eq!(preview.blockers.len(), 1);
+        preview.blocker_decisions.push(DistributionBlockerDecision {
+            skill_id: "review".into(),
+            agent_id: "claude-code".into(),
+            action: "overwrite".into(),
+        });
+        fs::rename(&center, center.with_file_name("moved-review")).unwrap();
+
+        assert!(svc
+            .execute_distribute_skill(preview, ClaimOrigin::Direct)
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(local.join("reference.md")).unwrap(),
+            "local"
+        );
+        assert!(svc.get_skill_detail("review").unwrap().targets.is_empty());
+    }
+}
+
+#[test]
+fn windows_skill_paths_distribution_preserves_a_managed_copy_after_replacement_failure() {
+    let (_home, svc, _lock) = fresh_service("failed-reinstall-registration");
+    let center = add_center_test_skill(&svc, "source", "review");
+    let preview = || {
+        svc.preview_distribute_skill(
+            vec!["review".into()],
+            vec!["claude-code".into()],
+            "copy".into(),
+        )
+        .unwrap()
+    };
+    svc.execute_distribute_skill(preview(), ClaimOrigin::Direct)
+        .unwrap();
+    let original = svc.get_skill_detail("review").unwrap().targets.remove(0);
+    let destination = Path::new(&original.target_path);
+    fs::write(center.join("reference.md"), "new center").unwrap();
+    let review = preview();
+    assert_eq!(review.changes[0].action, "reinstall");
+    svc.db()
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_reinstall BEFORE INSERT ON skill_target_claims
+                 BEGIN SELECT RAISE(ABORT, 'registration failed'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let error = svc
+        .execute_distribute_skill(review, ClaimOrigin::Pack("default".into()))
+        .unwrap_err();
+    assert!(error.contains("registration failed"), "{error}");
+    assert_eq!(
+        fs::read_to_string(destination.join("reference.md")).unwrap(),
+        "center"
+    );
+    let restored = svc.get_skill_detail("review").unwrap().targets.remove(0);
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.source_hash, original.source_hash);
+    assert_eq!(restored.current_hash, original.current_hash);
+    assert_eq!(restored.claims.len(), original.claims.len());
+    assert_eq!(restored.claims[0].id, original.claims[0].id);
+}
+
+#[test]
+fn windows_skill_paths_distribution_preserves_the_backup_if_publication_is_blocked() {
+    let (_home, svc, _lock) = fresh_service("blocked-distribution-publication");
+    let center = add_center_test_skill(&svc, "source", "review");
+    let destination = write_skill(
+        &svc.home.join(".claude/skills"),
+        "review",
+        "review",
+        Some("local"),
+    );
+    let saved_previous = std::cell::RefCell::new(None);
+
+    let error = fsutil::replace_skill_directory_checked(
+        &destination,
+        |pending| fsutil::copy_dir_recursive(&center, pending),
+        |previous| {
+            if previous != destination {
+                saved_previous.replace(Some(previous.to_path_buf()));
+                fs::create_dir(&destination).unwrap();
+            }
+            Ok(())
+        },
+        |()| Err::<(), _>("Unexpectedly replaced the new directory".into()),
+    )
+    .unwrap_err();
+
+    let previous = saved_previous.into_inner().unwrap();
+    assert!(error.contains("Skill recovery files are at"), "{error}");
+    assert!(
+        error.contains(&previous.parent().unwrap().display().to_string()),
+        "{error}"
+    );
+    assert!(destination.read_dir().unwrap().next().is_none());
+    assert_eq!(
+        fs::read_to_string(previous.join("reference.md")).unwrap(),
+        "local"
+    );
+}
+
+#[test]
 fn windows_skill_paths_distribution_requires_a_new_review_after_an_existing_copy_changes() {
     let (_home, svc, _lock) = fresh_service("edited-distribution-target");
     add_center_test_skill(&svc, "source", "review");
