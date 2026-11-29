@@ -274,7 +274,11 @@ impl ConversationParser {
         let file = match File::open(&self.file_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(self.build_result(vec![], false, self.last_offset, 0));
+                let clear_detected = self.last_offset > 0;
+                if clear_detected {
+                    self.reset();
+                }
+                return Ok(self.build_result(vec![], clear_detected, self.last_offset, 0));
             }
             Err(e) => return Err(e),
         };
@@ -3208,7 +3212,25 @@ mod tests {
         assert_eq!(cleared.total_count, 0);
         assert!(cleared.messages.is_empty());
         assert!(!cleared.has_more);
-        let _ = std::fs::remove_file(path);
+
+        std::fs::write(&path, initial).unwrap();
+        assert!(parser.parse_incremental().unwrap().truncated);
+        std::fs::remove_file(&path).unwrap();
+        let missing = parser.parse_incremental().unwrap();
+        assert!(missing.clear_detected);
+        assert!(missing.into_island_history(&path).messages.is_empty());
+        std::fs::write(
+            &path,
+            r#"{"type":"assistant","uuid":"recreated","message":{"role":"assistant","content":"fresh transcript"}}"#,
+        )
+        .unwrap();
+        let recreated = parser
+            .parse_incremental()
+            .unwrap()
+            .into_island_history(&path);
+        assert_eq!(recreated.total_count, 1);
+        assert_eq!(recreated.messages[0].id, "recreated");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
