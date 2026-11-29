@@ -506,6 +506,28 @@ function Click-IslandElement(
     }
 }
 
+function Test-KeyboardSessionRoundTrip(
+    [Windows.Automation.AutomationElement]$Island,
+    [IntPtr]$WindowHandle
+) {
+    $focusedSessionTitle = {
+        $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
+        $opener = Find-IslandSessionOpener $group
+        $opener -and $opener.Current.HasKeyboardFocus
+    }
+
+    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x1B)
+    $null = Wait-IslandValue 'focus on the original session title after Escape' $focusedSessionTitle
+    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x0D)
+    $null = Wait-IslandValue 'focus on Back to sessions after Enter' {
+        $back = Find-IslandButton $Island { param($Name) $Name -eq 'Back to sessions' }
+        $back -and $back.Current.HasKeyboardFocus
+    }
+    [AgentBroSmokeInput]::PressKeyInWindow($WindowHandle, 0x20)
+    $null = Wait-IslandValue 'focus restored to the original session title after Back' $focusedSessionTitle
+    Write-Output 'Windows Island kept native keyboard focus through Escape, Enter, and the Back button.'
+}
+
 function Test-KeyboardPermissionDenial(
     [Windows.Automation.AutomationElement]$Island,
     [IntPtr]$WindowHandle,
@@ -674,6 +696,9 @@ function Test-KeyboardPermissionDenial(
             Write-Output "After approval, native keyboard focus: '$($focused.Current.Name)'."
             if ($Attempt -eq 1) { Write-IslandAccessibilityBounds $WindowHandle }
             Save-PermissionFrame $clock $Attempt 'uia-resolved'
+        }
+        if ($TracePermissionUi -and $Attempt -eq 1) {
+            Test-KeyboardSessionRoundTrip $Island $WindowHandle
         }
         Write-Output "Windows Island accepted Space on the detail Deny button and the waiting Hook received deny. Detail verified at $($clock.ElapsedMilliseconds) ms."
     } finally {

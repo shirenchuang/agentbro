@@ -77,7 +77,7 @@ describe('HoverList interactions', () => {
 
     fireEvent.click(screen.getByText('agentbro · Fix island interactions'))
 
-    expect(onSessionClick).toHaveBeenCalledWith('s1')
+    expect(onSessionClick).toHaveBeenCalledWith('s1', { fromKeyboard: true })
   })
 
   it('opens Qoder Desktop for an approval that left the Island', () => {
@@ -804,7 +804,7 @@ describe('HoverList interactions', () => {
 
     screen.getByRole('button', { name: /Fix island interactions/ }).focus()
     await user.keyboard('{Enter}')
-    expect(onSessionClick).toHaveBeenCalledExactlyOnceWith('s1')
+    expect(onSessionClick).toHaveBeenCalledExactlyOnceWith('s1', { fromKeyboard: true })
     await user.keyboard(' ')
     expect(onSessionClick).toHaveBeenCalledTimes(2)
     expect(onJumpToTerminal).not.toHaveBeenCalled()

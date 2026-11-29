@@ -1,5 +1,5 @@
 /* ChatView — Conversation-style message list for active session */
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planReplyError, questionReplyError, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
@@ -104,13 +104,15 @@ function remoteDisplayMessages(session: SessionState): ChatMessage[] {
 }
 
 interface ChatViewProps {
-  onBack: () => void
+  onBack: (fromKeyboard?: boolean) => void
+  focusBack?: boolean
+  onFocusRestored?: () => void
   initialSubagentId?: string
   onInitialSubagentHandled?: () => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
 }
 
-export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, onInputDraftStateChange }: ChatViewProps) {
+export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId, onInitialSubagentHandled, onInputDraftStateChange }: ChatViewProps) {
   const activeSession = useSessionStore(selectActiveSession)
   const contentFontSize = useConfigStore((s) => s.contentFontSize)
   const showAgentActivityDetails = useConfigStore((s) => s.showAgentActivityDetails)
@@ -120,6 +122,12 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
   const restorePermissionFocus = useCallback(() => {
     backRef.current?.focus({ preventScroll: true })
   }, [])
+  useLayoutEffect(() => {
+    if (focusBack && backRef.current) {
+      restorePermissionFocus()
+      onFocusRestored?.()
+    }
+  }, [focusBack, onFocusRestored, restorePermissionFocus])
   const [userScrolled, setUserScrolled] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
@@ -275,10 +283,6 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
     jumpToTerminal(activeSession.id).catch((error) => console.warn('[ChatView] jumpToTerminal:', error))
   }
 
-  const handleBack = useCallback(() => {
-    onBack()
-  }, [onBack])
-
   const handleOpenSubagentHistory = useCallback((subagent: SubagentInfo) => {
     const historyPath = subagent.agentTranscriptPath
       || (subagent.transcriptPath ? `${subagent.transcriptPath}#agentbro-subagent=${encodeURIComponent(subagent.agentId)}` : undefined)
@@ -342,7 +346,7 @@ export function ChatView({ onBack, initialSubagentId, onInitialSubagentHandled, 
 
   return (
     <div className="chat-view" data-inline-reply-session-id={currentSubagentHistory ? undefined : activeSession.id}>
-      <ChatHeader session={activeSession} backRef={backRef} onBack={handleBack} onJump={handleJump} />
+      <ChatHeader session={activeSession} backRef={backRef} onBack={onBack} onJump={handleJump} />
 
       {islandMonitorSubagents && showAgentActivityDetails && activeSession.subagents && activeSession.subagents.length > 0 && (
         <SubagentList subagents={activeSession.subagents} onOpenHistory={handleOpenSubagentHistory} />
