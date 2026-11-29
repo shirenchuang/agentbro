@@ -2915,46 +2915,46 @@ impl Service {
 
     /// Remove a target's file/link AND all its DB rows (claims cascade).
     fn remove_target_completely(&self, target_id: &str) -> Result<(), String> {
-        let target = self.db.with_conn(|c| {
-            c.query_row(
-                "SELECT agent_id, target_path FROM skill_targets WHERE id = ?1",
-                params![target_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())
-        })?;
-        if let Some((agent_id, target_path)) = target.as_ref() {
-            let target_path = Path::new(target_path);
-            if agent_id == SHARED_SKILLS_AGENT_ID
-                && !shared_skill_mutation_path_allowed(
-                    &self.home.join(".agents").join("skills"),
-                    target_path,
-                )
-            {
-                return Err(format!(
-                    "Refusing to delete shared managed skill outside the trusted .agents skill root: {}",
-                    target_path.display()
-                ));
-            }
-            fsutil::remove_path(target_path)?;
-        }
-        if let Some((agent_id, target_path)) = target.as_ref() {
-            self.db.transaction(|tx| {
-                tx.execute(
-                    "DELETE FROM unmanaged_items WHERE agent_id = ?1 AND path = ?2",
-                    params![agent_id, target_path],
-                )
-                .map_err(|e| e.to_string())?;
-                tx.execute(
-                    "DELETE FROM skill_targets WHERE id = ?1",
+        self.db.transaction(|tx| {
+            let target = tx
+                .query_row(
+                    "SELECT agent_id, target_path FROM skill_targets WHERE id = ?1",
                     params![target_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
+                .optional()
                 .map_err(|e| e.to_string())?;
-                Ok(())
-            })?;
+            if let Some((agent_id, target_path)) = target {
+                self.remove_target_with_claims(tx, target_id, &agent_id, &target_path)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_target_with_claims(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        target_id: &str,
+        agent_id: &str,
+        target_path: &str,
+    ) -> Result<(), String> {
+        let path = Path::new(target_path);
+        if agent_id == SHARED_SKILLS_AGENT_ID
+            && !shared_skill_mutation_path_allowed(&self.home.join(".agents").join("skills"), path)
+        {
+            return Err(format!(
+                "Refusing to delete shared managed skill outside the trusted .agents skill root: {}",
+                path.display()
+            ));
         }
-        Ok(())
+        tx.execute(
+            "DELETE FROM unmanaged_items WHERE agent_id = ?1 AND path = ?2",
+            params![agent_id, target_path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM skill_targets WHERE id = ?1", [target_id])
+            .map_err(|e| e.to_string())?;
+        fsutil::remove_path(path)
     }
 
     // ── Distribution (link/copy) ──────────────────────────────────
@@ -5723,10 +5723,12 @@ impl Service {
         deduplicate_skill_target_agents(&mut agents);
         let mut results = Vec::new();
         for agent_id in agents {
-            self.mark_pack_agent_status(pack_id, &agent_id, revision, "syncing", None)?;
-            match self.sync_skill_pack_to_agent(pack_id, &agent_id) {
+            self.mark_pack_agent_status(pack_id, &agent_id, 0, "syncing", None)?;
+            match self
+                .install_missing_pack_members(pack_id, &agent_id)
+                .and_then(|()| self.finish_pack_agent_sync(pack_id, &agent_id, revision))
+            {
                 Ok(()) => {
-                    self.mark_pack_agent_status(pack_id, &agent_id, revision, "synced", None)?;
                     results.push(SkillPackSyncAgentResult {
                         agent_id: agent_id.clone(),
                         display_name: agent_meta::display_name(&agent_id),
@@ -5735,13 +5737,7 @@ impl Service {
                     });
                 }
                 Err(error) => {
-                    self.mark_pack_agent_status(
-                        pack_id,
-                        &agent_id,
-                        revision.saturating_sub(1),
-                        "failed",
-                        Some(&error),
-                    )?;
+                    self.mark_pack_agent_status(pack_id, &agent_id, 0, "failed", Some(&error))?;
                     results.push(SkillPackSyncAgentResult {
                         agent_id: agent_id.clone(),
                         display_name: agent_meta::display_name(&agent_id),
@@ -5751,7 +5747,7 @@ impl Service {
                 }
             }
         }
-        let status = self.update_pack_rollup_status(pack_id, revision)?;
+        let status = self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)?;
         self.refresh_snapshot_best_effort();
         Ok(SkillPackSyncResult {
             pack_id: pack_id.to_string(),
@@ -5762,61 +5758,35 @@ impl Service {
         })
     }
 
-    fn sync_skill_pack_to_agent(&self, pack_id: &str, agent_id: &str) -> Result<(), String> {
+    fn install_missing_pack_members(&self, pack_id: &str, agent_id: &str) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
         let member_ids = self.pack_member_skill_ids(pack_id)?;
-        let member_set: BTreeSet<String> = member_ids.iter().cloned().collect();
-        let claimed_targets: Vec<(String, String, String, String)> = self.db.with_conn(|c| {
+        let satisfied_member_ids = self.db.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT DISTINCT t.id, t.skill_id, t.target_path, t.status
+                    "SELECT t.skill_id, t.target_path
                      FROM skill_target_claims c
                      JOIN skill_targets t ON t.id = c.target_id
-                     WHERE c.pack_id = ?1 AND t.agent_id = ?2",
+                     WHERE c.pack_id = ?1 AND t.agent_id = ?2 AND t.status = 'ok'",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![pack_id, agent_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
+            let mut satisfied = BTreeSet::new();
             for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
-            Ok(out)
-        })?;
-
-        let mut satisfied_member_ids = BTreeSet::new();
-        for (target_id, skill_id, target_path, status) in claimed_targets {
-            if member_set.contains(&skill_id) {
-                if status == "ok"
-                    && !matches!(
-                        inspect_path(Path::new(&target_path)),
-                        PathKind::Missing | PathKind::BrokenSymlink
-                    )
-                {
-                    satisfied_member_ids.insert(skill_id);
+                let (skill_id, target_path) = row.map_err(|e| e.to_string())?;
+                if !matches!(
+                    inspect_path(Path::new(&target_path)),
+                    PathKind::Missing | PathKind::BrokenSymlink
+                ) {
+                    satisfied.insert(skill_id);
                 }
-                continue;
             }
-
-            self.db.with_conn(|c| {
-                c.execute(
-                    "DELETE FROM skill_target_claims WHERE target_id = ?1 AND pack_id = ?2",
-                    params![target_id, pack_id],
-                )
-                .map_err(|e| e.to_string())
-            })?;
-            if self.count_claims(&target_id)? == 0 {
-                self.remove_target_completely(&target_id)?;
-            }
-        }
+            Ok(satisfied)
+        })?;
 
         let changed_member_ids = member_ids
             .into_iter()
@@ -5845,6 +5815,62 @@ impl Service {
         Ok(())
     }
 
+    fn finish_pack_agent_sync(
+        &self,
+        pack_id: &str,
+        agent_id: &str,
+        revision: i64,
+    ) -> Result<(), String> {
+        if pack_id == DEFAULT_SKILL_PACK_ID {
+            return self.mark_pack_agent_status(pack_id, agent_id, revision, "synced", None);
+        }
+        let agent_id = agent_meta::skill_target_owner(agent_id);
+        self.db.transaction(|tx| {
+            let current_revision: i64 = tx
+                .query_row(
+                    "SELECT revision FROM skill_packs WHERE id = ?1",
+                    [pack_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if current_revision != revision {
+                return Err("Skill Pack membership changed. Sync the current revision again.".into());
+            }
+            let mut stmt = tx.prepare(
+                "SELECT c.id, t.id, t.target_path, EXISTS (
+                    SELECT 1 FROM skill_target_claims other
+                    WHERE other.target_id = t.id AND other.id <> c.id
+                 )
+                 FROM skill_target_claims c JOIN skill_targets t ON t.id = c.target_id
+                 WHERE c.pack_id = ?1 AND t.agent_id = ?2 AND NOT EXISTS (
+                    SELECT 1 FROM skill_pack_members m WHERE m.pack_id = ?1 AND m.skill_id = t.skill_id
+                 )",
+            ).map_err(|error| error.to_string())?;
+            let obsolete = stmt
+                .query_map(params![pack_id, agent_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?;
+
+            for (claim_id, target_id, target_path, has_other_claims) in obsolete {
+                if has_other_claims {
+                    tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [claim_id])
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    self.remove_target_with_claims(tx, &target_id, agent_id, &target_path)?;
+                }
+            }
+            Self::write_pack_agent_status(tx, pack_id, agent_id, revision, "synced", None)
+        })
+    }
+
     fn mark_pack_agents_pending(
         &self,
         pack_id: &str,
@@ -5853,18 +5879,6 @@ impl Service {
     ) -> Result<(), String> {
         for agent_id in agent_ids {
             self.mark_pack_agent_status(pack_id, agent_id, synced_revision, "pending", None)?;
-        }
-        Ok(())
-    }
-
-    fn mark_pack_agents_synced(
-        &self,
-        pack_id: &str,
-        agent_ids: &[String],
-        synced_revision: i64,
-    ) -> Result<(), String> {
-        for agent_id in agent_ids {
-            self.mark_pack_agent_status(pack_id, agent_id, synced_revision, "synced", None)?;
         }
         Ok(())
     }
@@ -5878,21 +5892,32 @@ impl Service {
         error: Option<&str>,
     ) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        let now = db::now_iso();
         self.db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO skill_pack_agent_syncs(pack_id, agent_id, synced_revision, status, error, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(pack_id, agent_id) DO UPDATE SET
-                   synced_revision = excluded.synced_revision,
-                   status = excluded.status,
-                   error = excluded.error,
-                   updated_at = excluded.updated_at",
-                params![pack_id, agent_id, synced_revision, status, error, now],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
+            Self::write_pack_agent_status(c, pack_id, agent_id, synced_revision, status, error)
         })
+    }
+
+    fn write_pack_agent_status(
+        conn: &rusqlite::Connection,
+        pack_id: &str,
+        agent_id: &str,
+        synced_revision: i64,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO skill_pack_agent_syncs(pack_id, agent_id, synced_revision, status, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pack_id, agent_id) DO UPDATE SET
+               synced_revision = CASE WHEN excluded.status = 'synced' THEN excluded.synced_revision
+                                      ELSE skill_pack_agent_syncs.synced_revision END,
+               status = excluded.status,
+               error = excluded.error,
+               updated_at = excluded.updated_at",
+            params![pack_id, agent_id, synced_revision, status, error, db::now_iso()],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     fn update_pack_rollup_status(&self, pack_id: &str, revision: i64) -> Result<String, String> {
@@ -5978,24 +6003,32 @@ impl Service {
         if !preview.blockers.is_empty() && preview.blocker_decisions.is_empty() {
             return Ok(preview);
         }
-        let result = self.execute_distribute_skill_internal(
-            preview,
-            ClaimOrigin::Pack(pack_id.to_string()),
-            false,
-        )?;
-        self.scan_all_agents_into_db()?;
-        let sync = if pack_id != DEFAULT_SKILL_PACK_ID && result.blockers.is_empty() {
-            self.mark_pack_agents_synced(pack_id, &result.target_agents, revision)
-                .and_then(|()| {
-                    self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)
-                        .map(|_| ())
-                })
-        } else {
-            Ok(())
-        };
+        let result = (|| {
+            if pack_id != DEFAULT_SKILL_PACK_ID {
+                self.mark_pack_agents_pending(pack_id, &preview.target_agents, 0)?;
+            }
+            let result = self.execute_distribute_skill_internal(
+                preview,
+                ClaimOrigin::Pack(pack_id.to_string()),
+                false,
+            )?;
+            self.scan_all_agents_into_db()?;
+            if pack_id != DEFAULT_SKILL_PACK_ID {
+                for agent_id in &result.target_agents {
+                    if !result
+                        .changes
+                        .iter()
+                        .any(|change| change.agent_id == *agent_id && change.action == "skip")
+                    {
+                        self.finish_pack_agent_sync(pack_id, agent_id, revision)?;
+                    }
+                }
+                self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)?;
+            }
+            Ok(result)
+        })();
         self.refresh_snapshot_best_effort();
-        sync?;
-        Ok(result)
+        result
     }
 
     /// Revoke a pack from an agent: remove only the pack's claims; delete the
