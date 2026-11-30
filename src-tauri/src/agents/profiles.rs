@@ -2830,7 +2830,7 @@ fn update_plugin_file(
             applied += 1;
         }
         if let Some(settings) = registration {
-            super::opencode_config::replace(&config, &settings)?;
+            crate::data_dir::replace_config_file(&config, &settings)?;
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })();
@@ -2870,7 +2870,10 @@ fn write_plugin_content(
     source: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(content) = source {
-        Ok(super::opencode_config::replace(path, content.as_bytes())?)
+        Ok(crate::data_dir::replace_config_file(
+            path,
+            content.as_bytes(),
+        )?)
     } else {
         std::fs::remove_file(path)?;
         Ok(())

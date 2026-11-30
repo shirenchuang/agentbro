@@ -1,9 +1,14 @@
+mod claude;
+
+pub(crate) use claude::activate_claude;
+
 use anyhow::{bail, Context};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::agents::opencode_config;
+use crate::data_dir::replace_config_file;
 
 use super::app_type::SwitchAppType;
 use super::db::SwitchDatabase;
@@ -15,7 +20,7 @@ pub fn write_provider_to_agent_config(provider: &SwitchProvider) -> anyhow::Resu
         .parse()
         .map_err(|e: String| anyhow::anyhow!(e))?;
     match app_type {
-        SwitchAppType::Claude => write_claude_config(provider),
+        SwitchAppType::Claude => claude::write_config(provider),
         SwitchAppType::Codex => write_codex_config(provider),
         SwitchAppType::Gemini => write_gemini_config(provider),
         SwitchAppType::OpenCode => {
@@ -46,33 +51,6 @@ fn write_json_file(path: &std::path::Path, value: &Value) -> anyhow::Result<()> 
     }
     std::fs::write(path, serde_json::to_string_pretty(value)?)?;
     Ok(())
-}
-
-fn write_claude_config(provider: &SwitchProvider) -> anyhow::Result<()> {
-    let config_path = home()?.join(".claude").join("settings.json");
-    let mut config = read_json_file(&config_path);
-
-    if let Some(obj) = config.as_object_mut() {
-        if let Some(sc) = provider.settings_config.as_object() {
-            if let Some(env) = sc.get("env") {
-                obj.insert("env".into(), env.clone());
-            }
-            if let Some(api_key) = sc.get("primaryApiKey") {
-                obj.insert("primaryApiKey".into(), api_key.clone());
-            }
-            if let Some(base_url) = sc.get("baseUrl") {
-                if let Some(env_obj) = obj
-                    .entry("env")
-                    .or_insert_with(|| Value::Object(Default::default()))
-                    .as_object_mut()
-                {
-                    env_obj.insert("ANTHROPIC_BASE_URL".into(), base_url.clone());
-                }
-            }
-        }
-    }
-
-    write_json_file(&config_path, &config)
 }
 
 fn write_codex_config(provider: &SwitchProvider) -> anyhow::Result<()> {
@@ -177,12 +155,12 @@ fn write_opencode_config_at(provider: &SwitchProvider, directory: &Path) -> anyh
     Ok(())
 }
 
-struct OpenCodeConfigFile {
+struct ConfigFileSnapshot {
     path: PathBuf,
     source: Option<String>,
 }
 
-impl OpenCodeConfigFile {
+impl ConfigFileSnapshot {
     fn read(path: PathBuf) -> anyhow::Result<Self> {
         let source = match std::fs::read_to_string(&path) {
             Ok(source) => Some(source),
@@ -197,7 +175,7 @@ impl OpenCodeConfigFile {
         Ok(Self { path, source })
     }
 
-    fn settings(&self) -> anyhow::Result<Value> {
+    fn opencode_settings(&self) -> anyhow::Result<Value> {
         let settings = opencode_config::parse_jsonc(self.source.as_deref().unwrap_or_default())
             .with_context(|| format!("Cannot parse {}", self.path.display()))?;
         if !settings.is_object() {
@@ -212,7 +190,7 @@ impl OpenCodeConfigFile {
     fn ensure_unchanged(&self) -> anyhow::Result<()> {
         if Self::read(self.path.clone())?.source != self.source {
             bail!(
-                "{} changed while switching OpenCode providers. Retry the switch.",
+                "{} changed while switching providers. Retry the switch.",
                 self.path.display()
             );
         }
@@ -221,8 +199,8 @@ impl OpenCodeConfigFile {
 }
 
 struct OpenCodeConfigUpdate {
-    target: OpenCodeConfigFile,
-    companion: OpenCodeConfigFile,
+    target: ConfigFileSnapshot,
+    companion: ConfigFileSnapshot,
     updated: String,
 }
 
@@ -233,13 +211,13 @@ impl OpenCodeConfigUpdate {
         if self.target.source.as_deref() == Some(self.updated.as_str()) {
             return Ok(false);
         }
-        opencode_config::replace(&self.target.path, self.updated.as_bytes())
+        replace_config_file(&self.target.path, self.updated.as_bytes())
             .with_context(|| format!("Cannot write {}", self.target.path.display()))?;
         Ok(true)
     }
 
     fn restore(&self) -> anyhow::Result<()> {
-        if OpenCodeConfigFile::read(self.target.path.clone())?
+        if ConfigFileSnapshot::read(self.target.path.clone())?
             .source
             .as_deref()
             != Some(self.updated.as_str())
@@ -250,7 +228,7 @@ impl OpenCodeConfigUpdate {
             );
         }
         match &self.target.source {
-            Some(source) => opencode_config::replace(&self.target.path, source.as_bytes()),
+            Some(source) => replace_config_file(&self.target.path, source.as_bytes()),
             None => Ok(std::fs::remove_file(&self.target.path)?),
         }
     }
@@ -260,15 +238,15 @@ fn prepare_opencode_config(
     provider: &SwitchProvider,
     directory: &Path,
 ) -> anyhow::Result<OpenCodeConfigUpdate> {
-    let json = OpenCodeConfigFile::read(directory.join("opencode.json"))?;
-    let jsonc = OpenCodeConfigFile::read(directory.join("opencode.jsonc"))?;
+    let json = ConfigFileSnapshot::read(directory.join("opencode.json"))?;
+    let jsonc = ConfigFileSnapshot::read(directory.join("opencode.jsonc"))?;
     let (target, companion) = if jsonc.source.is_some() {
         (jsonc, json)
     } else {
         (json, jsonc)
     };
-    let original = target.settings()?;
-    let inherited = companion.settings()?;
+    let original = target.opencode_settings()?;
+    let inherited = companion.opencode_settings()?;
     let mut updated = original.clone();
     update_opencode_settings(provider, &mut updated, &inherited)
         .with_context(|| format!("Invalid provider settings in {}", target.path.display()))?;

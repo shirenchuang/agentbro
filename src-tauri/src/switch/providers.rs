@@ -202,14 +202,19 @@ pub fn get_current(
     db: &SwitchDatabase,
     app_type: &SwitchAppType,
 ) -> anyhow::Result<Option<SwitchProvider>> {
-    db.with_conn(|conn| {
-        let mut stmt =
-            conn.prepare("SELECT * FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")?;
-        let mut rows = stmt.query_map(params![app_type.as_str()], SwitchProvider::from_row)?;
-        match rows.next() {
-            Some(Ok(p)) => Ok(Some(p)),
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(None),
-        }
-    })
+    db.with_conn(|conn| get_current_on(conn, app_type))
+}
+
+pub(super) fn get_current_on(
+    conn: &Connection,
+    app_type: &SwitchAppType,
+) -> anyhow::Result<Option<SwitchProvider>> {
+    let mut stmt =
+        conn.prepare("SELECT * FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")?;
+    let mut rows = stmt.query_map(params![app_type.as_str()], SwitchProvider::from_row)?;
+    match rows.next() {
+        Some(Ok(p)) => Ok(Some(p)),
+        Some(Err(e)) => Err(e.into()),
+        None => Ok(None),
+    }
 }
