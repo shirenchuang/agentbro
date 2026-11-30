@@ -22,10 +22,10 @@ use crate::agents::{AgentAdapter, AgentEvent};
 use crate::config::{AppConfig, ConfigStore};
 use crate::hook_endpoint;
 use crate::hooks::conversation_parser::{
-    discover_antigravity_session_file, discover_codex_session_file, discover_session_file,
-    extract_antigravity_invocation_reply, extract_cache_ttl_info, extract_latest_assistant_text,
-    extract_pending_codex_user_input, extract_session_title, extract_subagents_from_transcript,
-    CodexPendingUserInput, TranscriptSubagentInfo,
+    antigravity_user_request, discover_antigravity_session_file, discover_codex_session_file,
+    discover_session_file, extract_antigravity_invocation_reply, extract_cache_ttl_info,
+    extract_latest_assistant_text, extract_pending_codex_user_input, extract_session_title,
+    extract_subagents_from_transcript, CodexPendingUserInput, TranscriptSubagentInfo,
 };
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::terminal::suppression;
@@ -1951,7 +1951,11 @@ impl HookServer {
 
                     let should_replace_title = store
                         .get_session(session_id)
-                        .map(|s| Self::should_replace_session_title(s.session_title.as_deref()))
+                        .map(|s| {
+                            let title = s.session_title.as_deref();
+                            Self::should_replace_session_title(title)
+                                || (gemini_turn && title == Some("<USER_REQUEST>"))
+                        })
                         .unwrap_or(true);
                     if should_replace_title {
                         // Try to get prompt from the raw event data
@@ -2840,11 +2844,22 @@ impl HookServer {
             || (lower.contains("quota") && lower.contains("exceeded"))
     }
 
+    fn user_prompt_text<'a>(raw: &serde_json::Value, prompt: &'a str) -> &'a str {
+        if raw.get("agent").and_then(|value| value.as_str())
+            == Some(crate::agents::gemini_desktop::ID)
+        {
+            antigravity_user_request(prompt)
+        } else {
+            prompt
+        }
+    }
+
     fn extract_user_prompt_preview(raw: &serde_json::Value, max_chars: usize) -> Option<String> {
         raw.get("prompt")
             .or_else(|| raw.get("user_prompt"))
             .or_else(|| raw.get("message"))
             .and_then(|v| v.as_str())
+            .map(|prompt| Self::user_prompt_text(raw, prompt))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| Self::truncate_preview(s, max_chars))
@@ -2854,6 +2869,7 @@ impl HookServer {
         raw.get("prompt")
             .or_else(|| raw.get("user_prompt"))
             .and_then(|v| v.as_str())
+            .map(|prompt| Self::user_prompt_text(raw, prompt))
             .and_then(|s| s.lines().find(|line| !line.trim().is_empty()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -4247,7 +4263,7 @@ mod tests {
         let (_client, task) = send(
             "PreInvocation",
             serde_json::json!({
-                "prompt": "Check this repository",
+                "prompt": "<USER_REQUEST>\n检查这个项目\n保留第二行\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nClient metadata\n</ADDITIONAL_METADATA>",
             }),
         )
         .await;
@@ -4257,8 +4273,9 @@ mod tests {
         assert_eq!(session.phase, SessionPhase::Processing);
         assert_eq!(
             session.last_user_message.as_deref(),
-            Some("Check this repository")
+            Some("检查这个项目\n保留第二行")
         );
+        assert_eq!(session.session_title.as_deref(), Some("检查这个项目"));
 
         let (client, task) = send(
             "PreToolUse",
@@ -4325,6 +4342,31 @@ mod tests {
             Some("Gemini coding turn completed")
         );
         assert!(session.pending_permission.is_none());
+
+        let (_client, task) = send(
+            "PreInvocation",
+            serde_json::json!({"prompt": "Keep the first request as the title"}),
+        )
+        .await;
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            store.get_session(id).unwrap().session_title.as_deref(),
+            Some("检查这个项目")
+        );
+        store.update_session(id, |session| {
+            session.session_title = Some("<USER_REQUEST>".into());
+        });
+        let (_client, task) = send(
+            "PreInvocation",
+            serde_json::json!({"prompt": "Follow up with a plain message"}),
+        )
+        .await;
+        task.await.unwrap().unwrap();
+        let session = store.get_session(id).unwrap();
+        assert_eq!(
+            session.session_title.as_deref(),
+            Some("Follow up with a plain message")
+        );
     }
 
     #[tokio::test]

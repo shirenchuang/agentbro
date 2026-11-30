@@ -566,7 +566,10 @@ impl ConversationParser {
         json: &serde_json::Value,
     ) -> Option<ParsedMessage> {
         let role = antigravity_message_role(msg_type, json)?;
-        let content = json.get("content")?.as_str()?;
+        let mut content = json.get("content")?.as_str()?;
+        if role == ChatRole::User {
+            content = antigravity_user_request(content);
+        }
         if content.trim().is_empty() {
             return None;
         }
@@ -995,6 +998,29 @@ fn antigravity_message_role(msg_type: &str, record: &serde_json::Value) -> Optio
         ("USER_INPUT", "USER_EXPLICIT") => Some(ChatRole::User),
         ("PLANNER_RESPONSE", "MODEL") => Some(ChatRole::Assistant),
         _ => None,
+    }
+}
+
+pub(crate) fn antigravity_user_request(text: &str) -> &str {
+    let Some(body) = text
+        .strip_prefix("<USER_REQUEST>\n")
+        .or_else(|| text.strip_prefix("<USER_REQUEST>\r\n"))
+    else {
+        return text;
+    };
+    let Some((request, metadata)) = body
+        .rsplit_once("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n")
+        .or_else(|| body.rsplit_once("\r\n</USER_REQUEST>\r\n<ADDITIONAL_METADATA>\r\n"))
+    else {
+        return text;
+    };
+    if metadata
+        .lines()
+        .any(|line| line == "</ADDITIONAL_METADATA>")
+    {
+        request
+    } else {
+        text
     }
 }
 
@@ -2494,6 +2520,19 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_user_request_requires_a_complete_client_envelope() {
+        let literal = "<USER_REQUEST>\nLiteral example\n</USER_REQUEST>";
+        assert_eq!(antigravity_user_request(literal), literal);
+        let incomplete =
+            "<USER_REQUEST>\nExample\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nUnclosed";
+        assert_eq!(antigravity_user_request(incomplete), incomplete);
+        let wrapped = format!(
+            "<USER_REQUEST>\r\n{literal}\r\n</USER_REQUEST>\r\n<ADDITIONAL_METADATA>\r\n</USER_REQUEST>\r\n</ADDITIONAL_METADATA>"
+        );
+        assert_eq!(antigravity_user_request(&wrapped), literal);
+    }
+
+    #[test]
     fn antigravity_history_reads_existing_conversation_text_in_order() {
         let home = std::env::temp_dir().join(format!("agentbro-history-{}", uuid::Uuid::new_v4()));
         let id = "0e86b19b-bda4-4249-a774-77fa3988b93c";
@@ -2506,6 +2545,7 @@ mod tests {
             serde_json::json!({"type":"USER_INPUT", "source":"HOOK", "step_index":0, "content":"Injected input"}),
             serde_json::json!({"type":"PLANNER_RESPONSE", "source":"MODEL", "step_index":0, "thinking":"Internal thinking", "tool_calls":[{}]}),
         ];
+        let wrapped = "<USER_REQUEST>\n用户消息\n第二行\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nClient metadata\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nClient settings\n</USER_SETTINGS_CHANGE>";
         for step in 1..=12 {
             let (kind, source) = if step % 2 == 1 {
                 ("USER_INPUT", "USER_EXPLICIT")
@@ -2517,7 +2557,11 @@ mod tests {
                 "source": source,
                 "step_index": step,
                 "created_at": "2026-11-28T08:00:00Z",
-                "content": format!("Message {step}"),
+                "content": if matches!(step, 3 | 4) {
+                    wrapped.to_owned()
+                } else {
+                    format!("Message {step}")
+                },
             }));
         }
         let content = records
@@ -2532,6 +2576,12 @@ mod tests {
         assert_eq!(messages.len(), 12);
         assert_eq!(messages[2].id, "antigravity-step-3");
         assert_eq!(messages[2].role, ChatRole::User);
+        assert!(
+            matches!(messages[2].blocks.as_slice(), [MessageBlock::Text { text }] if text == "用户消息\n第二行")
+        );
+        assert!(
+            matches!(messages[3].blocks.as_slice(), [MessageBlock::Text { text }] if text == wrapped)
+        );
         assert_eq!(messages[11].role, ChatRole::Assistant);
         assert_eq!(
             messages[11].timestamp.as_deref(),
