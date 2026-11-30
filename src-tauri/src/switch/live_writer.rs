@@ -1,6 +1,5 @@
 mod claude;
-
-pub(crate) use claude::activate_claude;
+mod codex;
 
 use anyhow::{bail, Context};
 use serde_json::{Map, Value};
@@ -14,19 +13,27 @@ use super::app_type::SwitchAppType;
 use super::db::SwitchDatabase;
 use super::providers::{self, SwitchProvider};
 
-pub fn write_provider_to_agent_config(provider: &SwitchProvider) -> anyhow::Result<()> {
-    let app_type: SwitchAppType = provider
-        .app_type
-        .parse()
-        .map_err(|e: String| anyhow::anyhow!(e))?;
-    match app_type {
-        SwitchAppType::Claude => claude::write_config(provider),
-        SwitchAppType::Codex => write_codex_config(provider),
-        SwitchAppType::Gemini => write_gemini_config(provider),
+pub(super) fn activate_provider(
+    db: &SwitchDatabase,
+    app: &SwitchAppType,
+    id: &str,
+) -> anyhow::Result<()> {
+    match app {
+        SwitchAppType::Claude => claude::activate_claude(db, id),
+        SwitchAppType::Codex => codex::activate(db, id),
         SwitchAppType::OpenCode => {
-            write_opencode_config_at(provider, &crate::skills::agent_paths::opencode_config_dir())
+            activate_opencode_at(db, id, &crate::skills::agent_paths::opencode_config_dir())
         }
-        SwitchAppType::Hermes => write_hermes_config(provider),
+        SwitchAppType::Gemini | SwitchAppType::Hermes => {
+            providers::set_current(db, app, id)?;
+            if let Some(provider) = providers::get_provider(db, app, id)? {
+                match app {
+                    SwitchAppType::Gemini => write_gemini_config(&provider),
+                    _ => write_hermes_config(&provider),
+                }?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -53,58 +60,6 @@ fn write_json_file(path: &std::path::Path, value: &Value) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn write_codex_config(provider: &SwitchProvider) -> anyhow::Result<()> {
-    let codex_dir = home()?.join(".codex");
-    std::fs::create_dir_all(&codex_dir)?;
-
-    if let Some(sc) = provider.settings_config.as_object() {
-        // Write auth.json
-        if sc.contains_key("primaryApiKey") || sc.contains_key("apiKey") {
-            let auth_path = codex_dir.join("auth.json");
-            let mut auth = read_json_file(&auth_path);
-            if let Some(obj) = auth.as_object_mut() {
-                if let Some(key) = sc.get("primaryApiKey").or(sc.get("apiKey")) {
-                    obj.insert("api_key".into(), key.clone());
-                }
-            }
-            write_json_file(&auth_path, &auth)?;
-        }
-
-        // Write env to config.toml-compatible env vars
-        if let Some(base_url) = sc.get("baseUrl") {
-            let config_path = codex_dir.join("config.toml");
-            let mut content = if config_path.exists() {
-                std::fs::read_to_string(&config_path)?
-            } else {
-                String::new()
-            };
-            let base_url_str = base_url.as_str().unwrap_or("");
-            if !base_url_str.is_empty() {
-                if content.contains("OPENAI_BASE_URL") {
-                    let lines: Vec<String> = content
-                        .lines()
-                        .map(|l| {
-                            if l.trim_start().starts_with("OPENAI_BASE_URL") {
-                                format!("OPENAI_BASE_URL = \"{}\"", base_url_str)
-                            } else {
-                                l.to_string()
-                            }
-                        })
-                        .collect();
-                    content = lines.join("\n");
-                } else {
-                    if !content.is_empty() && !content.ends_with('\n') {
-                        content.push('\n');
-                    }
-                    content.push_str(&format!("OPENAI_BASE_URL = \"{}\"\n", base_url_str));
-                }
-                std::fs::write(&config_path, content)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn write_gemini_config(provider: &SwitchProvider) -> anyhow::Result<()> {
     if let Some(sc) = provider.settings_config.as_object() {
         if let Some(key) = sc.get("primaryApiKey").or(sc.get("apiKey")) {
@@ -121,10 +76,6 @@ fn write_gemini_config(provider: &SwitchProvider) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn activate_opencode(db: &SwitchDatabase, id: &str) -> anyhow::Result<()> {
-    activate_opencode_at(db, id, &crate::skills::agent_paths::opencode_config_dir())
 }
 
 fn activate_opencode_at(db: &SwitchDatabase, id: &str, directory: &Path) -> anyhow::Result<()> {
@@ -149,6 +100,7 @@ fn activate_opencode_at(db: &SwitchDatabase, id: &str, directory: &Path) -> anyh
     })
 }
 
+#[cfg(test)]
 fn write_opencode_config_at(provider: &SwitchProvider, directory: &Path) -> anyhow::Result<()> {
     let _guard = opencode_config::lock()?;
     prepare_opencode_config(provider, directory)?.publish()?;
@@ -711,7 +663,7 @@ mod tests {
         );
         provider.id = "native-fixture".into();
         providers::create_provider(&db, &provider).unwrap();
-        activate_opencode(&db, &provider.id).unwrap();
+        activate_provider(&db, &SwitchAppType::OpenCode, &provider.id).unwrap();
         assert_eq!(
             providers::get_current(&db, &SwitchAppType::OpenCode)
                 .unwrap()

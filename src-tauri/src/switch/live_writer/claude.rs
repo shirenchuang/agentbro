@@ -29,12 +29,7 @@ const CONNECTION_ENV: &[&str] = &[
     "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
 ];
 
-pub(super) fn write_config(provider: &SwitchProvider) -> anyhow::Result<()> {
-    prepare(provider, None, &default_config_root())?.publish()?;
-    Ok(())
-}
-
-pub(crate) fn activate_claude(db: &SwitchDatabase, id: &str) -> anyhow::Result<()> {
+pub(super) fn activate_claude(db: &SwitchDatabase, id: &str) -> anyhow::Result<()> {
     activate_at(db, id, &default_config_root())
 }
 

@@ -171,7 +171,7 @@ export function SwitchProviderEditor({ provider, onClose }: Props) {
     setIconColor(preset.icon_color)
     setCategory(preset.category)
     const template = JSON.parse(JSON.stringify(preset.settings_template)) as Record<string, unknown>
-    if (template.baseUrl) {
+    if (isClaude && template.baseUrl) {
       const next = deepSet(template, 'env.ANTHROPIC_BASE_URL', template.baseUrl)
       delete next.baseUrl
       setSettingsConfig(next)

@@ -59,6 +59,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml 1.1.2+spec-1.1.0",
+ "toml_edit 0.25.12+spec-1.1.0",
  "uuid",
  "windows 0.61.3",
  "windows-sys 0.61.2",
@@ -5696,6 +5697,7 @@ dependencies = [
  "indexmap 2.14.0",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.3",
 ]
 
