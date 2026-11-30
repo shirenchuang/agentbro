@@ -146,6 +146,11 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::qwenwork_watcher::tests::'
       - name: Test Hook question and plan responses
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::hook_reply_'
+      - name: Test Windows provider link handoff and import review
+        run: |
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE platform::windows_startup::provider_link::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::deeplink::tests
       - name: Test the native startup recovery dialog
         timeout-minutes: 2
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE platform::windows_startup::tests'

@@ -26,24 +26,28 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const CLOSE_BUTTON: i32 = 100;
 
+mod provider_link;
+pub(crate) use provider_link::ProviderLinkPipe;
+
+fn startup_scope(directory: &Path, port: u16) -> io::Result<String> {
+    std::fs::create_dir_all(directory)?;
+    let directory = directory.canonicalize()?;
+    let path_bytes = directory
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    Ok(format!("{port}.{:x}", Sha256::digest(path_bytes)))
+}
+
 pub(crate) struct ReopenEvent(OwnedHandle);
 
 impl ReopenEvent {
     pub(crate) fn open(directory: &Path, port: u16) -> io::Result<Self> {
-        std::fs::create_dir_all(directory)?;
-        let directory = directory.canonicalize()?;
-        let path_bytes = directory
-            .as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
+        let name = format!(r"Local\AgentBro.reopen.{}", startup_scope(directory, port)?)
+            .encode_utf16()
+            .chain([0])
             .collect::<Vec<_>>();
-        let name = format!(
-            "Local\\AgentBro.reopen.{port}.{:x}",
-            Sha256::digest(path_bytes)
-        )
-        .encode_utf16()
-        .chain([0])
-        .collect::<Vec<_>>();
         let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
