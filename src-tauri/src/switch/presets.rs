@@ -73,6 +73,17 @@ pub fn list_presets() -> Vec<ProviderPreset> {
             supported_apps: vec!["gemini".into()],
         },
         ProviderPreset {
+            id: "codex-native".into(),
+            name: "Codex (ChatGPT)".into(),
+            category: "official".into(),
+            icon: "openai".into(),
+            icon_color: "#10A37F".into(),
+            website_url: "https://chatgpt.com".into(),
+            settings_template: json!({}),
+            description: "使用 Codex 当前的原生登录".into(),
+            supported_apps: vec!["codex".into()],
+        },
+        ProviderPreset {
             id: "openai-direct".into(),
             name: "OpenAI Direct".into(),
             category: "official".into(),

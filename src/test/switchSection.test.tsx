@@ -141,6 +141,26 @@ describe('Agent Switch tab ownership', () => {
     expect(savePrompt).toHaveBeenCalledWith(expect.objectContaining({ id: 'shared-id', app_type: 'claude' }))
   })
 
+  it('saves the OpenAI Direct preset endpoint for Codex as a native base URL', async () => {
+    const endpoint = 'https://api.openai.com/v1'
+    useSwitchStore.setState({
+      activeAppType: 'codex',
+      presets: [{
+        id: 'openai-direct', name: 'OpenAI Direct', category: 'official',
+        icon: 'openai', icon_color: '', website_url: '', description: '',
+        supported_apps: ['codex'], settings_template: { baseUrl: endpoint },
+      }],
+    })
+    const saveProvider = vi.spyOn(switchApi, 'createProvider').mockResolvedValue(undefined)
+    render(<SwitchProviderEditor provider={null} onClose={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI Direct/ }))
+    expect(screen.getByDisplayValue(endpoint)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(saveProvider).toHaveBeenCalledWith(expect.objectContaining({
+      app_type: 'codex', settings_config: { baseUrl: endpoint },
+    })))
+  })
+
   it('scopes Prompt confirmations and toggles to their agent', async () => {
     vi.mocked(switchApi.listPrompts).mockImplementation(async (appType) => [prompt(appType, appType + ' prompt')])
     const toggle = vi.spyOn(switchApi, 'togglePrompt').mockResolvedValue(undefined)

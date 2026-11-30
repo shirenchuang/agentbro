@@ -343,7 +343,7 @@ fn parse_provider_link(raw: &str) -> Result<ProviderLink, ProviderLinkError> {
     })
 }
 
-fn valid_web_url(raw: &str, endpoint: bool) -> Option<String> {
+pub(super) fn valid_web_url(raw: &str, endpoint: bool) -> Option<String> {
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) || raw.contains(['"', '\\']) {
         return None;
     }

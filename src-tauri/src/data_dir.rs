@@ -45,6 +45,14 @@ pub fn migrate_file(old: &Path, new: &Path) {
 }
 
 pub(crate) fn replace_config_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    replace_config_file_with_permissions(path, data, None)
+}
+
+pub(crate) fn replace_config_file_with_permissions(
+    path: &Path,
+    data: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> anyhow::Result<()> {
     let path = match std::fs::symlink_metadata(path) {
         Ok(_) => path.canonicalize()?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
@@ -66,8 +74,10 @@ pub(crate) fn replace_config_file(path: &Path, data: &[u8]) -> anyhow::Result<()
     let mut file = options.open(&incoming)?;
     file.write_all(data)?;
     drop(file);
-    if path.exists() {
-        std::fs::set_permissions(&incoming, std::fs::metadata(&path)?.permissions())?;
+    if let Some(permissions) = permissions {
+        fs::set_permissions(&incoming, permissions)?;
+    } else if path.exists() {
+        fs::set_permissions(&incoming, fs::metadata(&path)?.permissions())?;
     }
     std::fs::rename(incoming, path)?;
     Ok(())
