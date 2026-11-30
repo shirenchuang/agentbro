@@ -104,6 +104,11 @@ jobs:
           "AGENTBRO_WINDOWS_AGENT_TEST_EXE=$testExecutable" >> $env:GITHUB_ENV
       - name: Test Agent program management
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::programs'
+      - name: Test Agent Monitor usage capture and database compatibility
+        run: |
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE network_monitor::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::usage::tests
       - name: Test Agent launcher discovery
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::executable::tests'
       - name: Test pinned GitHub Skill resolution

@@ -6540,8 +6540,6 @@ pub fn run() {
 
             // Initialize diagnostic ring buffer
             let diagnostic_buffer = Arc::new(hooks::diagnostics::DiagnosticRingBuffer::new());
-            let network_monitor = Arc::new(NetworkMonitor::new());
-
             let switch_db = Arc::new(switch::db::SwitchDatabase::open().unwrap_or_else(|err| {
                 log::error!("Failed to open switch database: {err}");
                 switch::db::SwitchDatabase::open_in_memory().unwrap_or_else(|fallback_err| {
@@ -6549,6 +6547,7 @@ pub fn run() {
                     std::process::exit(1);
                 })
             }));
+            let network_monitor = Arc::new(NetworkMonitor::new(switch_db.clone()));
             let telemetry = Arc::new(TelemetryService::new());
 
             let app_state = AppState {
@@ -6926,10 +6925,7 @@ pub fn run() {
             switch::commands::switch_toggle_prompt,
             switch::commands::switch_apply_prompts,
             switch::commands::switch_list_presets,
-            switch::commands::switch_get_usage_summary,
-            switch::commands::switch_get_usage_by_provider,
-            switch::commands::switch_get_usage_by_model,
-            switch::commands::switch_get_daily_cost,
+            switch::commands::switch_get_usage_report,
             switch::commands::switch_list_model_pricing,
             switch::commands::switch_get_provider_health,
             switch::commands::switch_speed_test,

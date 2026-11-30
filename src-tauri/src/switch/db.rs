@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::Connection;
@@ -17,7 +17,11 @@ impl SwitchDatabase {
         // Migrate from old flat location
         let old_db = crate::data_dir::agentbro_home().join("switch.db");
         crate::data_dir::migrate_sqlite(&old_db, &db_path)?;
-        let conn = Connection::open(&db_path)?;
+        Self::open_path(&db_path)
+    }
+
+    pub(crate) fn open_path(path: &Path) -> anyhow::Result<Self> {
+        let conn = Connection::open(path)?;
         Self::init_connection(&conn, true)?;
         Ok(Self {
             conn: Mutex::new(conn),

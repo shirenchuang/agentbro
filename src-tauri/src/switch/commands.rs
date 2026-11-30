@@ -8,7 +8,7 @@ use super::presets::{self, ProviderPreset};
 use super::pricing::{self, ModelPricing};
 use super::prompts::{self, SwitchPrompt};
 use super::providers::{self, SwitchProvider};
-use super::usage::{self, DailyCost, ModelUsage, ProviderUsage, UsageSummary};
+use super::usage::{self, UsageReport};
 use crate::commands::AppState;
 
 #[tauri::command]
@@ -174,39 +174,12 @@ pub async fn switch_list_presets() -> Result<Vec<ProviderPreset>, String> {
 // --- Usage commands ---
 
 #[tauri::command]
-pub async fn switch_get_usage_summary(
+pub async fn switch_get_usage_report(
     state: State<'_, AppState>,
     app_type: String,
     days: u32,
-) -> Result<UsageSummary, String> {
-    usage::get_usage_summary(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn switch_get_usage_by_provider(
-    state: State<'_, AppState>,
-    app_type: String,
-    days: u32,
-) -> Result<Vec<ProviderUsage>, String> {
-    usage::get_usage_by_provider(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn switch_get_usage_by_model(
-    state: State<'_, AppState>,
-    app_type: String,
-    days: u32,
-) -> Result<Vec<ModelUsage>, String> {
-    usage::get_usage_by_model(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn switch_get_daily_cost(
-    state: State<'_, AppState>,
-    app_type: String,
-    days: u32,
-) -> Result<Vec<DailyCost>, String> {
-    usage::get_daily_cost(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
+) -> Result<UsageReport, String> {
+    usage::get_usage_report(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
 }
 
 // --- Pricing commands ---
