@@ -65,15 +65,15 @@ fn activate_at(db: &SwitchDatabase, id: &str, directory: &Path) -> anyhow::Resul
     })
 }
 
-struct CodexProvider<'a> {
+pub(in crate::switch) struct CodexProvider<'a> {
     name: &'a str,
     endpoint: Option<String>,
-    key: Option<&'a str>,
+    pub(in crate::switch) key: Option<&'a str>,
     model: Option<String>,
 }
 
 impl<'a> CodexProvider<'a> {
-    fn from_provider(provider: &'a SwitchProvider) -> anyhow::Result<Self> {
+    pub(in crate::switch) fn from_provider(provider: &'a SwitchProvider) -> anyhow::Result<Self> {
         let settings = provider
             .settings_config
             .as_object()
@@ -138,7 +138,7 @@ impl<'a> CodexProvider<'a> {
         })
     }
 
-    fn endpoint(&self) -> Option<&str> {
+    pub(in crate::switch) fn endpoint(&self) -> Option<&str> {
         match (self.endpoint.as_deref(), self.key) {
             (None | Some(NATIVE_API), None) => None,
             (endpoint, _) => Some(endpoint.unwrap_or(NATIVE_API)),
