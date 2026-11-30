@@ -247,7 +247,8 @@ fn parse_provider_link(raw: &str) -> Result<ProviderLink, ProviderLinkError> {
     }
     let (_, rest) = raw.split_once("://").ok_or(InvalidLink)?;
     let (path, query) = rest.split_once('?').ok_or(InvalidLink)?;
-    if !is_import_scheme(raw) || !path.eq_ignore_ascii_case("v1/import") {
+    let (version, route) = path.split_once('/').ok_or(InvalidLink)?;
+    if !is_import_scheme(raw) || !version.eq_ignore_ascii_case("v1") || route != "import" {
         return Err(InvalidLink);
     }
     let mut params = HashMap::new();
@@ -476,6 +477,7 @@ mod tests {
     fn rejects_invalid_inputs_without_returning_raw_fields() {
         use ProviderLinkError::*;
         for (raw, expected) in [
+            ("agentbro://v1/IMPORT?resource=provider&app=claude&name=Vendor", InvalidLink),
             ("agentbro://v1/import-extra?resource=provider&app=claude&name=Vendor", InvalidLink),
             ("agentbro://v1/path/../import?resource=provider&app=claude&name=Vendor", InvalidLink),
             ("agentbro://v1/import?resource=provider&app=claude&name=%FF", InvalidLink),

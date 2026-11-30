@@ -21,17 +21,16 @@ use crate::switch::deeplink::MAX_LINK_BYTES;
 
 use super::{startup_scope, STARTUP_TIMEOUT};
 
-pub(crate) struct ProviderLinkPipe(NamedPipeServer);
+pub(crate) struct ProviderLinkPipe {
+    name: String,
+    listener: NamedPipeServer,
+}
 
 impl ProviderLinkPipe {
     pub(crate) fn open(directory: &Path, port: u16) -> io::Result<Self> {
         let name = pipe_name(directory, port)?;
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .in_buffer_size((MAX_LINK_BYTES + 4) as u32)
-            .create(name)
-            .map(Self)
+        let listener = create_pipe(&name, true)?;
+        Ok(Self { name, listener })
     }
 
     pub(crate) async fn forward(directory: &Path, port: u16, link: &str) -> io::Result<()> {
@@ -50,7 +49,7 @@ impl ProviderLinkPipe {
                     Ok(client) => break client,
                     Err(error)
                         if error.kind() == io::ErrorKind::NotFound
-                            || error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) =>
+                            || matches!(error.raw_os_error(), Some(code) if code == ERROR_PIPE_BUSY as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) =>
                     {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
@@ -72,37 +71,44 @@ impl ProviderLinkPipe {
     }
 
     pub(crate) async fn receive(&mut self) -> io::Result<Option<String>> {
-        if let Err(error) = self.0.connect().await {
-            if error.raw_os_error() != Some(ERROR_NO_DATA as i32) {
-                return Err(error);
+        let connected = match self.listener.connect().await {
+            Ok(()) => true,
+            Err(error) if matches!(error.raw_os_error(), Some(code) if code == ERROR_NO_DATA as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) => {
+                false
             }
-            self.reset()?;
+            Err(error) => return Err(error),
+        };
+        // Start a new listener before the accepted instance is dropped. Reconnecting
+        // an instance can carry its previous client's overlapped read error.
+        let next = create_pipe(&self.name, false)?;
+        let mut client = std::mem::replace(&mut self.listener, next);
+        if !connected {
             return Ok(None);
         }
         let result = tokio::time::timeout(Duration::from_secs(2), async {
-            let length = self.0.read_u32().await? as usize;
+            let length = client.read_u32().await? as usize;
             if length > MAX_LINK_BYTES {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
             let mut bytes = vec![0; length];
-            self.0.read_exact(&mut bytes).await?;
+            client.read_exact(&mut bytes).await?;
             let link = String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-            self.0.write_u8(1).await?;
-            // The client closes after reading the acknowledgement. Disconnecting first can discard it.
-            let _ = self.0.read_u8().await;
+            client.write_u8(1).await?;
+            // The client closes after reading the acknowledgement. Dropping first can discard it.
+            let _ = client.read_u8().await;
             Ok(link)
         })
         .await;
-        self.reset()?;
         Ok(result.ok().and_then(Result::ok))
     }
+}
 
-    fn reset(&self) -> io::Result<()> {
-        match self.0.disconnect() {
-            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED as i32) => Ok(()),
-            result => result,
-        }
-    }
+fn create_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+    ServerOptions::new()
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .in_buffer_size((MAX_LINK_BYTES + 4) as u32)
+        .create(name)
 }
 
 fn verify_provider_link_server(client: &NamedPipeClient) -> io::Result<u32> {
