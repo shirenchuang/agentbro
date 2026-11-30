@@ -181,10 +181,10 @@ describe('Agent Switch tab ownership', () => {
   it('clears health results and stops an earlier tab’s remaining batch tests', async () => {
     const slowTest = deferred<SpeedTestResult>()
     const test = vi.spyOn(switchApi, 'speedTest').mockReturnValueOnce(slowTest.promise).mockResolvedValue({
-      provider_id: 'shared-id', success: true, latency_ms: 20,
+      provider_id: 'shared-id', success: true, reachable: true, latency_ms: 20, status_code: 200,
     })
     const row = (provider_name: string, provider_id = 'shared-id'): ProviderHealthInfo => ({
-      provider_name, provider_id, is_current: false, has_api_key: true, base_url: '',
+      provider_name, provider_id, is_current: false, has_api_key: true, base_url: '', check_availability: 'ready',
     })
     vi.spyOn(switchApi, 'getProviderHealth').mockImplementation(async (appType) =>
       appType === 'claude' ? [row('Claude health'), row('Other Claude health', 'other-id')] : [row('OpenCode health')])
@@ -198,11 +198,32 @@ describe('Agent Switch tab ownership', () => {
     await screen.findByText('OpenCode health')
     expect(screen.queryByText('Claude health', { exact: true })).not.toBeInTheDocument()
 
-    await act(async () => slowTest.resolve({ provider_id: 'shared-id', success: true, latency_ms: 123 }))
+    await act(async () => slowTest.resolve({ provider_id: 'shared-id', success: true, reachable: true, latency_ms: 123, status_code: 200 }))
     expect(test).toHaveBeenCalledTimes(1)
     expect(screen.queryByText('123ms')).not.toBeInTheDocument()
     await act(async () => fireEvent.click(screen.getByRole('button', { name: '测试' })))
     expect(test).toHaveBeenLastCalledWith('opencode', 'shared-id')
     expect(await screen.findByText('20ms')).toBeInTheDocument()
+  })
+
+  it('shows that a reachable gateway rejected authentication and skips client-managed checks', async () => {
+    useSwitchStore.setState({ activeAppType: 'codex' })
+    vi.spyOn(switchApi, 'getProviderHealth').mockResolvedValue([
+      { provider_id: 'native', provider_name: 'Built-in Codex', is_current: true, has_api_key: false, base_url: '', check_availability: 'native_account' },
+      { provider_id: 'gateway', provider_name: 'Imported gateway', is_current: false, has_api_key: true, base_url: 'https://gateway.example.invalid/v1', check_availability: 'ready' },
+    ])
+    const test = vi.spyOn(switchApi, 'speedTest').mockResolvedValue({
+      provider_id: 'gateway', success: false, reachable: true, latency_ms: 31, status_code: 401, error: 'HTTP 401',
+    })
+    render(<SwitchSection />)
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '健康检测' })))
+    expect(await screen.findByText('由客户端鉴权')).toBeInTheDocument()
+    const nativeCard = screen.getByText('Built-in Codex').closest('.switch-health-card') as HTMLElement
+    expect(within(nativeCard).getByRole('button', { name: '测试' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '全部测试' }))
+    expect(await screen.findByText('鉴权失败（HTTP 401）')).toBeInTheDocument()
+    expect(screen.getByText('服务可达')).toBeInTheDocument()
+    expect(screen.getByText('31ms')).toBeInTheDocument()
+    expect(test).toHaveBeenCalledExactlyOnceWith('codex', 'gateway')
   })
 })

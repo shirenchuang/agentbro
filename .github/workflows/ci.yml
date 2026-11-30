@@ -168,6 +168,8 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::live_writer::claude::tests'
       - name: Test Codex provider activation and settings preservation
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::live_writer::codex::tests'
+      - name: Test provider health over loopback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::health::tests'
       - name: Test OpenCode Hook registration and settings preservation
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::profiles::tests::opencode_registration_

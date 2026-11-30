@@ -1,5 +1,5 @@
 mod claude;
-mod codex;
+pub(super) mod codex;
 
 use anyhow::{bail, Context};
 use serde_json::{Map, Value};
@@ -233,20 +233,7 @@ fn update_opencode_settings(
     .map(str::to_string)
     .unwrap_or_else(|| provider.name.clone());
 
-    let api_key = first_string_value(&[
-        sc.and_then(|settings| settings.get("primaryApiKey")),
-        sc.and_then(|settings| settings.get("apiKey")),
-        env.and_then(|settings| settings.get("ANTHROPIC_AUTH_TOKEN")),
-        env.and_then(|settings| settings.get("ANTHROPIC_API_KEY")),
-        env.and_then(|settings| settings.get("OPENAI_API_KEY")),
-    ]);
-    let base_url = first_string_value(&[
-        sc.and_then(|settings| settings.get("baseUrl")),
-        sc.and_then(|settings| settings.get("baseURL")),
-        env.and_then(|settings| settings.get("ANTHROPIC_BASE_URL")),
-        env.and_then(|settings| settings.get("OPENAI_BASE_URL")),
-        env.and_then(|settings| settings.get("OPENAI_API_BASE")),
-    ]);
+    let (base_url, api_key) = opencode_connection(&provider.settings_config);
     let default_model = first_string_value(&[
         sc.and_then(|settings| settings.get("model")),
         sc.and_then(|settings| settings.get("defaultModel")),
@@ -298,10 +285,10 @@ fn update_opencode_settings(
     if api_key.is_some() || base_url.is_some() || local_settings.is_some() {
         let settings = open_code_object(entry, settings_key)?;
         if let Some(value) = api_key {
-            settings.insert("apiKey".into(), Value::String(value));
+            settings.insert("apiKey".into(), Value::String(value.into()));
         }
         if let Some(value) = base_url {
-            settings.insert("baseURL".into(), Value::String(value));
+            settings.insert("baseURL".into(), Value::String(value.into()));
         }
     }
     let inherited_models = optional_object(
@@ -380,10 +367,34 @@ fn opencode_provider_id(
 fn first_string_value(values: &[Option<&Value>]) -> Option<String> {
     values
         .iter()
-        .find_map(|value| non_empty_string(*value).map(str::to_string))
+        .find_map(|value| non_empty_string(*value))
+        .map(str::to_owned)
 }
 
-fn non_empty_string(value: Option<&Value>) -> Option<&str> {
+pub(super) fn opencode_connection(settings: &Value) -> (Option<&str>, Option<&str>) {
+    let env = settings.get("env");
+    let base_url = [
+        settings.get("baseUrl"),
+        settings.get("baseURL"),
+        env.and_then(|env| env.get("ANTHROPIC_BASE_URL")),
+        env.and_then(|env| env.get("OPENAI_BASE_URL")),
+        env.and_then(|env| env.get("OPENAI_API_BASE")),
+    ]
+    .into_iter()
+    .find_map(non_empty_string);
+    let api_key = [
+        settings.get("primaryApiKey"),
+        settings.get("apiKey"),
+        env.and_then(|env| env.get("ANTHROPIC_AUTH_TOKEN")),
+        env.and_then(|env| env.get("ANTHROPIC_API_KEY")),
+        env.and_then(|env| env.get("OPENAI_API_KEY")),
+    ]
+    .into_iter()
+    .find_map(non_empty_string);
+    (base_url, api_key)
+}
+
+pub(super) fn non_empty_string(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .map(str::trim)

@@ -93,6 +93,7 @@ export interface SpeedTestResult {
   provider_id: string
   latency_ms: number
   success: boolean
+  reachable: boolean | null
   error?: string | null
   status_code?: number | null
 }
@@ -103,6 +104,7 @@ export interface ProviderHealthInfo {
   is_current: boolean
   has_api_key: boolean
   base_url: string
+  check_availability: 'ready' | 'native_account' | 'missing_endpoint' | 'invalid_configuration'
   last_test?: SpeedTestResult | null
 }
 
