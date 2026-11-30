@@ -171,6 +171,31 @@ pub async fn switch_list_presets() -> Result<Vec<ProviderPreset>, String> {
     Ok(presets::list_presets())
 }
 
+#[tauri::command]
+pub(crate) fn switch_pending_provider_link(
+    window: tauri::WebviewWindow,
+    imports: State<'_, super::deeplink::ProviderLinkImports>,
+) -> Result<Option<super::deeplink::ProviderLinkPreview>, String> {
+    if window.label() != "settings" {
+        return Err("providerLinkUnavailable".into());
+    }
+    Ok(imports.preview())
+}
+
+#[tauri::command]
+pub(crate) fn switch_resolve_provider_link(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    imports: State<'_, super::deeplink::ProviderLinkImports>,
+    id: String,
+    import: bool,
+) -> Result<Option<&'static str>, String> {
+    if window.label() != "settings" {
+        return Err("providerLinkUnavailable".into());
+    }
+    imports.resolve(&state.switch_db, &id, import)
+}
+
 // --- Usage commands ---
 
 #[tauri::command]

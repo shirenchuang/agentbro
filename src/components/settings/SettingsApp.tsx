@@ -11,6 +11,8 @@ import { IslandSection } from './sections/IslandSection'
 import { AgentMonitorSection } from './sections/AgentMonitorSection'
 import { AboutSection } from './sections/AboutSection'
 import { SwitchSection } from './sections/SwitchSection'
+import { ProviderLinkImportDialog } from './sections/switch/ProviderLinkImportDialog'
+import { useSwitchStore } from '../../stores/switchStore'
 import { RemoteServersSection } from './sections/RemoteServersSection'
 import { SkillManagerSection } from '../skills-v2/SkillManagerSection'
 import { MarketplaceInstallTaskDock } from '../skills-v2/MarketplaceInstallTaskDock'
@@ -37,6 +39,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
   const autoInstallUpdate = useConfigStore((s) => s.autoInstallUpdate)
   const analyticsConsentPromptCompleted = useConfigStore((s) => s.analyticsConsentPromptCompleted)
   const [activeSection, setActiveSection] = useState('general')
+  const [providerImportRevision, setProviderImportRevision] = useState(0)
   const [activeIslandView, setActiveIslandView] = useState<IslandSettingsView>('overview')
   const [activeMonitorView, setActiveMonitorView] = useState<MonitorSettingsView>('overview')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -147,7 +150,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
             ) : activeSection === 'monitor' ? (
               <AgentMonitorSection activeView={activeMonitorView} />
             ) : activeSection === 'switch' ? (
-              <SwitchSection />
+              <SwitchSection key={providerImportRevision} />
             ) : activeSection === 'about' ? (
               <AboutSection
                 updateStatus={updater.status}
@@ -188,6 +191,11 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
           }}
         />
       )}
+      <ProviderLinkImportDialog onImported={(appType) => {
+        useSwitchStore.getState().setActiveAppType(appType)
+        setProviderImportRevision((revision) => revision + 1)
+        setActiveSection('switch')
+      }} />
       {!analyticsConsentPromptCompleted && <FirstRunWelcome />}
       <MarketplaceInstallTaskDock
         hidden={activeSection === 'skill-manager-v2' && skillActiveTab === 'install' && skillInstallTab === 'official'}

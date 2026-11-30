@@ -2663,6 +2663,29 @@ fn show_settings_window(app: &tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn receive_provider_link(app: &tauri::AppHandle, raw: &str) {
+    let imports = app.state::<switch::deeplink::ProviderLinkImports>();
+    if !imports.enqueue(raw) {
+        return;
+    }
+    let _ = app.emit_to("settings", "switch-provider-link-available", ());
+    if imports.request_settings() {
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Err(error) = show_settings_window_on_main_thread(&handle) {
+                log::warn!("Could not open the provider link preview: {error}");
+            }
+            handle
+                .state::<switch::deeplink::ProviderLinkImports>()
+                .settings_opened();
+        }) {
+            imports.settings_opened();
+            log::warn!("Could not schedule the provider link preview: {error}");
+        }
+    }
+}
+
 fn show_settings_window_on_main_thread(
     app: &tauri::AppHandle,
 ) -> Result<tauri::WebviewWindow, String> {
@@ -6127,19 +6150,39 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let endpoint = hook_endpoint::current();
     #[cfg(target_os = "windows")]
-    let (_startup_lock, startup_lock_error, reopen_event) = {
+    let startup_provider_link = switch::deeplink::launch_link(std::env::args_os());
+    #[cfg(target_os = "windows")]
+    let (_startup_lock, startup_lock_error, reopen_event, provider_link_pipe) = {
         let directory = data_dir::agentbro_home();
         // The primary must hold the event before it acquires the lock so an immediate reopen can queue.
         let event = platform::windows_startup::ReopenEvent::open(&directory, endpoint.tcp_port);
         match data_dir::try_windows_startup_lock(&directory, endpoint.tcp_port) {
-            Ok(Some(lock)) => (Some(lock), None, Some(event)),
+            Ok(Some(lock)) => {
+                let pipe = tauri::async_runtime::block_on(async {
+                    platform::windows_startup::ProviderLinkPipe::open(&directory, endpoint.tcp_port)
+                });
+                (Some(lock), None, Some(event), Some(pipe))
+            }
             Ok(None) => {
-                if std::env::args_os().nth(1).is_none() {
+                if let Some(link) = startup_provider_link.as_deref() {
+                    if let Err(error) = tauri::async_runtime::block_on(
+                        platform::windows_startup::ProviderLinkPipe::forward(
+                            &directory,
+                            endpoint.tcp_port,
+                            link,
+                        ),
+                    ) {
+                        log::warn!(
+                            "Could not forward a provider link to the running instance: {error}"
+                        );
+                        let _ = event.and_then(|event| event.signal());
+                    }
+                } else if std::env::args_os().nth(1).is_none() {
                     let _ = event.and_then(|event| event.signal());
                 }
                 return;
             }
-            Err(error) => (None, Some(error), None),
+            Err(error) => (None, Some(error), None, None),
         }
     };
 
@@ -6192,7 +6235,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_deep_link::init())
+        .manage(switch::deeplink::ProviderLinkImports::default())
         .setup(move |app| {
             #[cfg(target_os = "windows")]
             let hook_socket = {
@@ -6637,25 +6680,37 @@ pub fn run() {
                 let _ = show_settings_window(app.handle());
             }
 
-            // Deep link handler
-            {
-                use tauri_plugin_deep_link::DeepLinkExt;
-                let handle = app.handle().clone();
-                app.deep_link().on_open_url(move |event| {
-                    for url in event.urls() {
-                        if let Some(payload) = switch::deeplink::parse_deep_link(url.as_str()) {
-                            let _ = handle.emit("switch-deep-link", &payload);
-                        }
-                    }
-                });
-            }
-
             #[cfg(target_os = "windows")]
             {
                 if !startup_setup.setup_finished() {
                     return Ok(());
                 }
                 log::info!("Startup: Windows desktop setup complete");
+                if let Some(link) = startup_provider_link.as_deref() {
+                    receive_provider_link(app.handle(), link);
+                }
+                if let Some(pipe) = provider_link_pipe {
+                    match pipe {
+                        Ok(mut pipe) => {
+                            let handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                loop {
+                                    match pipe.receive().await {
+                                        Ok(Some(link)) => receive_provider_link(&handle, &link),
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            log::warn!("Provider link listener stopped: {error}");
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            log::warn!("Could not open the provider link listener: {error}")
+                        }
+                    }
+                }
                 if let Some(event) = reopen_event {
                     if let Err(error) = event.and_then(|event| {
                         event.watch(app.handle().clone(), reopen_windows_settings)
@@ -6925,6 +6980,8 @@ pub fn run() {
             switch::commands::switch_toggle_prompt,
             switch::commands::switch_apply_prompts,
             switch::commands::switch_list_presets,
+            switch::commands::switch_pending_provider_link,
+            switch::commands::switch_resolve_provider_link,
             switch::commands::switch_get_usage_report,
             switch::commands::switch_list_model_pricing,
             switch::commands::switch_get_provider_health,
@@ -7034,5 +7091,12 @@ pub fn run() {
     if let Err(error) = startup.watch(platform::windows_startup::STARTUP_TIMEOUT) {
         log::warn!("Could not start the Windows startup monitor: {error}");
     }
-    app.run(|_, _| {});
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            for url in urls {
+                receive_provider_link(_app, url.as_str());
+            }
+        }
+    });
 }

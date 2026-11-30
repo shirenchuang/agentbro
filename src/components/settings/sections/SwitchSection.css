@@ -1184,3 +1184,26 @@
 .switch-advanced-toggle:hover {
   color: var(--settings-text-primary);
 }
+
+
+.switch-provider-link-preview {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.switch-provider-link-preview dt {
+  font-weight: 600;
+}
+
+.switch-provider-link-preview dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.switch-provider-link-preview ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}

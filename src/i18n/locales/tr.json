@@ -98,6 +98,28 @@
     }
   },
   "settings": {
+    "providerLinkImport": {
+      "title": "Sağlayıcıyı içe aktar",
+      "agent": "Ajan",
+      "name": "Ad",
+      "endpoints": "Uç noktalar",
+      "apiKey": "API anahtarı",
+      "model": "Model",
+      "masked": "Verildi · gizli",
+      "unspecified": "Belirtilmedi",
+      "inactive": "Sağlayıcı devre dışı olarak kaydedilecek.",
+      "confirm": "İçe aktar",
+      "cancel": "İptal",
+      "close": "Kapat",
+      "saving": "İçe aktarılıyor…",
+      "invalidLink": "Bu içe aktarma bağlantısı geçersiz.",
+      "unsupportedResource": "Bu içe aktarma türü desteklenmiyor.",
+      "unsupportedAgent": "Bağlantıdaki ajan desteklenmiyor.",
+      "unsupportedOptions": "Bu bağlantı içe aktarılamayan sağlayıcı seçenekleri içeriyor.",
+      "missingName": "Bağlantıda sağlayıcı adı eksik.",
+      "invalidEndpoint": "Bağlantıda geçersiz bir web adresi var.",
+      "saveFailed": "İçe aktarma tamamlanamadı. Tekrar deneyin."
+    },
     "wslHooks": {
       "title": "WSL Hook’ları",
       "distribution": "Dağıtım",

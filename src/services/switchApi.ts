@@ -122,7 +122,30 @@ export interface ImportResult {
   skills_imported: number
 }
 
+export type ProviderLinkPreview = { id: string } & (
+  | {
+      status: 'ready'
+      appType: SwitchAppType
+      name: string
+      endpoints: string[]
+      hasApiKey: boolean
+      model: string | null
+    }
+  | {
+      status: 'invalid'
+      error: 'invalidLink' | 'unsupportedResource' | 'unsupportedAgent' | 'unsupportedOptions' | 'missingName' | 'invalidEndpoint'
+    }
+)
+
 export const switchApi = {
+  getPendingProviderLink(): Promise<ProviderLinkPreview | null> {
+    return invoke('switch_pending_provider_link')
+  },
+
+  resolveProviderLink(id: string, importProvider: boolean): Promise<SwitchAppType | null> {
+    return invoke('switch_resolve_provider_link', { id, import: importProvider })
+  },
+
   // --- Providers ---
   listProviders(appType: SwitchAppType): Promise<SwitchProvider[]> {
     return invoke('switch_list_providers', { appType })
