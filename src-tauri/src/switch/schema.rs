@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 pub fn init_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -78,6 +78,8 @@ pub fn init_tables(conn: &Connection) -> rusqlite::Result<()> {
             input_tokens    INTEGER NOT NULL DEFAULT 0,
             output_tokens   INTEGER NOT NULL DEFAULT 0,
             cost_usd        REAL    NOT NULL DEFAULT 0.0,
+            cost_available  INTEGER NOT NULL DEFAULT 1,
+            request_id      TEXT,
             timestamp       INTEGER NOT NULL
         );
 
@@ -124,5 +126,28 @@ pub fn init_tables(conn: &Connection) -> rusqlite::Result<()> {
         let _ = conn.execute(sql, []);
     }
 
-    Ok(())
+    migrate_usage_logs(conn)
+}
+
+fn migrate_usage_logs(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for (name, definition) in [
+        ("cost_available", "INTEGER NOT NULL DEFAULT 1"),
+        ("request_id", "TEXT"),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_logs') WHERE name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE usage_logs ADD COLUMN {name} {definition}"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_logs_request ON usage_logs(request_id);",
+    )?;
+    tx.commit()
 }

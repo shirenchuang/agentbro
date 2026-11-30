@@ -47,7 +47,7 @@ export interface UsageSummary {
   total_requests: number
   total_input_tokens: number
   total_output_tokens: number
-  total_cost_usd: number
+  total_cost_usd: number | null
 }
 
 export interface ProviderUsage {
@@ -55,7 +55,7 @@ export interface ProviderUsage {
   request_count: number
   input_tokens: number
   output_tokens: number
-  cost_usd: number
+  cost_usd: number | null
 }
 
 export interface ModelUsage {
@@ -63,13 +63,20 @@ export interface ModelUsage {
   request_count: number
   input_tokens: number
   output_tokens: number
-  cost_usd: number
+  cost_usd: number | null
 }
 
 export interface DailyCost {
   date: string
-  cost_usd: number
+  cost_usd: number | null
   request_count: number
+}
+
+export interface UsageReport {
+  summary: UsageSummary
+  byProvider: ProviderUsage[]
+  byModel: ModelUsage[]
+  daily: DailyCost[]
 }
 
 export interface ModelPricing {
@@ -194,20 +201,8 @@ export const switchApi = {
   },
 
   // --- Usage ---
-  getUsageSummary(appType: SwitchAppType, days: number): Promise<UsageSummary> {
-    return invoke('switch_get_usage_summary', { appType, days })
-  },
-
-  getUsageByProvider(appType: SwitchAppType, days: number): Promise<ProviderUsage[]> {
-    return invoke('switch_get_usage_by_provider', { appType, days })
-  },
-
-  getUsageByModel(appType: SwitchAppType, days: number): Promise<ModelUsage[]> {
-    return invoke('switch_get_usage_by_model', { appType, days })
-  },
-
-  getDailyCost(appType: SwitchAppType, days: number): Promise<DailyCost[]> {
-    return invoke('switch_get_daily_cost', { appType, days })
+  getUsageReport(appType: SwitchAppType, days: number): Promise<UsageReport> {
+    return invoke('switch_get_usage_report', { appType, days })
   },
 
   // --- Pricing ---
