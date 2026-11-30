@@ -2,7 +2,7 @@ use anyhow::Context;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn agentbro_home() -> PathBuf {
@@ -42,6 +42,35 @@ pub fn migrate_file(old: &Path, new: &Path) {
         }
         let _ = std::fs::rename(old, new);
     }
+}
+
+pub(crate) fn replace_config_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let path = match std::fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let parent = path
+        .parent()
+        .context("Configuration file has no parent directory")?;
+    let stage = crate::skills::installer::TempInstallDir::create_hidden_in(parent)
+        .map_err(anyhow::Error::msg)?;
+    let incoming = stage.path().join("config");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&incoming)?;
+    file.write_all(data)?;
+    drop(file);
+    if path.exists() {
+        std::fs::set_permissions(&incoming, std::fs::metadata(&path)?.permissions())?;
+    }
+    std::fs::rename(incoming, path)?;
+    Ok(())
 }
 
 pub fn migrate_sqlite(old_db: &Path, new_db: &Path) -> anyhow::Result<()> {

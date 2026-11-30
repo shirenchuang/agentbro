@@ -2,9 +2,7 @@ use anyhow::{bail, Context};
 use regex::{Captures, Regex};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(crate) fn lock() -> anyhow::Result<MutexGuard<'static, ()>> {
@@ -12,35 +10,6 @@ pub(crate) fn lock() -> anyhow::Result<MutexGuard<'static, ()>> {
     WRITES
         .lock()
         .map_err(|_| anyhow::anyhow!("OpenCode configuration update lock is unavailable"))
-}
-
-pub(crate) fn replace(path: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let path = match std::fs::symlink_metadata(path) {
-        Ok(_) => path.canonicalize()?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(error) => return Err(error.into()),
-    };
-    let parent = path
-        .parent()
-        .context("OpenCode config has no parent directory")?;
-    let stage = crate::skills::installer::TempInstallDir::create_hidden_in(parent)
-        .map_err(anyhow::Error::msg)?;
-    let incoming = stage.path().join("config");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&incoming)?;
-    file.write_all(data)?;
-    drop(file);
-    if path.exists() {
-        std::fs::set_permissions(&incoming, std::fs::metadata(&path)?.permissions())?;
-    }
-    std::fs::rename(incoming, path)?;
-    Ok(())
 }
 
 fn mask_jsonc(content: &str) -> String {
