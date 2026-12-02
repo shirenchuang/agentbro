@@ -78,7 +78,7 @@ impl AgentAdapter for HermesAdapter {
                 terminal: "".to_string(),
                 agent_type: "hermes".to_string(),
             }),
-            "session_end" => Ok(AgentEvent::SessionEnd { session_id }),
+            "session_end" | "SessionEnd" => Ok(AgentEvent::SessionEnd { session_id }),
             "Stop" => Ok(AgentEvent::AssistantResponseComplete {
                 session_id,
                 text: raw
@@ -103,5 +103,41 @@ impl AgentAdapter for HermesAdapter {
 
     fn hooks_installed(&self) -> bool {
         profiles::is_installed(&profiles::hermes_profile())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn adapter() -> HermesAdapter {
+        HermesAdapter {
+            status: AdapterStatus::Unavailable,
+        }
+    }
+
+    /// The bridge normalizes every session-end spelling to `SessionEnd`, so a
+    /// snake_case-only arm left Hermes sessions stuck in Processing forever.
+    #[test]
+    fn parse_event_maps_normalized_session_end() {
+        let raw = json!({
+            "agent": "hermes",
+            "event": "SessionEnd",
+            "session_id": "hermes-1",
+        });
+        let evt = adapter().parse_event(&raw).expect("parse");
+        assert!(matches!(evt, AgentEvent::SessionEnd { session_id } if session_id == "hermes-1"));
+    }
+
+    #[test]
+    fn parse_event_maps_snake_case_session_end() {
+        let raw = json!({
+            "agent": "hermes",
+            "event": "session_end",
+            "session_id": "hermes-2",
+        });
+        let evt = adapter().parse_event(&raw).expect("parse");
+        assert!(matches!(evt, AgentEvent::SessionEnd { session_id } if session_id == "hermes-2"));
     }
 }
