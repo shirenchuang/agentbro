@@ -4,7 +4,10 @@
 use super::{
     hook_manager, profiles, AdapterStatus, AgentAdapter, AgentEvent, QuestionItem, QuestionOption,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Settings file AgentBro writes hooks into when an instance does not select its own.
+const DEFAULT_SETTINGS_FILE: &str = "settings.json";
 
 /// Resolve Claude Code's config root, honoring the `CLAUDE_CONFIG_DIR` override
 /// that Claude Code itself respects. Falls back to `~/.claude`.
@@ -57,6 +60,10 @@ fn config_dir_from_login_shell() -> Option<PathBuf> {
 /// Claude Code adapter implementation
 pub struct ClaudeCodeAdapter {
     config_root: PathBuf,
+    /// Settings JSON file this instance installs hooks into. `None` keeps the
+    /// default `<config_root>/settings.json`; a custom Claude Code launcher can
+    /// select a separate file through `--settings`.
+    settings_file: Option<PathBuf>,
     label: String,
     status: AdapterStatus,
     /// True for the default `~/.claude` instance. The primary instance omits the
@@ -80,6 +87,7 @@ impl ClaudeCodeAdapter {
 
         Self {
             config_root,
+            settings_file: None,
             label: "Claude Code".into(),
             status,
             primary: true,
@@ -88,6 +96,15 @@ impl ClaudeCodeAdapter {
 
     /// Create an adapter for a custom engine instance path
     pub fn with_config_root(config_root: PathBuf, label: String) -> Self {
+        Self::with_config_root_and_settings_file(config_root, label, None)
+    }
+
+    /// Create an adapter for a custom engine instance with an explicit Settings file
+    pub fn with_config_root_and_settings_file(
+        config_root: PathBuf,
+        label: String,
+        settings_file: Option<PathBuf>,
+    ) -> Self {
         let status = if Self::is_claude_code_installed() {
             AdapterStatus::Available
         } else {
@@ -96,10 +113,26 @@ impl ClaudeCodeAdapter {
 
         Self {
             config_root,
+            settings_file,
             label,
             status,
             primary: false,
         }
+    }
+
+    /// Build an adapter for a stored engine instance, resolving its Settings file
+    /// against the instance's configuration root.
+    pub fn for_engine_instance(
+        config_root: PathBuf,
+        label: String,
+        settings_file: Option<&str>,
+    ) -> Result<Self, String> {
+        let resolved = resolve_settings_file(&config_root, settings_file)?;
+        Ok(Self::with_config_root_and_settings_file(
+            config_root,
+            label,
+            Some(resolved),
+        ))
     }
 
     /// Get the config root path for this instance
@@ -122,9 +155,34 @@ impl ClaudeCodeAdapter {
         super::executable::command_exists("claude")
     }
 
-    /// Get the settings.json path for this instance
-    fn settings_path(&self) -> PathBuf {
-        self.config_root.join("settings.json")
+    /// Get the Settings JSON path this instance installs hooks into
+    pub fn settings_path(&self) -> PathBuf {
+        self.settings_file
+            .clone()
+            .unwrap_or_else(|| self.config_root.join(DEFAULT_SETTINGS_FILE))
+    }
+
+    /// The default file an older build wrote into when this instance selects a
+    /// separate Settings file. Hooks left there are migrated or removed so the
+    /// instance never ends up running a duplicate hook.
+    fn legacy_settings_path(&self) -> Option<PathBuf> {
+        let default = self.config_root.join(DEFAULT_SETTINGS_FILE);
+        (self.settings_path() != default).then_some(default)
+    }
+
+    /// Remove AgentBro hooks from every Settings file this instance owns.
+    fn remove_hooks_from_managed_paths(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let profile = profiles::claude_code_profile();
+        profiles::uninstall_at(&profile, &self.settings_path())?;
+        if let Some(legacy) = self.legacy_settings_path() {
+            if let Err(error) = profiles::uninstall_at(&profile, &legacy) {
+                log::warn!(
+                    "Failed to remove the legacy Claude Code hook from {}: {error}",
+                    legacy.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Build the hook command string and stamp instance metadata into the bridge env.
@@ -185,12 +243,25 @@ impl AgentAdapter for ClaudeCodeAdapter {
         )?;
         Self::cleanup_old_python_hook();
 
+        // A selected Settings file replaces the default one: drop any hook an
+        // older build left in the default file so the instance never runs twice.
+        // Installing first keeps the previous configuration usable when the
+        // selected file cannot be written.
+        if let Some(legacy) = self.legacy_settings_path() {
+            if let Err(error) = profiles::uninstall_at(&profiles::claude_code_profile(), &legacy) {
+                log::warn!(
+                    "Failed to remove the legacy Claude Code hook from {}: {error}",
+                    legacy.display()
+                );
+            }
+        }
+
         log::info!("Claude Code hooks installed successfully");
         Ok(())
     }
 
     fn remove_hooks(&self) -> Result<(), Box<dyn std::error::Error>> {
-        profiles::uninstall_at(&profiles::claude_code_profile(), &self.settings_path())?;
+        self.remove_hooks_from_managed_paths()?;
 
         // Also clean up old Python hook if present
         Self::cleanup_old_python_hook();
@@ -986,6 +1057,47 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+/// Resolve the Settings JSON file for a Claude Code instance.
+///
+/// A missing or blank override falls back to `<config_root>/settings.json`.
+/// `~` expands, absolute overrides are used as-is, and relative overrides
+/// resolve under `config_root` so the configured root keeps locating projects
+/// and sessions. Drive-relative overrides such as `C:settings.json` depend on
+/// the process working directory, so they are rejected instead of silently
+/// resolving to an unexpected file.
+pub fn resolve_settings_file(
+    config_root: &Path,
+    settings_file: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = settings_file
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(config_root.join(DEFAULT_SETTINGS_FILE));
+    };
+    if is_drive_relative(raw) {
+        return Err(format!(
+            "Ambiguous drive-relative Settings path \"{raw}\": use an absolute path or a path relative to the configuration root"
+        ));
+    }
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else {
+        Ok(config_root.join(expanded))
+    }
+}
+
+/// `C:settings.json` and `C:` are drive-relative: they resolve against the
+/// process working directory rather than the configuration root.
+fn is_drive_relative(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    !matches!(bytes.get(2), Some(b'/') | Some(b'\\'))
+}
+
 /// Send a message to a Claude Code session via tmux or direct TTY write
 pub fn send_message_to_terminal(
     tty: &str,
@@ -1304,6 +1416,157 @@ mod tests {
             assert!(command.contains("AGENTBRO_ENGINE_LABEL"));
             assert!(command.contains("AGENTBRO_CONFIG_ROOT"));
         }
+    }
+
+    #[test]
+    fn resolve_settings_file_defaults_to_the_root_settings_file() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        assert_eq!(
+            resolve_settings_file(&root, None).expect("default"),
+            root.join("settings.json")
+        );
+        assert_eq!(
+            resolve_settings_file(&root, Some("   ")).expect("blank override"),
+            root.join("settings.json")
+        );
+    }
+
+    #[test]
+    fn resolve_settings_file_keeps_absolute_and_roots_relative_overrides() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        #[cfg(target_os = "windows")]
+        let absolute = "C:\\configs\\my settings.json";
+        #[cfg(not(target_os = "windows"))]
+        let absolute = "/etc/claude/my settings.json";
+        assert_eq!(
+            resolve_settings_file(&root, Some(absolute)).expect("absolute"),
+            PathBuf::from(absolute)
+        );
+        assert_eq!(
+            resolve_settings_file(&root, Some("profiles/自定义 settings.json")).expect("relative"),
+            root.join("profiles/自定义 settings.json")
+        );
+    }
+
+    #[test]
+    fn resolve_settings_file_expands_home() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        assert_eq!(
+            resolve_settings_file(&root, Some("~/自定义 settings.json")).expect("home"),
+            home.join("自定义 settings.json")
+        );
+    }
+
+    #[test]
+    fn resolve_settings_file_rejects_drive_relative_paths() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        for raw in ["C:settings.json", "c:profiles\\settings.json", "C:"] {
+            let error = resolve_settings_file(&root, Some(raw)).expect_err("drive-relative");
+            assert!(error.contains("drive-relative"), "{error}");
+        }
+        assert!(resolve_settings_file(&root, Some("C:\\configs\\settings.json")).is_ok());
+    }
+
+    #[test]
+    fn custom_instance_installs_into_the_selected_settings_file() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let selected = PathBuf::from("/tmp/agentbro-selected/自定义 settings.json");
+        let adapter = ClaudeCodeAdapter::with_config_root_and_settings_file(
+            root.clone(),
+            "My Engine".into(),
+            Some(selected.clone()),
+        );
+        assert_eq!(adapter.settings_path(), selected);
+        assert_eq!(adapter.hook_config_paths(), vec![selected]);
+        assert_eq!(
+            adapter.legacy_settings_path(),
+            Some(root.join("settings.json"))
+        );
+    }
+
+    #[test]
+    fn default_instance_owns_no_legacy_settings_file() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let adapter = ClaudeCodeAdapter::with_config_root(root.clone(), "My Engine".into());
+        assert_eq!(adapter.settings_path(), root.join("settings.json"));
+        assert_eq!(adapter.legacy_settings_path(), None);
+    }
+
+    #[test]
+    fn engine_instance_resolves_a_relative_settings_override() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let adapter = ClaudeCodeAdapter::for_engine_instance(
+            root.clone(),
+            "My Engine".into(),
+            Some("launcher settings.json"),
+        )
+        .expect("relative override resolves");
+        assert_eq!(adapter.settings_path(), root.join("launcher settings.json"));
+    }
+
+    #[test]
+    fn removing_hooks_clears_the_selected_and_legacy_settings_files() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = root.join("settings.json");
+        let selected = fixture.path().join("自定义 settings.json");
+
+        for path in [&legacy, &selected] {
+            hook_manager::write_json_config(
+                path,
+                &json!({
+                    "model": "opus",
+                    "hooks": {
+                        "Stop": [
+                            { "hooks": [{ "type": "command", "command": "/usr/bin/env agentbro-bridge --source claude-code --event Stop" }] },
+                            { "hooks": [{ "type": "command", "command": "echo unrelated" }] }
+                        ]
+                    }
+                }),
+            )
+            .unwrap();
+        }
+
+        let adapter = ClaudeCodeAdapter::with_config_root_and_settings_file(
+            root.clone(),
+            "My Engine".into(),
+            Some(selected.clone()),
+        );
+        adapter
+            .remove_hooks_from_managed_paths()
+            .expect("remove hooks");
+
+        for path in [&legacy, &selected] {
+            let content = std::fs::read_to_string(path).unwrap();
+            assert!(
+                !content.contains("agentbro-bridge"),
+                "{path:?} still carries our hook"
+            );
+            assert!(
+                content.contains("echo unrelated"),
+                "{path:?} lost an unrelated hook"
+            );
+            assert!(content.contains("opus"), "{path:?} lost user settings");
+        }
+    }
+
+    #[test]
+    fn removing_hooks_tolerates_missing_settings_files() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let adapter = ClaudeCodeAdapter::with_config_root_and_settings_file(
+            root,
+            "My Engine".into(),
+            Some(fixture.path().join("missing settings.json")),
+        );
+        adapter
+            .remove_hooks_from_managed_paths()
+            .expect("missing files are fine");
     }
 
     #[test]

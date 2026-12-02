@@ -7015,6 +7015,7 @@ pub async fn add_engine_instance(
         id: id.clone(),
         label: label.clone(),
         config_root: config_root.clone(),
+        settings_file: None,
         enabled: true,
     };
 
@@ -7039,12 +7040,21 @@ pub async fn remove_engine_instance(state: State<'_, AppState>, id: String) -> R
     // Find the instance to remove hooks before deleting
     if let Some(inst) = config.engine_instances.iter().find(|i| i.id == id) {
         let root = crate::agents::claude_code::expand_tilde(&inst.config_root);
-        let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(
+        match crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
             root,
             inst.label.clone(),
-        );
-        if let Err(e) = adapter.remove_hooks() {
-            log::warn!("Failed to remove hooks for engine instance {}: {}", id, e);
+            inst.settings_file.as_deref(),
+        ) {
+            Ok(adapter) => {
+                if let Err(e) = adapter.remove_hooks() {
+                    log::warn!("Failed to remove hooks for engine instance {}: {}", id, e);
+                }
+            }
+            Err(e) => log::warn!(
+                "Failed to resolve Settings file for engine instance {}: {}",
+                id,
+                e
+            ),
         }
     }
 
@@ -7068,10 +7078,11 @@ pub async fn set_engine_instance_enabled(
     state.config_store.update(config)?;
 
     let root = crate::agents::claude_code::expand_tilde(&instance_snapshot.config_root);
-    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(
+    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
         root,
         instance_snapshot.label,
-    );
+        instance_snapshot.settings_file.as_deref(),
+    )?;
     let result = if enabled {
         adapter.install_hooks()
     } else {

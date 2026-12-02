@@ -540,10 +540,11 @@ fn configured_engine_instance(
 
 fn configured_engine_adapter(
     instance: &config::EngineInstance,
-) -> agents::claude_code::ClaudeCodeAdapter {
-    agents::claude_code::ClaudeCodeAdapter::with_config_root(
+) -> Result<agents::claude_code::ClaudeCodeAdapter, String> {
+    agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
         agents::claude_code::expand_tilde(&instance.config_root),
         instance.label.clone(),
+        instance.settings_file.as_deref(),
     )
 }
 
@@ -568,7 +569,7 @@ async fn install_agent_hook(
     tool_name: String,
 ) -> Result<(), String> {
     if let Some(instance) = configured_engine_instance(&state, &tool_name) {
-        configured_engine_adapter(&instance)
+        configured_engine_adapter(&instance)?
             .install_hooks()
             .map_err(|error| error.to_string())?;
         persist_engine_enabled(&state, &instance.id, true)?;
@@ -726,7 +727,7 @@ async fn uninstall_agent_hook(
     tool_name: String,
 ) -> Result<(), String> {
     if let Some(instance) = configured_engine_instance(&state, &tool_name) {
-        configured_engine_adapter(&instance)
+        configured_engine_adapter(&instance)?
             .remove_hooks()
             .map_err(|error| error.to_string())?;
         persist_engine_enabled(&state, &instance.id, false)?;
@@ -787,7 +788,7 @@ async fn configure_agent_hook_events(
         let profile = agents::profiles::claude_code_profile();
         agents::profiles::save_event_selection(&profile, &enabled_events)
             .map_err(|error| error.to_string())?;
-        configured_engine_adapter(&instance)
+        configured_engine_adapter(&instance)?
             .install_hooks()
             .map_err(|error| error.to_string())?;
         persist_engine_enabled(&state, &instance.id, true)?;
@@ -920,7 +921,19 @@ async fn get_all_hook_status(
     let cfg = state.config_store.get();
     for instance in &cfg.engine_instances {
         let root = agents::claude_code::expand_tilde(&instance.config_root);
-        let settings_path = root.join("settings.json");
+        let settings_path = match agents::claude_code::resolve_settings_file(
+            &root,
+            instance.settings_file.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                log::warn!(
+                    "Falling back to the default Settings file for engine {}: {error}",
+                    instance.label
+                );
+                root.join("settings.json")
+            }
+        };
         let profile = agents::profiles::claude_code_profile();
         let hook_health = agents::profiles::install_health(&profile, &settings_path);
         let installed = hook_health.is_present();
@@ -6380,10 +6393,21 @@ pub fn run() {
                 for inst in &config.engine_instances {
                     if inst.enabled {
                         let root = agents::claude_code::expand_tilde(&inst.config_root);
-                        cc_adapters.push(ClaudeCodeAdapter::with_config_root(
-                            root,
+                        let adapter = match ClaudeCodeAdapter::for_engine_instance(
+                            root.clone(),
                             inst.label.clone(),
-                        ));
+                            inst.settings_file.as_deref(),
+                        ) {
+                            Ok(adapter) => adapter,
+                            Err(error) => {
+                                log::warn!(
+                                    "Falling back to the default Settings file for engine {}: {error}",
+                                    inst.label
+                                );
+                                ClaudeCodeAdapter::with_config_root(root, inst.label.clone())
+                            }
+                        };
+                        cc_adapters.push(adapter);
                     }
                 }
             }
