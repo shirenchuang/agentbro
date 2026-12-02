@@ -429,6 +429,32 @@ def _stable_text(value):
     except Exception:
         return None
 
+def _tool_response_error(response):
+    if not isinstance(response, dict):
+        return None
+    code = response["exit_code"] if "exit_code" in response else response.get("exitCode")
+    failed = isinstance(code, int) and not isinstance(code, bool) and code != 0
+    if response.get("isError") is True:
+        failed = True
+    status = response.get("status")
+    if isinstance(status, str) and status in ("error", "failed", "failure"):
+        failed = True
+    if "error" in response:
+        failed = True
+    if not failed:
+        return None
+    for key in ("stderr", "error", "message", "stdout"):
+        if key in response:
+            value = response[key]
+            if isinstance(value, str):
+                text = value.strip()
+                if text:
+                    return text[:500]
+            break
+    if isinstance(code, int) and not isinstance(code, bool):
+        return "Tool exited with status " + str(code)
+    return "Tool result reported an error"
+
 def _normalize_hook_event(event):
     return {{
         "session_start": "SessionStart",
@@ -714,6 +740,13 @@ def main():
         if _first(data, "tool_name", "tool") is not None:
             state["tool"] = _first(data, "tool_name", "tool")
         state["tool_input"] = tool_input
+        if hook_event == "PostToolUse":
+            response = _first(data, "tool_response", "toolResponse", "tool_result", "toolResult", "toolResultPreview", "result")
+            if response is not None:
+                state["tool_response"] = response
+                tool_error = _tool_response_error(response)
+                if tool_error is not None:
+                    state["tool_error"] = tool_error
         if hook_event == "PostToolUseFailure" and _first(data, "error", "message") is not None:
             state["tool_error"] = _first(data, "error", "message")
         if _first(data, "tool_use_id", "toolUseId") is not None:
@@ -2289,5 +2322,155 @@ mod tests {
             .expect_err("non-array payload should fail");
 
         assert!(err.contains("non-array"));
+    }
+
+    #[cfg(unix)]
+    fn run_remote_hook_script(payload: &serde_json::Value) -> serde_json::Value {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("abr-{}", &id[..8]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("hook.py");
+        std::fs::write(&script_path, RemoteInstaller::hook_script_content(&host())).unwrap();
+        let socket_path = dir.join("h.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut child = std::process::Command::new("python3")
+            .arg(&script_path)
+            .env("AGENTBRO_SOCKET", &socket_path)
+            .env("AGENTBRO_AGENT", "claude-code")
+            .env("HOME", &dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let output = child.wait_with_output().unwrap();
+                        let _ = std::fs::remove_dir_all(&dir);
+                        panic!(
+                            "remote hook never connected: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str(line.trim()).expect("remote hook state is JSON")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_post_tool_use_forwards_the_tool_response_and_reports_failures() {
+        let failed = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "cwd": "/srv/app",
+            "tool_name": "Bash",
+            "tool_input": {"command": "false"},
+            "tool_use_id": "toolu_1",
+            "tool_response": {"exit_code": 2, "stderr": "  boom  ", "stdout": "ignored"},
+        }));
+
+        assert_eq!(failed["event"], "PostToolUse");
+        assert_eq!(failed["tool"], "Bash");
+        assert_eq!(failed["tool_use_id"], "toolu_1");
+        assert_eq!(failed["tool_response"]["exit_code"], 2);
+        assert_eq!(failed["tool_error"], "boom");
+
+        let succeeded = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Read",
+            "tool_use_id": "toolu_2",
+            "tool_response": {"exit_code": 0, "stdout": "hello"},
+        }));
+
+        assert_eq!(succeeded["tool_response"]["stdout"], "hello");
+        assert!(succeeded.get("tool_error").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_post_tool_use_derives_the_failure_message_like_the_bridge() {
+        let exit_only = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_response": {"exit_code": 3},
+        }));
+        assert_eq!(exit_only["tool_error"], "Tool exited with status 3");
+
+        let flagged = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "WebFetch",
+            "tool_response": {"isError": true},
+        }));
+        assert_eq!(flagged["tool_error"], "Tool result reported an error");
+
+        let status_failure = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_response": {"status": "failed", "message": "nope"},
+        }));
+        assert_eq!(status_failure["tool_error"], "nope");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_post_tool_use_failure_and_permission_denied_stay_unchanged() {
+        let failure = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "error": "tool exploded",
+        }));
+
+        assert_eq!(failure["event"], "PostToolUseFailure");
+        assert_eq!(failure["tool_error"], "tool exploded");
+        assert!(failure.get("tool_response").is_none());
+
+        let denied = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_response": {"exit_code": 1, "stderr": "denied"},
+        }));
+
+        assert_eq!(denied["event"], "PermissionDenied");
+        assert!(denied.get("tool_response").is_none());
+        assert!(denied.get("tool_error").is_none());
     }
 }
