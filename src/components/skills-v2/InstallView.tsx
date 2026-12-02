@@ -3282,6 +3282,7 @@ function AgentSkillDetailBody({ agent, item }: { agent: AgentSkillInventoryAgent
     loading: true,
     error: null,
   })
+  const fileRequest = useRef(0)
   const tabs: Array<{ id: AgentSkillDetailTab; label: string }> = [
     { id: 'overview', label: '概览' },
     { id: 'files', label: '文件' },
@@ -3293,6 +3294,7 @@ function AgentSkillDetailBody({ agent, item }: { agent: AgentSkillInventoryAgent
 
   useEffect(() => {
     let alive = true
+    fileRequest.current += 1
     Promise.allSettled([
       skillApiV2.readFileTree(item.path),
       skillApiV2.readFileContent(skillMdPath),
@@ -3319,24 +3321,28 @@ function AgentSkillDetailBody({ agent, item }: { agent: AgentSkillInventoryAgent
   }, [item.path, skillMdPath])
 
   const loadFile = (path: string) => {
+    const request = ++fileRequest.current
     setActiveFile(path)
     setFileViewMode(isMarkdownPath(path) ? 'preview' : 'source')
     setFileLoading(true)
     skillApiV2
       .readFileContent(path)
       .then((content) => {
+        if (request !== fileRequest.current) return
         setFileContent(content)
         if (path === skillMdPath) {
           setDoc({ content, loading: false, error: null })
         }
       })
       .catch((e) => {
+        if (request !== fileRequest.current) return
         setFileContent(`无法读取文件：${e}`)
         if (path === skillMdPath) {
           setDoc({ content: '', loading: false, error: String(e) })
         }
       })
       .finally(() => {
+        if (request !== fileRequest.current) return
         setFileLoading(false)
       })
   }
