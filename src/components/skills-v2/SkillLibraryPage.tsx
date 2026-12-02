@@ -110,24 +110,32 @@ export function SkillLibraryPage() {
       return
     }
 
-    setPackMembersById({})
     setPackMembershipsLoading(true)
     void (async () => {
       try {
-        const details = await Promise.all(
-          filterablePacks.map(async (pack) => ({
-            packId: pack.id,
-            detail: await skillApiV2.getPackDetail(pack.id),
-          })),
+        const results = await Promise.allSettled(
+          filterablePacks.map((pack) => skillApiV2.getPackDetail(pack.id)),
         )
         if (cancelled) return
-        const next: Record<string, string[]> = {}
-        for (const { packId, detail } of details) {
-          next[packId] = detail.members
-            .filter((member) => !member.missing)
-            .map((member) => member.skillId)
-        }
-        setPackMembersById(next)
+        setPackMembersById((previous) => {
+          const next: Record<string, string[]> = {}
+          results.forEach((result, index) => {
+            const packId = filterablePacks[index].id
+            if (result.status === 'fulfilled') {
+              next[packId] = result.value.members
+                .filter((member) => !member.missing)
+                .map((member) => member.skillId)
+              return
+            }
+            const stale = previous[packId]
+            if (stale) next[packId] = stale
+          })
+          return next
+        })
+        const failure = results.find(
+          (result): result is PromiseRejectedResult => result.status === 'rejected',
+        )
+        if (failure) setStoreError(String(failure.reason))
       } catch (e) {
         if (!cancelled) setStoreError(String(e))
       } finally {
