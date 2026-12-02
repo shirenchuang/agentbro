@@ -1552,7 +1552,7 @@ function SoundTab() {
   const renderSoundEvent = (event: typeof config.soundEvents[number]) => {
     const rule = resolveRule(event.id)
     const eventLabel = t(`settings.soundEvents.${event.id}`, { defaultValue: event.label })
-    const previewLabel = t('settings.previewSoundFor', { defaultValue: `${t('settings.previewSound')} ${eventLabel}` })
+    const previewLabel = t('settings.previewSoundFor', { defaultValue: `${t('settings.previewSound')} ${eventLabel}`, label: eventLabel })
     return (
       <div key={event.id} className="sound-event-row">
         <span className="sound-event-row__label">{eventLabel}</span>

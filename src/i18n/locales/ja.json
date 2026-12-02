@@ -100,7 +100,29 @@
       "clearingState": "状態クリア中"
     },
     "completed": "完了",
-    "requestedPermissions": "要求された権限:"
+    "requestedPermissions": "要求された権限:",
+    "loadingHistory": "履歴を読み込み中...",
+    "sendFailed": "送信に失敗しました",
+    "chat": {
+      "thinking": "思考プロセス",
+      "summaryThinking": "思考 {{count}} 回",
+      "summaryTools": "ツール呼び出し {{count}} 回",
+      "summaryMessages": "メッセージ {{count}} 件",
+      "summarySeparator": "、",
+      "summaryProcess": "処理プロセス"
+    },
+    "questionsCount": "件の質問",
+    "multiSelect": "複数選択",
+    "submitAll": "すべて送信",
+    "typePlaceholder": "回答を入力...",
+    "typeHint": "その他",
+    "remote": "リモート",
+    "unmuteSession": "セッションのミュートを解除",
+    "muteSession": "通知をミュート（30 分）",
+    "questionTitle": "Claude の質問",
+    "questionMoreActions": "質問のその他の操作",
+    "chatAboutThis": "これについてチャット",
+    "skipInterview": "インタビューをスキップ"
   },
   "settings": {
     "wslHooks": {
@@ -686,6 +708,9 @@
         "customPresetDesc": "非表示または折りたたみのタイミングが変更されているため、現在の設定はどちらのプリセットとも異なります。",
         "coreSwitches": "主要スイッチ",
         "coreSwitchesDesc": "プリセットは表示方法と既定のタイミングを設定します。下の項目でさらに調整できます。"
+      },
+      "integration": {
+        "disabled": "外部追跡は無効です"
       }
     },
     "resetIslandPosition": "Reset Island Position",
@@ -722,7 +747,39 @@
     "saved": "保存しました",
     "selectApp": "アプリケーションを選択",
     "selectDir": "ディレクトリを選択",
-    "selectPlaceholder": "選択してください..."
+    "selectPlaceholder": "選択してください...",
+    "exportFailed": "失敗",
+    "previewSoundFor": "サウンドをプレビュー {{label}}",
+    "expandSidebar": "サイドバーを展開",
+    "collapseSidebar": "サイドバーを折りたたむ",
+    "backToSettings": "設定に戻る",
+    "fontSizeSmall": "小",
+    "fontSizeCompact": "コンパクト",
+    "fontSizeDefault": "標準",
+    "fontSizeMedium": "中",
+    "fontSizeLarge": "大",
+    "islandPositionCenter": "中央",
+    "islandPositionLeft": "左へ {{value}}px",
+    "islandPositionRight": "右へ {{value}}px",
+    "microPillWidth": "マイクロピル幅",
+    "compactPillWidth": "コンパクトピル幅",
+    "panelMaxWidth": "展開パネル幅",
+    "soundPackSynth": "シンセ",
+    "soundPackSystem": "システム",
+    "soundPackNone": "なし",
+    "soundDefault": "既定",
+    "delete": "削除",
+    "quietHours": "おやすみ時間",
+    "quietHoursEnabled": "おやすみ時間を有効化",
+    "quietHoursEnabledDesc": "指定した時間帯は通知音を消音します",
+    "quietHoursStart": "開始時刻",
+    "quietHoursEnd": "終了時刻",
+    "hookConfigSaved": "フック設定を保存しました。反映するには対応するCLIセッションを再起動してください。",
+    "customHookInstalled": "カスタムフックを {{path}} にインストールしました",
+    "selectInstallDir": "インストールディレクトリを選択",
+    "running": "実行中...",
+    "importFromSshConfig": "~/.ssh/config からインポート",
+    "import": "インポート"
   },
   "tray": {
     "showPanel": "パネルを表示",
@@ -1770,5 +1827,8 @@
     "closeAnyway": "閉じる",
     "keepDownloading": "ダウンロードを続ける",
     "noNotes": "この更新の詳細はありません。"
+  },
+  "common": {
+    "close": "閉じる"
   }
 }
