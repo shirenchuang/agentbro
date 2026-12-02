@@ -538,22 +538,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 })
             }
             "RateLimitsUpdate" | "StatusLineUpdate" => {
-                let rate_limits = raw
-                    .get("rateLimits")
-                    .or_else(|| raw.get("rate_limits"))
-                    .ok_or_else(|| "missing rate limits".to_string())?;
+                let rate_limits = raw.get("rateLimits").or_else(|| raw.get("rate_limits"));
                 let five_hour = rate_limits
-                    .get("fiveHour")
-                    .or_else(|| rate_limits.get("five_hour"))
-                    .ok_or_else(|| "missing five-hour rate limit".to_string())?;
+                    .and_then(|limits| limits.get("fiveHour").or_else(|| limits.get("five_hour")));
                 let seven_day = rate_limits
-                    .get("sevenDay")
-                    .or_else(|| rate_limits.get("seven_day"))
-                    .ok_or_else(|| "missing seven-day rate limit".to_string())?;
-                let five_hour_usage = percentage_value(five_hour);
-                let seven_day_usage = percentage_value(seven_day);
-                let five_hour_remaining = remaining_label(five_hour);
-                let seven_day_remaining = remaining_label(seven_day);
+                    .and_then(|limits| limits.get("sevenDay").or_else(|| limits.get("seven_day")));
+                let five_hour_usage = five_hour.map(percentage_value);
+                let five_hour_remaining = five_hour.map(remaining_label);
+                let seven_day_usage = seven_day.map(percentage_value);
+                let seven_day_remaining = seven_day.map(remaining_label);
                 let status_line_text = raw
                     .get("statusLineText")
                     .or_else(|| raw.get("status_line_text"))
@@ -1792,11 +1785,62 @@ mod tests {
                 cache_ttl_ms,
             } => {
                 assert_eq!(session_id, "session-1");
-                assert_eq!(five_hour_usage, 42.0);
-                assert_eq!(five_hour_remaining, "1h20m");
-                assert_eq!(seven_day_usage, 7.0);
-                assert_eq!(seven_day_remaining, "6d3h");
+                assert_eq!(five_hour_usage, Some(42.0));
+                assert_eq!(five_hour_remaining.as_deref(), Some("1h20m"));
+                assert_eq!(seven_day_usage, Some(7.0));
+                assert_eq!(seven_day_remaining.as_deref(), Some("6d3h"));
                 assert_eq!(status_line_text.as_deref(), Some("5h 42%"));
+                assert_eq!(total_input_tokens, Some(12000));
+                assert_eq!(total_output_tokens, Some(3000));
+                assert_eq!(context_window_size, Some(200000));
+                assert_eq!(context_used_percentage, Some(7.5));
+                assert_eq!(last_main_agent_at, Some(1778640000000));
+                assert_eq!(cache_ttl_ms, Some(300000));
+            }
+            other => panic!("expected RateLimitUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_status_line_without_rate_limits() {
+        let adapter = ClaudeCodeAdapter::new();
+        let event = adapter
+            .parse_event(&json!({
+                "event": "StatusLineUpdate",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "statusLineText": "ctx 7%",
+                "contextWindow": {
+                    "totalInputTokens": 12000,
+                    "totalOutputTokens": 3000,
+                    "contextWindowSize": 200000,
+                    "usedPercentage": 7.5
+                },
+                "lastMainAgentAt": 1778640000000_i64,
+                "cacheTTLMs": 300000_i64
+            }))
+            .expect("StatusLineUpdate without rate limits should parse");
+
+        match event {
+            AgentEvent::RateLimitUpdate {
+                five_hour_usage,
+                five_hour_remaining,
+                seven_day_usage,
+                seven_day_remaining,
+                status_line_text,
+                total_input_tokens,
+                total_output_tokens,
+                context_window_size,
+                context_used_percentage,
+                last_main_agent_at,
+                cache_ttl_ms,
+                ..
+            } => {
+                assert_eq!(five_hour_usage, None);
+                assert_eq!(five_hour_remaining, None);
+                assert_eq!(seven_day_usage, None);
+                assert_eq!(seven_day_remaining, None);
+                assert_eq!(status_line_text.as_deref(), Some("ctx 7%"));
                 assert_eq!(total_input_tokens, Some(12000));
                 assert_eq!(total_output_tokens, Some(3000));
                 assert_eq!(context_window_size, Some(200000));
