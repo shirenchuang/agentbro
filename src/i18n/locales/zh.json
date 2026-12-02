@@ -97,7 +97,9 @@
       "savingState": "保存状态",
       "readingState": "读取状态",
       "clearingState": "清除状态"
-    }
+    },
+    "completed": "完成",
+    "requestedPermissions": "请求的权限:"
   },
   "settings": {
     "wslHooks": {
@@ -733,7 +735,25 @@
     "aiMessageLinesDesc": "AI 消息预览中显示的行数",
     "logoMeaning": "Logo 含义",
     "logoMeaningTitle": "人和 Agent 之间的握手",
-    "logoMeaningDesc": "AgentBro Logo 中间的握手代表人和 AI Agent 的协作关系：不是替代，也不是遥控，而是像 bro 一样在旁边接力、提醒和兜底。外层 A/B 结构来自 AgentBro 的首字母，也像两个连接在一起的 Agent 节点。"
+    "logoMeaningDesc": "AgentBro Logo 中间的握手代表人和 AI Agent 的协作关系：不是替代，也不是遥控，而是像 bro 一样在旁边接力、提醒和兜底。外层 A/B 结构来自 AgentBro 的首字母，也像两个连接在一起的 Agent 节点。",
+    "addRemoteHost": "添加远程主机",
+    "customHookName": "名称",
+    "customHookNamePlaceholder": "例如 My Custom Engine",
+    "installDirPlaceholder": "例如 /path/to/.claude",
+    "installed": "已安装",
+    "noImportableSshHosts": "暂无可导入的 SSH 主机。",
+    "noInstallableHooks": "没有检测到可安装 Hook 的 CLI。请先安装对应命令行工具后再检测。",
+    "notInstalled": "未安装",
+    "petVitalsDebug": "宠物活力调试",
+    "petVitalsDebugDesc": "打开宠物窗口上的调试面板，用 mock 数据预览阶段、上下文压力和体力消耗。",
+    "refreshSshConfigHint": "修改 ~/.ssh/config 后点刷新重新读取。",
+    "remoteHostsEmptyHint": "手动添加主机，或从本机 SSH 配置中导入。",
+    "remoteInstallFailed": "Hooks 安装失败",
+    "remoteInstallSuccess": "Hooks 安装成功",
+    "remoteUninstallFailed": "Hooks 卸载失败",
+    "remoteUninstallSuccess": "Hooks 卸载成功",
+    "saveFailed": "保存失败",
+    "saved": "已保存"
   },
   "tray": {
     "showPanel": "显示面板",
@@ -1779,6 +1799,7 @@
     "miniReadyRestart": "更新已就绪，点击重启",
     "closeWhileDownloading": "正在下载更新，关闭窗口会中断安装。确定要关闭吗?",
     "closeAnyway": "仍要关闭",
-    "keepDownloading": "继续下载"
+    "keepDownloading": "继续下载",
+    "noNotes": "本次更新暂无详细说明。"
   }
 }

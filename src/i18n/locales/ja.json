@@ -98,7 +98,9 @@
       "savingState": "状態保存中",
       "readingState": "状態読み取り中",
       "clearingState": "状態クリア中"
-    }
+    },
+    "completed": "完了",
+    "requestedPermissions": "要求された権限:"
   },
   "settings": {
     "wslHooks": {
@@ -693,7 +695,34 @@
     "reset": "リセット",
     "logoMeaning": "ロゴの意味",
     "logoMeaningTitle": "人とAgentの握手",
-    "logoMeaningDesc": "AgentBroロゴ中央の握手は、人とAI Agentの協働を表しています。置き換えでも遠隔操作でもなく、そばで引き継ぎ、知らせ、支えるbroのような存在です。外側のA/B構造はAgentBroの頭文字に由来し、2つのAgentノードがつながる形にも見えます。"
+    "logoMeaningDesc": "AgentBroロゴ中央の握手は、人とAI Agentの協働を表しています。置き換えでも遠隔操作でもなく、そばで引き継ぎ、知らせ、支えるbroのような存在です。外側のA/B構造はAgentBroの頭文字に由来し、2つのAgentノードがつながる形にも見えます。",
+    "addCustomHookConfig": "カスタム設定を追加",
+    "addRemoteHost": "リモートホストを追加",
+    "configureHook": "Hook を設定",
+    "customHookConfig": "カスタム Hook 設定",
+    "customHookName": "名前",
+    "customHookNamePlaceholder": "例: My Custom Engine",
+    "installDir": "インストールディレクトリ",
+    "installDirPlaceholder": "例: /path/to/.claude",
+    "installed": "インストール済み",
+    "installing": "インストール中...",
+    "islandPetScale": "ペットのサイズ",
+    "noImportableSshHosts": "インポートできる SSH ホストがありません。",
+    "noInstallableHooks": "Hook をインストールできる CLI が見つかりません。コマンドラインツールをインストールしてから再度検出してください。",
+    "notInstalled": "未インストール",
+    "petVitalsDebug": "ペット活力デバッグ",
+    "petVitalsDebugDesc": "ペットウィンドウのデバッグパネルを開いて、モックデータでステージ、コンテキスト負荷、体力消費をプレビューします。",
+    "refreshSshConfigHint": "~/.ssh/config を変更したら、更新をクリックして再読み込みしてください。",
+    "remoteHostsEmptyHint": "ホストを手動で追加するか、ローカルの SSH 設定からインポートしてください。",
+    "remoteInstallFailed": "Hook のインストールに失敗しました",
+    "remoteInstallSuccess": "Hook をインストールしました",
+    "remoteUninstallFailed": "Hook のアンインストールに失敗しました",
+    "remoteUninstallSuccess": "Hook をアンインストールしました",
+    "saveFailed": "保存に失敗しました",
+    "saved": "保存しました",
+    "selectApp": "アプリケーションを選択",
+    "selectDir": "ディレクトリを選択",
+    "selectPlaceholder": "選択してください..."
   },
   "tray": {
     "showPanel": "パネルを表示",
@@ -1739,6 +1768,7 @@
     "miniReadyRestart": "更新準備完了 — クリックして再起動",
     "closeWhileDownloading": "アップデートをダウンロード中です。ウィンドウを閉じるとインストールが中断されます。閉じますか?",
     "closeAnyway": "閉じる",
-    "keepDownloading": "ダウンロードを続ける"
+    "keepDownloading": "ダウンロードを続ける",
+    "noNotes": "この更新の詳細はありません。"
   }
 }
