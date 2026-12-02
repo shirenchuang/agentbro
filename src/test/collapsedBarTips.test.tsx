@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { CollapsedBar } from '../components/notch/CollapsedBar'
+import { getCarouselSlides } from '../components/notch/collapsedSlides'
 import { useConfigStore } from '../stores/configStore'
 import type { SessionState } from '../types/agent'
 
@@ -353,5 +354,40 @@ describe('CollapsedBar idle tips', () => {
     expect(screen.getByText('notch.tool.compactingContext')).toBeInTheDocument()
     expect(container.querySelector('.collapsed-bar__compacting-inline')).toBeInTheDocument()
     expect(container.querySelector('.collapsed-bar--compacting')).toBeInTheDocument()
+  })
+})
+
+describe('CollapsedBar carousel slides', () => {
+  const t = (key: string) => key
+
+  it('omits the tool slide when tool status is disabled', () => {
+    const slides = getCarouselSlides(
+      session({
+        phase: 'processing',
+        lastToolName: 'Edit',
+        lastToolTarget: 'OverlayFeedbackPanel.tsx +68 -41',
+      }),
+      t,
+      false,
+    )
+
+    expect(slides[0]).toBe('project')
+    expect(slides.some((slide) => slide.includes('notch.tool.editing'))).toBe(false)
+    expect(slides.some((slide) => slide.includes('OverlayFeedbackPanel.tsx'))).toBe(false)
+  })
+
+  it('keeps the tool slide when tool status is enabled', () => {
+    const slides = getCarouselSlides(
+      session({
+        phase: 'processing',
+        lastToolName: 'Edit',
+        lastToolTarget: 'OverlayFeedbackPanel.tsx +68 -41',
+      }),
+      t,
+      true,
+    )
+
+    expect(slides[0]).toBe('project')
+    expect(slides[1]).toBe('notch.tool.editing: OverlayFeedbackPanel.tsx +68 -41')
   })
 })

@@ -2,7 +2,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AnimatePresence, motion } from 'framer-motion'
-import type { PanelState, RateLimitInfo, SessionPhase, SessionState } from '../../types/agent'
+import type { PanelState, RateLimitInfo, SessionState } from '../../types/agent'
 import { computePriority, PRIORITY } from '../../types/priority'
 import { MascotRouter } from './mascots'
 import { TipDisplay } from './TipDisplay'
@@ -14,6 +14,7 @@ import { isDarkColorTheme, useThemeStore } from '../../stores/themeStore'
 import { sessionNeedsAttention } from '../../utils/islandInteraction'
 import { getStringField, parseToolInput } from '../../utils/permissionPreview'
 import { getPendingPermissionLabel, getToolActivityLabel } from '../../utils/toolLabels'
+import { getCarouselSlides } from './collapsedSlides'
 import { RateLimitBar } from './RateLimitBar'
 import { SpriteCanvas } from './SpriteCanvas'
 import './CollapsedBar.css'
@@ -67,23 +68,6 @@ function selectEffectiveRateLimits(
     .find((session) => rateLimitsForSession(session, usageSnapshots))
 
   return rateLimitsForSession(fallbackSession, usageSnapshots)
-}
-
-const PHASE_LABELS: Record<SessionPhase, string> = {
-  ready: 'notch.ready',
-  idle: 'notch.idle',
-  processing: 'notch.working',
-  waiting_approval: 'notch.needsApproval',
-  waiting_input: 'notch.waitingInput',
-  compacting: 'notch.compactingShort',
-  done: 'notch.taskComplete',
-  error: 'notch.error',
-  interrupted: 'notch.interrupted',
-}
-
-function isGenericProcessingDescription(text: string | undefined): boolean {
-  const normalized = (text || '').trim().replace(/\s+/g, ' ').toLowerCase()
-  return normalized === 'processing user input' || normalized.startsWith('processing user input:')
 }
 
 function splitToolTargetChanges(target: string): { name: string; additions?: string; deletions?: string } | null {
@@ -209,23 +193,6 @@ function CollapsedWaitingStatus({ summary }: { summary: WaitingSummary }) {
   )
 }
 
-function getCarouselSlides(session: SessionState, t: (key: string) => string): string[] {
-  const slides: string[] = [session.project]
-
-  if (session.lastToolName) {
-    const target = session.lastToolTarget ? `: ${session.lastToolTarget}` : ''
-    slides.push(`${getToolActivityLabel(t, session.lastToolName)}${target}`)
-  } else if (session.description && !isGenericProcessingDescription(session.description)) {
-    slides.push(session.description.split('\n')[0])
-  }
-
-  const statusKey = PHASE_LABELS[session.phase]
-  const status = statusKey ? t(statusKey) : session.phase
-  if (status && status !== slides[0]) slides.push(status)
-
-  return slides.filter(Boolean)
-}
-
 function getUnattendedLevel(unattendedSince: number | undefined): 'none' | 'amber' | 'red' {
   if (!unattendedSince) return 'none'
   const elapsed = Date.now() - unattendedSince
@@ -275,7 +242,7 @@ export function CollapsedBar({ sessions, panelState, rateLimits, usageSnapshots,
   const liveToolTarget = lead?.lastToolTarget
 
   const getSlides = (session: SessionState) => {
-    const base = getCarouselSlides(session, t)
+    const base = getCarouselSlides(session, t, showToolStatus)
     if (showToolStatus && effectiveToolName) {
       const target = effectiveToolTarget ? `: ${effectiveToolTarget}` : ''
       const toolSlide = `${getToolActivityLabel(t, effectiveToolName)}${target}`
@@ -295,10 +262,10 @@ export function CollapsedBar({ sessions, panelState, rateLimits, usageSnapshots,
     return () => window.clearTimeout(id)
   }, [leadId])
   useEffect(() => {
-    if (!effectiveToolName) return
+    if (!showToolStatus || !effectiveToolName) return
     const id = window.setTimeout(() => setSlideIndex(1), 0)
     return () => window.clearTimeout(id)
-  }, [effectiveToolName])
+  }, [showToolStatus, effectiveToolName])
 
   const safeIndex = slidesCount > 0 ? slideIndex % slidesCount : 0
   const currentSlide = slides[safeIndex] ?? ''
