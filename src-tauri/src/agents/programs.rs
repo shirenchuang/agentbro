@@ -360,10 +360,13 @@ pub async fn add_custom_agent(
 
 #[tauri::command]
 pub async fn update_custom_agent(
+    app: AppHandle,
+    state: State<'_, AppState>,
     agent_id: String,
     config: registry::UpdateCustomAgentConfig,
 ) -> Result<AgentProgramInfo, String> {
     let entry = registry::update_custom_agent(&agent_id, config)?;
+    sync_custom_claude_engine(&app, &state, &entry)?;
     Ok(info_for_custom_agent(entry))
 }
 
@@ -401,6 +404,10 @@ fn register_custom_claude_engine(
     if default_root.canonicalize().unwrap_or(default_root) == canonical_root {
         return Err("Use the built-in Claude Code agent for the default config root".to_string());
     }
+    let settings_file = crate::agents::claude_code::resolve_settings_file(
+        &config_root,
+        entry.settings_file.as_deref(),
+    )?;
     let mut config = state.config_store.get();
     if config.engine_instances.iter().any(|instance| {
         let existing = crate::agents::claude_code::expand_tilde(&instance.config_root);
@@ -411,10 +418,14 @@ fn register_custom_claude_engine(
             config_root.display()
         ));
     }
+    if let Some(conflict) = settings_file_conflict(&config, &config_root, &settings_file, None) {
+        return Err(conflict);
+    }
 
-    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(
+    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root_and_settings_file(
         config_root.clone(),
         entry.display_name.clone(),
+        Some(settings_file.clone()),
     );
     adapter.install_hooks().map_err(|error| error.to_string())?;
 
@@ -422,6 +433,7 @@ fn register_custom_claude_engine(
         id: entry.id.clone(),
         label: entry.display_name.clone(),
         config_root: config_root.display().to_string(),
+        settings_file: Some(settings_file.display().to_string()),
         enabled: true,
     });
     if let Err(error) = state.config_store.update(config) {
@@ -456,8 +468,11 @@ fn unregister_custom_claude_engine(
 
     if let Some(instance) = instance {
         let root = crate::agents::claude_code::expand_tilde(&instance.config_root);
-        let adapter =
-            crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(root, instance.label);
+        let adapter = crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
+            root,
+            instance.label.clone(),
+            instance.settings_file.as_deref(),
+        )?;
         adapter.remove_hooks().map_err(|error| error.to_string())?;
         config
             .engine_instances
@@ -483,6 +498,168 @@ fn custom_claude_config_root(entry: &registry::CustomAgentEntry) -> Result<PathB
         ));
     }
     Ok(root)
+}
+
+/// Reject a Settings file that another engine instance already owns, or that
+/// another instance relies on as its default file: installing here would strip
+/// that instance's hooks while cleaning up the previous default file.
+fn settings_file_conflict(
+    config: &crate::config::AppConfig,
+    config_root: &Path,
+    settings_file: &Path,
+    ignore_id: Option<&str>,
+) -> Option<String> {
+    let own_default = config_root.join("settings.json");
+    for instance in &config.engine_instances {
+        if Some(instance.id.as_str()) == ignore_id {
+            continue;
+        }
+        let other_root = crate::agents::claude_code::expand_tilde(&instance.config_root);
+        let Ok(other_settings) = crate::agents::claude_code::resolve_settings_file(
+            &other_root,
+            instance.settings_file.as_deref(),
+        ) else {
+            continue;
+        };
+        if other_settings == settings_file {
+            return Some(format!(
+                "Claude Code Settings file {} is already used by engine {}",
+                settings_file.display(),
+                instance.label
+            ));
+        }
+        if other_root.join("settings.json") == settings_file {
+            return Some(format!(
+                "Claude Code Settings file {} is the default Settings file of engine {}",
+                settings_file.display(),
+                instance.label
+            ));
+        }
+        if settings_file != own_default && other_settings == own_default {
+            return Some(format!(
+                "Claude Code config root {} already provides the Settings file for engine {}",
+                config_root.display(),
+                instance.label
+            ));
+        }
+    }
+    None
+}
+
+/// Re-point an already registered engine instance after its registration changed,
+/// so Hook status, installation and removal keep using the same Settings file.
+fn sync_custom_claude_engine(
+    app: &AppHandle,
+    state: &AppState,
+    entry: &registry::CustomAgentEntry,
+) -> Result<(), String> {
+    if entry.category != CLAUDE_COMPATIBLE_CATEGORY {
+        return Ok(());
+    }
+
+    let mut config = state.config_store.get();
+    let Some(instance) = config
+        .engine_instances
+        .iter()
+        .find(|instance| instance.id == entry.id)
+        .cloned()
+    else {
+        return Ok(());
+    };
+
+    let config_root = custom_claude_config_root(entry)?;
+    let settings_file = crate::agents::claude_code::resolve_settings_file(
+        &config_root,
+        entry.settings_file.as_deref(),
+    )?;
+    let previous_root = crate::agents::claude_code::expand_tilde(&instance.config_root);
+    let previous_settings = crate::agents::claude_code::resolve_settings_file(
+        &previous_root,
+        instance.settings_file.as_deref(),
+    )?;
+    if previous_root == config_root
+        && previous_settings == settings_file
+        && instance.label == entry.display_name
+    {
+        return Ok(());
+    }
+    if let Some(conflict) =
+        settings_file_conflict(&config, &config_root, &settings_file, Some(&instance.id))
+    {
+        return Err(conflict);
+    }
+
+    // Install into the newly selected file first: when it cannot be written the
+    // previously working configuration stays usable.
+    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root_and_settings_file(
+        config_root.clone(),
+        entry.display_name.clone(),
+        Some(settings_file.clone()),
+    );
+    adapter.install_hooks().map_err(|error| error.to_string())?;
+
+    if previous_settings != settings_file {
+        let previous_adapter = crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
+            previous_root.clone(),
+            instance.label.clone(),
+            instance.settings_file.as_deref(),
+        )?;
+        if let Err(error) = previous_adapter.remove_hooks() {
+            log::warn!(
+                "Failed to remove hooks from the previous Claude Code Settings file for {}: {error}",
+                entry.display_name
+            );
+        }
+    } else {
+        let previous_default = previous_root.join("settings.json");
+        if previous_default != settings_file {
+            if let Err(error) = crate::agents::profiles::uninstall_at(
+                &crate::agents::profiles::claude_code_profile(),
+                &previous_default,
+            ) {
+                log::warn!(
+                    "Failed to remove hooks from the previous default Settings file {}: {error}",
+                    previous_default.display()
+                );
+            }
+        }
+    }
+
+    if let Some(target) = config
+        .engine_instances
+        .iter_mut()
+        .find(|engine| engine.id == instance.id)
+    {
+        target.label = entry.display_name.clone();
+        target.config_root = config_root.display().to_string();
+        target.settings_file = Some(settings_file.display().to_string());
+    }
+    state.config_store.update(config)?;
+    restart_conversation_watcher(app, state);
+    Ok(())
+}
+
+/// Resolve the Settings file a custom registration reports Hook status from.
+fn resolved_custom_settings_file(agent: &registry::CustomAgentEntry) -> Option<PathBuf> {
+    let root = agent
+        .config_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::agents::claude_code::expand_tilde);
+    match root {
+        Some(root) => {
+            crate::agents::claude_code::resolve_settings_file(&root, agent.settings_file.as_deref())
+                .ok()
+        }
+        None => agent
+            .settings_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(crate::agents::claude_code::expand_tilde)
+            .filter(|path| path.is_absolute()),
+    }
 }
 
 fn restart_conversation_watcher(app: &AppHandle, state: &AppState) {
@@ -965,10 +1142,8 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
     let detected =
         skills_path.exists() || skills_path.parent().is_some_and(|parent| parent.exists());
     let hooks_installed = agent.category == CLAUDE_COMPATIBLE_CATEGORY
-        && agent
-            .settings_file
-            .as_deref()
-            .is_some_and(|path| crate::agents::hook_manager::has_agentbro_hooks(Path::new(path)));
+        && resolved_custom_settings_file(&agent)
+            .is_some_and(|path| crate::agents::hook_manager::has_agentbro_hooks(&path));
     let config_dir = agent
         .config_dir
         .clone()
