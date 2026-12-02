@@ -95,7 +95,9 @@
       "savingState": "Durum kaydediliyor",
       "readingState": "Durum okunuyor",
       "clearingState": "Durum temizleniyor"
-    }
+    },
+    "completed": "Tamamlandı",
+    "requestedPermissions": "İstenen izinler:"
   },
   "settings": {
     "providerLinkImport": {
@@ -587,7 +589,34 @@
     "reset": "Sıfırla",
     "logoMeaning": "Logo Anlamı",
     "logoMeaningTitle": "İnsanlar ve agentlar arasında bir tokalaşma",
-    "logoMeaningDesc": "AgentBro logosunun ortasındaki tokalaşma, insanlar ve AI agentları arasındaki işbirliğini temsil eder. Yerine geçmek ya da uzaktan yönetmek değil; yanında duran, devralan, hatırlatan ve destek olan bir bro gibi. Dıştaki A/B yapısı AgentBro baş harflerinden gelir ve birbirine bağlı iki agent düğümünü andırır."
+    "logoMeaningDesc": "AgentBro logosunun ortasındaki tokalaşma, insanlar ve AI agentları arasındaki işbirliğini temsil eder. Yerine geçmek ya da uzaktan yönetmek değil; yanında duran, devralan, hatırlatan ve destek olan bir bro gibi. Dıştaki A/B yapısı AgentBro baş harflerinden gelir ve birbirine bağlı iki agent düğümünü andırır.",
+    "addCustomHookConfig": "Özel yapılandırma ekle",
+    "addRemoteHost": "Uzak ana bilgisayar ekle",
+    "configureHook": "Hook'u yapılandır",
+    "customHookConfig": "Özel Hook Yapılandırması",
+    "customHookName": "Ad",
+    "customHookNamePlaceholder": "ör. My Custom Engine",
+    "installDir": "Kurulum dizini",
+    "installDirPlaceholder": "ör. /path/to/.claude",
+    "installed": "Yüklendi",
+    "installing": "Yükleniyor...",
+    "islandPetScale": "Evcil hayvan boyutu",
+    "noImportableSshHosts": "İçe aktarılacak SSH ana bilgisayarı yok.",
+    "noInstallableHooks": "Hook yüklenebilecek bir CLI algılanmadı. Önce komut satırı aracını kurun, ardından yeniden algılayın.",
+    "notInstalled": "Yüklü değil",
+    "petVitalsDebug": "Evcil hayvan canlılık hata ayıklama",
+    "petVitalsDebugDesc": "Evcil hayvan penceresindeki hata ayıklama panelini açarak sahte verilerle aşamaları, bağlam baskısını ve dayanıklılık tüketimini önizleyin.",
+    "refreshSshConfigHint": "~/.ssh/config dosyasını düzenledikten sonra yeniden okumak için Yenile'ye tıklayın.",
+    "remoteHostsEmptyHint": "Bir ana bilgisayarı elle ekleyin veya yerel SSH yapılandırmanızdan içe aktarın.",
+    "remoteInstallFailed": "Hook kurulumu başarısız",
+    "remoteInstallSuccess": "Hook'lar yüklendi",
+    "remoteUninstallFailed": "Hook kaldırma başarısız",
+    "remoteUninstallSuccess": "Hook'lar kaldırıldı",
+    "saveFailed": "Kaydetme başarısız",
+    "saved": "Kaydedildi",
+    "selectApp": "Uygulama seç",
+    "selectDir": "Dizin seç",
+    "selectPlaceholder": "Lütfen seçin..."
   },
   "tray": {
     "showPanel": "Paneli Göster",
@@ -1557,6 +1586,7 @@
     "miniReadyRestart": "Güncelleme hazır — yeniden başlatmak için tıklayın",
     "closeWhileDownloading": "Bir güncelleme indiriliyor. Bu pencereyi kapatmak kurulumu yarıda keser. Yine de kapatılsın mı?",
     "closeAnyway": "Yine de Kapat",
-    "keepDownloading": "İndirmeye Devam Et"
+    "keepDownloading": "İndirmeye Devam Et",
+    "noNotes": "Bu güncelleme için ayrıntılı not yok."
   }
 }

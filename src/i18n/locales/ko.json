@@ -98,7 +98,9 @@
       "savingState": "상태 저장 중",
       "readingState": "상태 읽는 중",
       "clearingState": "상태 지우는 중"
-    }
+    },
+    "completed": "완료",
+    "requestedPermissions": "요청된 권한:"
   },
   "settings": {
     "wslHooks": {
@@ -693,7 +695,34 @@
     "reset": "재설정",
     "logoMeaning": "로고 의미",
     "logoMeaningTitle": "사람과 Agent 사이의 악수",
-    "logoMeaningDesc": "AgentBro 로고 중앙의 악수는 사람과 AI Agent의 협업을 의미합니다. 대체하거나 원격 조종하는 것이 아니라, 곁에서 이어받고 알려주고 받쳐주는 bro 같은 관계입니다. 바깥쪽 A/B 구조는 AgentBro의 이니셜에서 왔으며 두 Agent 노드가 연결된 모습처럼 보입니다."
+    "logoMeaningDesc": "AgentBro 로고 중앙의 악수는 사람과 AI Agent의 협업을 의미합니다. 대체하거나 원격 조종하는 것이 아니라, 곁에서 이어받고 알려주고 받쳐주는 bro 같은 관계입니다. 바깥쪽 A/B 구조는 AgentBro의 이니셜에서 왔으며 두 Agent 노드가 연결된 모습처럼 보입니다.",
+    "addCustomHookConfig": "사용자 지정 구성 추가",
+    "addRemoteHost": "원격 호스트 추가",
+    "configureHook": "Hook 구성",
+    "customHookConfig": "사용자 지정 Hook 구성",
+    "customHookName": "이름",
+    "customHookNamePlaceholder": "예: My Custom Engine",
+    "installDir": "설치 디렉터리",
+    "installDirPlaceholder": "예: /path/to/.claude",
+    "installed": "설치됨",
+    "installing": "설치 중...",
+    "islandPetScale": "펫 크기",
+    "noImportableSshHosts": "가져올 수 있는 SSH 호스트가 없습니다.",
+    "noInstallableHooks": "Hook을 설치할 수 있는 CLI가 감지되지 않았습니다. 명령줄 도구를 먼저 설치한 후 다시 감지하세요.",
+    "notInstalled": "설치되지 않음",
+    "petVitalsDebug": "펫 활력 디버그",
+    "petVitalsDebugDesc": "펫 창의 디버그 패널을 열어 목업 데이터로 단계, 컨텍스트 압박, 체력 소모를 미리 확인합니다.",
+    "refreshSshConfigHint": "~/.ssh/config를 수정한 후 새로 고침을 눌러 다시 읽어오세요.",
+    "remoteHostsEmptyHint": "호스트를 직접 추가하거나 로컬 SSH 설정에서 가져오세요.",
+    "remoteInstallFailed": "Hook 설치 실패",
+    "remoteInstallSuccess": "Hook 설치 완료",
+    "remoteUninstallFailed": "Hook 제거 실패",
+    "remoteUninstallSuccess": "Hook 제거 완료",
+    "saveFailed": "저장 실패",
+    "saved": "저장됨",
+    "selectApp": "애플리케이션 선택",
+    "selectDir": "디렉터리 선택",
+    "selectPlaceholder": "선택하세요..."
   },
   "tray": {
     "showPanel": "패널 표시",
@@ -1739,6 +1768,7 @@
     "miniReadyRestart": "업데이트 준비 완료 — 클릭하여 재시작",
     "closeWhileDownloading": "업데이트를 다운로드하는 중입니다. 창을 닫으면 설치가 중단됩니다. 그래도 닫으시겠습니까?",
     "closeAnyway": "그래도 닫기",
-    "keepDownloading": "계속 다운로드"
+    "keepDownloading": "계속 다운로드",
+    "noNotes": "이번 업데이트에는 자세한 내용이 없습니다."
   }
 }

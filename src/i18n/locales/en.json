@@ -97,7 +97,9 @@
       "savingState": "Saving state",
       "readingState": "Reading state",
       "clearingState": "Clearing state"
-    }
+    },
+    "completed": "Completed",
+    "requestedPermissions": "Requested permissions:"
   },
   "settings": {
     "wslHooks": {
@@ -692,7 +694,34 @@
     "aiMessageLinesDesc": "Number of lines to show in AI message previews",
     "logoMeaning": "Logo Meaning",
     "logoMeaningTitle": "A handshake between people and agents",
-    "logoMeaningDesc": "The center handshake represents collaboration between humans and AI agents: not replacement, not remote control, but a bro-like companion that helps, nudges, and catches moments that need attention. The outer A/B shape comes from AgentBro and resembles two connected agent nodes."
+    "logoMeaningDesc": "The center handshake represents collaboration between humans and AI agents: not replacement, not remote control, but a bro-like companion that helps, nudges, and catches moments that need attention. The outer A/B shape comes from AgentBro and resembles two connected agent nodes.",
+    "addCustomHookConfig": "Add custom configuration",
+    "addRemoteHost": "Add remote host",
+    "configureHook": "Configure Hook",
+    "customHookConfig": "Custom Hook Configuration",
+    "customHookName": "Name",
+    "customHookNamePlaceholder": "e.g. My Custom Engine",
+    "installDir": "Install directory",
+    "installDirPlaceholder": "e.g. /path/to/.claude",
+    "installed": "Installed",
+    "installing": "Installing...",
+    "islandPetScale": "Pet size",
+    "noImportableSshHosts": "No importable SSH hosts found.",
+    "noInstallableHooks": "No CLI with installable Hooks detected. Install the command line tool first, then detect again.",
+    "notInstalled": "Not installed",
+    "petVitalsDebug": "Pet vitals debug",
+    "petVitalsDebugDesc": "Open the debug panel on the pet window to preview stages, context pressure and stamina drain with mock data.",
+    "refreshSshConfigHint": "After editing ~/.ssh/config, click Refresh to reload it.",
+    "remoteHostsEmptyHint": "Add a host manually, or import one from your local SSH config.",
+    "remoteInstallFailed": "Hook installation failed",
+    "remoteInstallSuccess": "Hooks installed",
+    "remoteUninstallFailed": "Hook removal failed",
+    "remoteUninstallSuccess": "Hooks removed",
+    "saveFailed": "Save failed",
+    "saved": "Saved",
+    "selectApp": "Select application",
+    "selectDir": "Select directory",
+    "selectPlaceholder": "Please select..."
   },
   "tray": {
     "showPanel": "Show Panel",
@@ -1738,6 +1767,7 @@
     "miniReadyRestart": "Update ready — click to restart",
     "closeWhileDownloading": "An update is downloading. Closing this window will interrupt the install. Close anyway?",
     "closeAnyway": "Close Anyway",
-    "keepDownloading": "Keep Downloading"
+    "keepDownloading": "Keep Downloading",
+    "noNotes": "No detailed notes for this update."
   }
 }
