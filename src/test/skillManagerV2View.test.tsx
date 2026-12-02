@@ -297,6 +297,99 @@ describe('Skill library view mode (no Agent matrix)', () => {
     expect(screen.queryByText('Database Debugging')).not.toBeInTheDocument()
   })
 
+  it('keeps the filtered list when another pack detail fails', async () => {
+    vi.spyOn(skillApiV2, 'getPackDetail').mockImplementation(async (packId) => {
+      if (packId === 'release-pack') throw new Error('pack unavailable')
+      return {
+        id: packId,
+        name: packId === 'writing-pack' ? '写作包' : '发布包',
+        description: '',
+        tags: [],
+        members: [
+          { skillId: 'release-checklist', skillName: 'Release Checklist', required: true, sortOrder: 0, missing: false },
+        ],
+        appliedAgents: [],
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      }
+    })
+    useSkillStoreV2.setState({
+      packs: [
+        { id: 'default', name: '中心库全量', description: '', tags: [], memberCount: 2, appliedAgentCount: 0, healthy: true },
+        { id: 'writing-pack', name: '写作包', description: 'Writing workflow', tags: [], memberCount: 1, appliedAgentCount: 0, healthy: true },
+        { id: 'release-pack', name: '发布包', description: 'Release workflow', tags: [], memberCount: 1, appliedAgentCount: 0, healthy: true },
+      ],
+    })
+
+    const { SkillLibraryPage } = await import('../components/skills-v2/SkillLibraryPage')
+    render(<SkillLibraryPage />)
+
+    await waitFor(() => {
+      expect(skillApiV2.getPackDetail).toHaveBeenCalledWith('release-pack')
+    })
+    fireEvent.click(screen.getByRole('button', { name: /技能包/ }))
+    fireEvent.click(screen.getByRole('option', { name: /写作包/ }))
+
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+    expect(screen.queryByText(/中心库为空/)).not.toBeInTheDocument()
+  })
+
+  it('keeps the filtered list while pack memberships reload', async () => {
+    const gate: { release?: () => void } = {}
+    let holdDetails = false
+    vi.spyOn(skillApiV2, 'getPackDetail').mockImplementation(async (packId) => {
+      if (holdDetails) {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve
+        })
+      }
+      return {
+        id: packId,
+        name: '写作包',
+        description: '',
+        tags: [],
+        members: [
+          { skillId: 'release-checklist', skillName: 'Release Checklist', required: true, sortOrder: 0, missing: false },
+        ],
+        appliedAgents: [],
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      }
+    })
+    useSkillStoreV2.setState({
+      packs: [
+        { id: 'default', name: '中心库全量', description: '', tags: [], memberCount: 2, appliedAgentCount: 0, healthy: true },
+        { id: 'writing-pack', name: '写作包', description: 'Writing workflow', tags: [], memberCount: 1, appliedAgentCount: 0, healthy: true },
+      ],
+    })
+
+    const { SkillLibraryPage } = await import('../components/skills-v2/SkillLibraryPage')
+    render(<SkillLibraryPage />)
+
+    await waitFor(() => {
+      expect(skillApiV2.getPackDetail).toHaveBeenCalledWith('writing-pack')
+    })
+    fireEvent.click(screen.getByRole('button', { name: /技能包/ }))
+    fireEvent.click(screen.getByRole('option', { name: /写作包/ }))
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+
+    holdDetails = true
+    await act(async () => {
+      useSkillStoreV2.setState((state) => ({ packs: [...state.packs] }))
+    })
+
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+    expect(screen.queryByText(/中心库为空/)).not.toBeInTheDocument()
+
+    await act(async () => {
+      gate.release?.()
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+    expect(screen.queryByText(/中心库为空/)).not.toBeInTheDocument()
+  })
+
   it('shows every skill pack membership in card and list views', async () => {
     vi.spyOn(skillApiV2, 'getPackDetail').mockImplementation(async (packId) => ({
       id: packId,
