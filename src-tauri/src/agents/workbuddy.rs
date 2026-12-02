@@ -173,7 +173,7 @@ impl AgentAdapter for WorkBuddyAdapter {
                 tool_name,
                 tool_input,
                 tool_target: None,
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             "post_tool_use_failure" | "PostToolUseFailure" => Ok(AgentEvent::ToolUse {
                 session_id,

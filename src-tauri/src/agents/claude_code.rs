@@ -387,7 +387,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 tool_name,
                 tool_input,
                 tool_target: tool_target.clone(),
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             "PostToolUseFailure" => Ok(AgentEvent::ToolUse {
                 session_id,
@@ -1913,6 +1913,46 @@ mod tests {
                 assert!(!questions[1].multi_select);
             }
             other => panic!("expected AskQuestion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn post_tool_use_reports_error_when_the_bridge_marks_a_failure() {
+        let adapter = ClaudeCodeAdapter::new();
+        let event = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "PostToolUse",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "tool": "Bash",
+                "tool_input": {"command": "false"},
+                "tool_error": "exit status 1"
+            }))
+            .expect("parse");
+        match event {
+            AgentEvent::ToolUse { status, .. } => assert_eq!(status, "error"),
+            other => panic!("expected ToolUse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn post_tool_use_reports_success_without_a_tool_error() {
+        let adapter = ClaudeCodeAdapter::new();
+        let event = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "PostToolUse",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "tool": "Read",
+                "tool_input": {"file_path": "src/main.rs"},
+                "tool_response": {"exit_code": 0}
+            }))
+            .expect("parse");
+        match event {
+            AgentEvent::ToolUse { status, .. } => assert_eq!(status, "success"),
+            other => panic!("expected ToolUse, got {other:?}"),
         }
     }
 }

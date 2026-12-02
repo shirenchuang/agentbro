@@ -6013,4 +6013,57 @@ mod tests {
         assert_eq!(tool.error.as_deref(), Some("exit status 1"));
         assert_eq!(session.last_tool_status.as_deref(), Some("error"));
     }
+
+    #[tokio::test]
+    async fn claude_code_post_tool_use_tool_error_completes_the_tool_as_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PreToolUse",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "false"}
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PostToolUse",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_error": "exit status 1"
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_1")
+            .expect("tool entry should exist");
+        assert_eq!(tool.status, "error");
+        assert!(tool.completed_at.is_some());
+        assert_eq!(tool.error.as_deref(), Some("exit status 1"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
 }

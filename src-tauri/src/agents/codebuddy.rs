@@ -114,7 +114,7 @@ impl AgentAdapter for CodeBuddyAdapter {
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
                 tool_target: None,
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             _ => Ok(AgentEvent::Processing {
                 session_id,

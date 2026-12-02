@@ -123,7 +123,7 @@ impl AgentAdapter for KimiAdapter {
                 tool_name: tool_name(),
                 tool_input: tool_input_str(),
                 tool_target: None,
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             "PostToolUseFailure" => Ok(AgentEvent::ToolUse {
                 session_id,
