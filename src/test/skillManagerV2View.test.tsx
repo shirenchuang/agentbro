@@ -1588,6 +1588,80 @@ describe('Agent sync local agent chips', () => {
     expect(await screen.findByText('本机 Agent Skills 已完成整理')).toBeInTheDocument()
   })
 
+  it('ignores a stale file read in the local skill detail', async () => {
+    const { skillApiV2 } = await import('../services/skillApiV2')
+    const inventory: AgentSkillInventoryAgent[] = [
+      {
+        agentId: 'claude-code',
+        displayName: 'Claude Code',
+        iconKey: 'claude-code',
+        skillsDir: '/Users/me/.claude/skills',
+        installed: true,
+        managedCount: 1,
+        unmanagedCount: 0,
+        importableCount: 0,
+        items: [
+          {
+            id: 'managed-alpha',
+            agentId: 'claude-code',
+            skillId: 'managed-alpha',
+            name: 'managed-alpha',
+            path: '/Users/me/.claude/skills/managed-alpha',
+            managed: true,
+            canImport: false,
+            status: 'managed',
+            statusLabel: '已管理',
+            reason: null,
+            targetId: 'target-managed-alpha',
+            actualMode: 'link',
+            hash: 'hash-managed-alpha',
+          },
+        ],
+      },
+    ]
+    vi.spyOn(skillApiV2, 'listAgentSkillInventory').mockResolvedValueOnce(inventory)
+    vi.spyOn(skillApiV2, 'readFileTree').mockResolvedValue({
+      name: 'managed-alpha',
+      nodeType: 'dir',
+      path: '/Users/me/.claude/skills/managed-alpha',
+      children: [
+        { name: 'a.txt', nodeType: 'file', path: '/Users/me/.claude/skills/managed-alpha/a.txt', children: null },
+        { name: 'b.txt', nodeType: 'file', path: '/Users/me/.claude/skills/managed-alpha/b.txt', children: null },
+      ],
+    })
+    const gate: { release?: (content: string) => void } = {}
+    vi.spyOn(skillApiV2, 'readFileContent').mockImplementation(async (path: string) => {
+      if (path.endsWith('a.txt')) {
+        return await new Promise<string>((resolve) => {
+          gate.release = resolve
+        })
+      }
+      if (path.endsWith('b.txt')) return 'B CONTENT'
+      return '# Managed Alpha'
+    })
+
+    const { AgentSyncPanel } = await import('../components/skills-v2/InstallView')
+    render(<AgentSyncPanel onDone={() => {}} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: '高级查看' }))
+    fireEvent.click(screen.getByLabelText('显示已管理 Skills'))
+    fireEvent.click(screen.getByText('managed-alpha'))
+
+    fireEvent.click(await screen.findByRole('button', { name: '文件' }))
+    fireEvent.click(await screen.findByRole('button', { name: /a\.txt/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /b\.txt/ }))
+
+    expect(await screen.findByText('B CONTENT')).toBeInTheDocument()
+
+    await act(async () => {
+      gate.release?.('A CONTENT')
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText('B CONTENT')).toBeInTheDocument()
+    expect(screen.queryByText('A CONTENT')).not.toBeInTheDocument()
+  })
+
   it('keeps list and card views on the same pending dataset', async () => {
     const { skillApiV2 } = await import('../services/skillApiV2')
     const inventory: AgentSkillInventoryAgent[] = [
