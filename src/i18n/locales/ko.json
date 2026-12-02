@@ -100,7 +100,29 @@
       "clearingState": "상태 지우는 중"
     },
     "completed": "완료",
-    "requestedPermissions": "요청된 권한:"
+    "requestedPermissions": "요청된 권한:",
+    "loadingHistory": "기록을 불러오는 중...",
+    "sendFailed": "전송에 실패했습니다",
+    "chat": {
+      "thinking": "사고 과정",
+      "summaryThinking": "사고 {{count}}회",
+      "summaryTools": "도구 호출 {{count}}회",
+      "summaryMessages": "메시지 {{count}}개",
+      "summarySeparator": ", ",
+      "summaryProcess": "처리 과정"
+    },
+    "questionsCount": "개의 질문",
+    "multiSelect": "다중 선택",
+    "submitAll": "모두 제출",
+    "typePlaceholder": "답변을 입력하세요...",
+    "typeHint": "기타",
+    "remote": "원격",
+    "unmuteSession": "세션 음소거 해제",
+    "muteSession": "알림 음소거(30분)",
+    "questionTitle": "Claude의 질문",
+    "questionMoreActions": "질문 작업 더 보기",
+    "chatAboutThis": "이에 대해 대화",
+    "skipInterview": "인터뷰 건너뛰기"
   },
   "settings": {
     "wslHooks": {
@@ -686,6 +708,9 @@
         "customPresetDesc": "숨김 또는 접기 시간이 변경되어 현재 설정이 두 프리셋과 다릅니다.",
         "coreSwitches": "핵심 스위치",
         "coreSwitchesDesc": "프리셋은 표시 방식과 기본 시간을 설정하며, 아래 항목에서 세부 조정할 수 있습니다."
+      },
+      "integration": {
+        "disabled": "외부 추적 비활성화됨"
       }
     },
     "resetIslandPosition": "Reset Island Position",
@@ -722,7 +747,39 @@
     "saved": "저장됨",
     "selectApp": "애플리케이션 선택",
     "selectDir": "디렉터리 선택",
-    "selectPlaceholder": "선택하세요..."
+    "selectPlaceholder": "선택하세요...",
+    "exportFailed": "실패",
+    "previewSoundFor": "사운드 미리듣기 {{label}}",
+    "expandSidebar": "사이드바 펼치기",
+    "collapseSidebar": "사이드바 접기",
+    "backToSettings": "설정으로 돌아가기",
+    "fontSizeSmall": "작게",
+    "fontSizeCompact": "간결하게",
+    "fontSizeDefault": "기본",
+    "fontSizeMedium": "중간",
+    "fontSizeLarge": "크게",
+    "islandPositionCenter": "가운데",
+    "islandPositionLeft": "왼쪽으로 {{value}}px",
+    "islandPositionRight": "오른쪽으로 {{value}}px",
+    "microPillWidth": "마이크로 필 너비",
+    "compactPillWidth": "컴팩트 필 너비",
+    "panelMaxWidth": "확장 패널 너비",
+    "soundPackSynth": "신스",
+    "soundPackSystem": "시스템",
+    "soundPackNone": "없음",
+    "soundDefault": "기본",
+    "delete": "삭제",
+    "quietHours": "방해 금지 시간",
+    "quietHoursEnabled": "방해 금지 시간 활성화",
+    "quietHoursEnabledDesc": "지정한 시간대에 알림음을 음소거합니다",
+    "quietHoursStart": "시작 시간",
+    "quietHoursEnd": "종료 시간",
+    "hookConfigSaved": "훅 구성을 저장했습니다. 적용하려면 해당 CLI 세션을 다시 시작하세요.",
+    "customHookInstalled": "사용자 지정 훅을 {{path}}에 설치했습니다",
+    "selectInstallDir": "설치 디렉터리 선택",
+    "running": "실행 중...",
+    "importFromSshConfig": "~/.ssh/config에서 가져오기",
+    "import": "가져오기"
   },
   "tray": {
     "showPanel": "패널 표시",
@@ -1770,5 +1827,8 @@
     "closeAnyway": "그래도 닫기",
     "keepDownloading": "계속 다운로드",
     "noNotes": "이번 업데이트에는 자세한 내용이 없습니다."
+  },
+  "common": {
+    "close": "닫기"
   }
 }

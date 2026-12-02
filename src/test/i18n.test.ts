@@ -126,3 +126,79 @@ describe('i18n locale completeness', () => {
     }
   })
 })
+
+const STATIC_KEY = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/
+const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other']
+
+const rawSources = import.meta.glob('../**/*.{ts,tsx}', {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+}) as Record<string, string>
+
+const isProductionSource = (path: string) =>
+  !/(^|\/)test\//.test(path) && !/\.test\.tsx?$/.test(path)
+
+function collectReferencedKeys(): string[] {
+  const keys = new Set<string>()
+  for (const [path, source] of Object.entries(rawSources)) {
+    if (!isProductionSource(path)) continue
+    const call = /\bt\(\s*(['"])((?:(?!\1)[^\\\n])+)\1/g
+    for (const match of source.matchAll(call)) {
+      const key = match[2]
+      if (STATIC_KEY.test(key)) keys.add(key)
+    }
+  }
+  return [...keys].sort()
+}
+
+function localeEntries(obj: Record<string, unknown>, prefix = ''): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    const key = prefix ? `${prefix}.${k}` : k
+    if (typeof v === 'object' && v !== null) {
+      Object.assign(out, localeEntries(v as Record<string, unknown>, key))
+    } else {
+      out[key] = v
+    }
+  }
+  return out
+}
+
+describe('every translation key used in code exists in all five locales', () => {
+  const referencedKeys = collectReferencedKeys()
+  const locales: Record<string, Record<string, unknown>> = {
+    en: localeEntries(en as Record<string, unknown>),
+    zh: localeEntries(zh as Record<string, unknown>),
+    ja: localeEntries(ja as Record<string, unknown>),
+    ko: localeEntries(ko as Record<string, unknown>),
+    tr: localeEntries(tr as Record<string, unknown>),
+  }
+
+  const resolveKey = (entries: Record<string, unknown>, key: string): unknown => {
+    if (key in entries) return entries[key]
+    for (const suffix of PLURAL_SUFFIXES) {
+      if (`${key}${suffix}` in entries) return entries[`${key}${suffix}`]
+    }
+    return undefined
+  }
+
+  it('collects the keys the app asks for', () => {
+    expect(referencedKeys.length).toBeGreaterThan(500)
+  })
+
+  for (const [name, entries] of Object.entries(locales)) {
+    it(`${name} defines every referenced key`, () => {
+      const missing = referencedKeys.filter((key) => resolveKey(entries, key) === undefined)
+      expect(missing).toEqual([])
+    })
+
+    it(`${name} has a non-empty string for every referenced key`, () => {
+      const blank = referencedKeys.filter((key) => {
+        const value = resolveKey(entries, key)
+        return typeof value !== 'string' || value.length === 0
+      })
+      expect(blank).toEqual([])
+    })
+  }
+})

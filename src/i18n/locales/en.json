@@ -99,7 +99,29 @@
       "clearingState": "Clearing state"
     },
     "completed": "Completed",
-    "requestedPermissions": "Requested permissions:"
+    "requestedPermissions": "Requested permissions:",
+    "loadingHistory": "Loading history...",
+    "sendFailed": "Send failed",
+    "chat": {
+      "thinking": "Thinking",
+      "summaryThinking": "{{count}} thoughts",
+      "summaryTools": "{{count}} tool calls",
+      "summaryMessages": "{{count}} messages",
+      "summarySeparator": ", ",
+      "summaryProcess": "Process"
+    },
+    "questionsCount": "questions",
+    "multiSelect": "Multi-select",
+    "submitAll": "Submit All",
+    "typePlaceholder": "Type your response...",
+    "typeHint": "Other",
+    "remote": "Remote",
+    "unmuteSession": "Unmute session",
+    "muteSession": "Mute notifications (30 min)",
+    "questionTitle": "Claude's Question",
+    "questionMoreActions": "More question actions",
+    "chatAboutThis": "Chat about this",
+    "skipInterview": "Skip interview"
   },
   "settings": {
     "wslHooks": {
@@ -255,6 +277,9 @@
         "customPresetDesc": "You changed hide or collapse timing, so the current settings differ from both presets.",
         "coreSwitches": "Core Switches",
         "coreSwitchesDesc": "Presets set visibility and default timing; the controls below fine-tune them."
+      },
+      "integration": {
+        "disabled": "External tracking disabled"
       }
     },
     "generalDesc": "Basic application behavior and startup preferences.",
@@ -721,7 +746,39 @@
     "saved": "Saved",
     "selectApp": "Select application",
     "selectDir": "Select directory",
-    "selectPlaceholder": "Please select..."
+    "selectPlaceholder": "Please select...",
+    "exportFailed": "Failed",
+    "previewSoundFor": "Preview sound {{label}}",
+    "expandSidebar": "Expand sidebar",
+    "collapseSidebar": "Collapse sidebar",
+    "backToSettings": "Back to Settings",
+    "fontSizeSmall": "Small",
+    "fontSizeCompact": "Compact",
+    "fontSizeDefault": "Default",
+    "fontSizeMedium": "Medium",
+    "fontSizeLarge": "Large",
+    "islandPositionCenter": "Centered",
+    "islandPositionLeft": "{{value}}px left",
+    "islandPositionRight": "{{value}}px right",
+    "microPillWidth": "Micro Pill Width",
+    "compactPillWidth": "Compact Pill Width",
+    "panelMaxWidth": "Expanded Panel Width",
+    "soundPackSynth": "Synth",
+    "soundPackSystem": "System",
+    "soundPackNone": "None",
+    "soundDefault": "Default",
+    "delete": "Delete",
+    "quietHours": "Quiet Hours",
+    "quietHoursEnabled": "Enable Quiet Hours",
+    "quietHoursEnabledDesc": "Suppress sounds during specified hours",
+    "quietHoursStart": "Start Time",
+    "quietHoursEnd": "End Time",
+    "hookConfigSaved": "Hook configuration saved. Restart the corresponding CLI session to load it.",
+    "customHookInstalled": "Custom hook installed at {{path}}",
+    "selectInstallDir": "Select install directory",
+    "running": "Running...",
+    "importFromSshConfig": "Import from ~/.ssh/config",
+    "import": "Import"
   },
   "tray": {
     "showPanel": "Show Panel",
@@ -1769,5 +1826,8 @@
     "closeAnyway": "Close Anyway",
     "keepDownloading": "Keep Downloading",
     "noNotes": "No detailed notes for this update."
+  },
+  "common": {
+    "close": "Close"
   }
 }
