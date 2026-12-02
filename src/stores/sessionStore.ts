@@ -24,6 +24,8 @@ const saveSessionsDebounced = debounce(() => {
   saveSessionsToBackend(sessions).catch((err) => console.warn('Failed to persist sessions:', err))
 }, 1000)
 
+const muteTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
 type PermissionIdentity = Pick<PermissionRequest, 'toolUseId' | 'toolName'> & { toolInput?: unknown }
 type PermissionReply = { permission: PermissionIdentity | undefined; error?: string }
 export type QuestionIdentity = Pick<AskQuestion, 'question' | 'toolUseId' | 'multiSelect' | 'questions'> & {
@@ -1541,12 +1543,25 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
     set((state) => ({
       mutedSessions: { ...state.mutedSessions, [id]: expiry },
     }))
-    setTimeout(() => {
-      useSessionStore.getState().unmuteSession(id)
-    }, durationMs)
+    const pending = muteTimers.get(id)
+    if (pending) clearTimeout(pending)
+    muteTimers.set(
+      id,
+      setTimeout(() => {
+        muteTimers.delete(id)
+        if (useSessionStore.getState().mutedSessions[id] === expiry) {
+          useSessionStore.getState().unmuteSession(id)
+        }
+      }, durationMs),
+    )
   },
 
   unmuteSession: (id) => {
+    const pending = muteTimers.get(id)
+    if (pending) {
+      clearTimeout(pending)
+      muteTimers.delete(id)
+    }
     set((state) => {
       const mutedSessions = { ...state.mutedSessions }
       delete mutedSessions[id]
