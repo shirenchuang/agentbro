@@ -130,7 +130,7 @@ impl AgentAdapter for KimiAdapter {
                 tool_name: tool_name(),
                 tool_input: tool_input_str(),
                 tool_target: None,
-                status: "failure".to_string(),
+                status: "error".to_string(),
             }),
             "PermissionRequest" => Ok(AgentEvent::Processing {
                 session_id,
@@ -301,7 +301,7 @@ mod tests {
         });
         let evt = adapter().parse_event(&raw).expect("parse");
         match evt {
-            AgentEvent::ToolUse { status, .. } => assert_eq!(status, "failure"),
+            AgentEvent::ToolUse { status, .. } => assert_eq!(status, "error"),
             other => panic!("expected ToolUse failure, got {:?}", other),
         }
     }

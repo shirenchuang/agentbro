@@ -126,7 +126,7 @@ impl AgentAdapter for AntiGravityAdapter {
                     tool_input: tool_input.to_string(),
                     tool_target: tool_target(&tool_input),
                     status: if error.is_some() {
-                        "failure".to_string()
+                        "error".to_string()
                     } else {
                         "success".to_string()
                     },
@@ -280,7 +280,7 @@ mod tests {
 
         assert!(matches!(
             event,
-            AgentEvent::ToolUse { status, .. } if status == "failure"
+            AgentEvent::ToolUse { status, .. } if status == "error"
         ));
     }
 }
