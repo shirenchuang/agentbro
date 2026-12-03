@@ -667,6 +667,17 @@ fn copy_optional_field(
     }
 }
 
+/// OpenCode reports the tool outcome as a `tool_state` string on `PostToolUse`.
+fn tool_state(data: &serde_json::Value) -> Option<&str> {
+    data.get("tool_state")
+        .or_else(|| data.get("toolState"))
+        .and_then(|value| value.as_str())
+}
+
+fn tool_state_reports_failure(state: &str) -> bool {
+    matches!(state, "error" | "failed" | "failure")
+}
+
 fn tool_response_error(response: &serde_json::Value) -> Option<String> {
     let failed = response
         .get("exit_code")
@@ -1186,6 +1197,15 @@ fn main() {
                 .is_some_and(|success| !success)
             {
                 obj.insert("tool_error".into(), "Tool reported failure".into());
+            }
+            // OpenCode reports the outcome as a `tool_state` string and has no
+            // `tool_response` / `success` flag, so forward it and derive the failure
+            // without overwriting a more specific message.
+            if let Some(state) = tool_state(&data) {
+                obj.insert("tool_state".into(), state.into());
+                if tool_state_reports_failure(state) && obj.get("tool_error").is_none() {
+                    obj.insert("tool_error".into(), "Tool reported failure".into());
+                }
             }
         }
         "PostToolUseFailure" => {
@@ -1997,6 +2017,30 @@ mod tests {
         }));
 
         assert_eq!(error.as_deref(), Some("command failed"));
+    }
+
+    #[test]
+    fn tool_state_reads_snake_and_camel_case() {
+        assert_eq!(
+            tool_state(&serde_json::json!({ "tool_state": "error" })),
+            Some("error")
+        );
+        assert_eq!(
+            tool_state(&serde_json::json!({ "toolState": "completed" })),
+            Some("completed")
+        );
+        assert_eq!(tool_state(&serde_json::json!({ "tool_state": 3 })), None);
+        assert_eq!(tool_state(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn tool_state_reports_failure_only_for_error_states() {
+        for state in ["error", "failed", "failure"] {
+            assert!(tool_state_reports_failure(state), "{state}");
+        }
+        for state in ["completed", "running", "pending", "success", ""] {
+            assert!(!tool_state_reports_failure(state), "{state}");
+        }
     }
 
     #[test]
