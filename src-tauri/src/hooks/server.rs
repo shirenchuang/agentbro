@@ -6150,4 +6150,144 @@ mod tests {
         assert_eq!(rate_limits.seven_day_usage, 7.0);
         assert_eq!(rate_limits.seven_day_remaining, "6d3h");
     }
+
+    /// #861 made the remote (SSH) hook script forward `tool_response` and derive a
+    /// top-level `tool_error`, but only the script output was covered. The helpers
+    /// below drive the rest of the chain for remote-shaped events: raw event ->
+    /// adapter routing -> `process_event` -> `store.complete_tool(.., false, ..)`.
+    fn remote_hook_server(store: Arc<SessionStore>) -> HookServer {
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        HookServer::new(store, Arc::new(adapters))
+    }
+
+    async fn send_hook_events(server: &HookServer, events: &[serde_json::Value]) {
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_post_tool_use_tool_error_completes_the_tool_as_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = remote_hook_server(store.clone());
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-failure",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_1",
+                    "tool_input": {"command": "false"},
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-failure",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_1",
+                    "tool_input": {"command": "false"},
+                    "tool_response": {"exit_code": 1, "stderr": "boom"},
+                    "tool_error": "boom",
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("remote-tool-failure")
+            .expect("remote session should exist");
+        assert_eq!(session.remote_host_id.as_deref(), Some("host-1"));
+        assert_eq!(session.remote_host_name.as_deref(), Some("Remote"));
+        assert_eq!(
+            session.pid, None,
+            "a remote pid must not be stored as a local process"
+        );
+
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_remote_1")
+            .expect("remote tool entry should exist");
+        assert_eq!(tool.tool_name, "Bash");
+        assert_eq!(tool.status, "error");
+        assert_eq!(tool.error.as_deref(), Some("boom"));
+        assert!(tool.completed_at.is_some());
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn remote_post_tool_use_without_tool_error_completes_the_tool_as_success() {
+        let store = Arc::new(SessionStore::new());
+        let server = remote_hook_server(store.clone());
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-success",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_2",
+                    "tool_input": {"command": "true"},
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-success",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_2",
+                    "tool_input": {"command": "true"},
+                    "tool_response": {"exit_code": 0, "stdout": "ok"},
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("remote-tool-success")
+            .expect("remote session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_remote_2")
+            .expect("remote tool entry should exist");
+        assert_eq!(tool.status, "success");
+        assert_eq!(tool.error, None);
+        assert!(tool.completed_at.is_some());
+        assert_eq!(session.last_tool_status.as_deref(), Some("success"));
+    }
 }
