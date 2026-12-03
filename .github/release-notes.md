@@ -2,7 +2,7 @@
 
 ## English
 
-AgentBro v{{VERSION}} is the second beta of the 3.9 line. It carries the seven fixes that landed after `v3.9.0-beta.1`: session mute timing, tool-failure reporting for local and remote sessions, statusline updates without rate-limit data, two Skill library bugs, and a Settings close dialog that ignored a language switch.
+AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the seven fixes that landed after `v3.9.0-beta.1`: session mute timing, tool-failure reporting for local and remote sessions, statusline updates without rate-limit data, two Skill library bugs, and a Settings close dialog that ignored a language switch.
 
 ### Highlights
 
@@ -17,12 +17,13 @@ AgentBro v{{VERSION}} is the second beta of the 3.9 line. It carries the seven f
 ### Install and update
 
 - This is an **unsigned prerelease**. On macOS, Gatekeeper will refuse the first launch: open **System Settings → Privacy & Security** and choose **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/AgentBro.app` after copying the app to `/Applications`.
-- **This prerelease ships macOS artifacts only — there are no Windows installers.** The Windows build fails while bundling the MSI installer: Tauri's MSI target rejects a non-numeric prerelease identifier, and this release line uses `3.9.0-beta.N`. The NSIS `.exe` step itself succeeds, but the job fails before anything is uploaded.
+- Windows installers are unsigned too, so SmartScreen may warn before installing.
 - In-app update, the Homebrew cask and the download mirror are **not** updated for prereleases. Install this build manually; the next stable release will pick these fixes up through the normal update path.
 
 ### Downloads
 
 - macOS universal DMG `AgentBro_{{VERSION}}_universal.dmg`
+- Windows x64 installers (`.exe` and `.msi`) plus `checksums-windows.txt`
 - `checksums.txt` for the macOS artifacts
 
 ### Notes
@@ -32,7 +33,7 @@ AgentBro v{{VERSION}} is the second beta of the 3.9 line. It carries the seven f
 
 ## 中文
 
-AgentBro v{{VERSION}} 是 3.9 线的第二个 beta，包含 `v3.9.0-beta.1` 之后合入的七项修复：会话静音计时、本地与远程会话的工具失败上报、没有 rate-limit 数据的 statusline 更新、两个技能库列表问题，以及切换语言后仍显示旧语言的设置关闭确认框。
+AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-beta.1` 之后合入的七项修复：会话静音计时、本地与远程会话的工具失败上报、没有 rate-limit 数据的 statusline 更新、两个技能库列表问题，以及切换语言后仍显示旧语言的设置关闭确认框。
 
 ### 重点更新
 
@@ -47,12 +48,13 @@ AgentBro v{{VERSION}} 是 3.9 线的第二个 beta，包含 `v3.9.0-beta.1` 之�
 ### 安装与更新
 
 - 这是**未签名预发布**。macOS 首次启动会被 Gatekeeper 拦截：请打开 **系统设置 → 隐私与安全性**，选择 **仍要打开**；或把应用复制到 `/Applications` 后执行 `xattr -dr com.apple.quarantine /Applications/AgentBro.app`。
-- **本预发布只包含 macOS 产物，没有 Windows 安装包。** Windows 构建在打包 MSI 时失败：Tauri 的 MSI target 不接受非数字的预发布标识，而本发布线使用 `3.9.0-beta.N`。NSIS `.exe` 步骤本身是成功的，但 job 在上传任何产物前就失败了。
+- Windows 安装包同样未签名，安装前可能出现 SmartScreen 提示。
 - 预发布**不会**更新应用内更新、Homebrew cask 与下载镜像。请手动安装本版本；下一个稳定版会通过正常更新通道包含这些修复。
 
 ### 下载
 
 - macOS 通用安装包 `AgentBro_{{VERSION}}_universal.dmg`
+- Windows x64 安装包（`.exe` 与 `.msi`）及 `checksums-windows.txt`
 - macOS 产物的 `checksums.txt`
 
 ### 说明
