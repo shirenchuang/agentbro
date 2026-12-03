@@ -3759,6 +3759,39 @@ mod tests {
     }
 
     #[test]
+    fn parse_with_adapters_labels_workbuddy_permission_prompt_from_bridge_category() {
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        // Shape emitted by `agentbro-bridge --source workbuddy --event PermissionRequest`.
+        let raw = serde_json::json!({
+            "agent": "workbuddy",
+            "session_id": "workbuddy-permission-session",
+            "cwd": "",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "tool_input": {},
+            "category": "command-safety"
+        });
+
+        let event =
+            HookServer::parse_with_adapters(&adapters, &raw).expect("workbuddy permission parses");
+
+        match event {
+            AgentEvent::PermissionRequest {
+                session_id,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(session_id, "workbuddy-permission-session");
+                assert_eq!(tool_name, "Bash");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
     fn user_prompt_submit_replaces_codex_environment_context_title() {
         let store = Arc::new(SessionStore::new());
         let raw = serde_json::json!({
@@ -5653,6 +5686,72 @@ mod tests {
 
         let session = store
             .get_session("workbuddy-safety")
+            .expect("session should exist");
+        assert_eq!(session.agent_type, "workbuddy");
+        assert_eq!(session.phase, SessionPhase::WaitingApproval);
+        let pending = session
+            .pending_permission
+            .expect("permission should stay pending while hook waits");
+        assert_eq!(pending.tool_name, "File Safety");
+        assert_eq!(pending.tool_use_id.as_deref(), Some("toolu_1"));
+        assert!(pending.tool_input.contains("/Users/me/Desktop/out"));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_connection_sets_pending_permission_for_bridge_shaped_workbuddy_safety_event() {
+        let store = Arc::new(SessionStore::new());
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let server = HookServer::new(store.clone(), Arc::new(adapters));
+        let context = server.connection_context();
+        let (mut client, connection) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let _ = HookServer::handle_connection(connection, context).await;
+        });
+
+        // Exactly what `agentbro-bridge --source workbuddy --event PermissionRequest` emits.
+        let raw = serde_json::json!({
+            "agent": "workbuddy",
+            "session_id": "workbuddy-bridge-safety",
+            "cwd": "/Users/me/project",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "keep_write_open": true,
+            "pid": 4242,
+            "tty": null,
+            "tool_use_id": "toolu_1",
+            "category": "file-safety",
+            "eventType": "file-safety.needs-approval",
+            "messageKey": "securityCenter.audit.fileSafety.needsApproval.write",
+            "messageParams": { "paths": "/Users/me/Desktop/out" }
+        });
+        client
+            .write_all(format!("{raw}\n").as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .get_session("workbuddy-bridge-safety")
+                    .and_then(|session| session.pending_permission)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bridge-shaped workbuddy approval should be set");
+
+        let session = store
+            .get_session("workbuddy-bridge-safety")
             .expect("session should exist");
         assert_eq!(session.agent_type, "workbuddy");
         assert_eq!(session.phase, SessionPhase::WaitingApproval);

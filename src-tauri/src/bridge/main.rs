@@ -179,6 +179,10 @@ fn is_zcode_source(source: &str) -> bool {
     source == "zcode"
 }
 
+fn is_workbuddy_source(source: &str) -> bool {
+    source == "workbuddy" || source == "workbuddy-ai"
+}
+
 fn is_gemini_source(source: &str) -> bool {
     source == "gemini"
 }
@@ -667,6 +671,41 @@ fn copy_optional_field(
     }
 }
 
+/// WorkBuddy confirmation payloads carry their own audit fields. The adapter maps `category` to
+/// the tool name, and the hook server synthesizes the permission input from the rest — but only
+/// when `tool_input` is absent. The bridge forces `event` from `--event`, so the adapter's
+/// event-name fallback never sees the category either.
+fn copy_workbuddy_confirmation_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    data: &serde_json::Value,
+    source: &str,
+) {
+    if !is_workbuddy_source(source) {
+        return;
+    }
+    copy_optional_field(obj, data, "category", &["category"]);
+    copy_optional_field(obj, data, "commandPreview", &["commandPreview"]);
+    copy_optional_field(obj, data, "messageKey", &["messageKey"]);
+    copy_optional_field(obj, data, "eventType", &["eventType"]);
+    if let Some(params) = data.get("messageParams") {
+        obj.insert("messageParams".into(), params.clone());
+    }
+}
+
+/// WorkBuddy names the pending call `toolCallId`; the hook server keys pending permissions on
+/// `tool_use_id` and matches resolutions against it.
+fn permission_request_tool_use_id(data: &serde_json::Value) -> Option<serde_json::Value> {
+    ["tool_use_id", "toolUseId", "tool_call_id", "toolCallId"]
+        .iter()
+        .find_map(|key| data.get(*key))
+        .cloned()
+}
+
+/// An empty `tool_input` would shadow the hook server's WorkBuddy synthesis.
+fn workbuddy_confirmation_omits_tool_input(source: &str, tool_input: &serde_json::Value) -> bool {
+    is_workbuddy_source(source) && tool_input.as_object().is_some_and(|input| input.is_empty())
+}
+
 /// OpenCode reports the tool outcome as a `tool_state` string on `PostToolUse`.
 fn tool_state(data: &serde_json::Value) -> Option<&str> {
     data.get("tool_state")
@@ -1012,6 +1051,7 @@ fn main() {
     copy_optional_field(obj, &data, "termination_reason", &["terminationReason"]);
     copy_optional_field(obj, &data, "fully_idle", &["fullyIdle"]);
     copy_optional_field(obj, &data, "error", &["error"]);
+    copy_workbuddy_confirmation_fields(obj, &data, &source);
     if is_antigravity_source(&source) {
         if hook_event == "PreInvocation" {
             copy_optional_field(obj, &data, "prompt", &["lastUserInput"]);
@@ -1333,13 +1373,11 @@ fn main() {
             } else if let Some(t) = data.get("tool_name").or_else(|| data.get("tool")) {
                 obj.insert("tool".into(), t.clone());
             }
-            obj.insert("tool_input".into(), tool_input);
-            if let Some(id) = data
-                .get("tool_use_id")
-                .or_else(|| data.get("toolUseId"))
-                .or_else(|| data.get("tool_call_id"))
-            {
-                obj.insert("tool_use_id".into(), id.clone());
+            if !workbuddy_confirmation_omits_tool_input(&source, &tool_input) {
+                obj.insert("tool_input".into(), tool_input);
+            }
+            if let Some(id) = permission_request_tool_use_id(&data) {
+                obj.insert("tool_use_id".into(), id);
             }
 
             if let Some(resp) = send_and_maybe_receive(&state, true) {
@@ -2084,5 +2122,105 @@ mod tests {
     fn invalid_input_without_forced_event_is_ignored() {
         assert!(hook_input_data("", None).is_none());
         assert!(hook_input_data("not json", None).is_none());
+    }
+
+    #[test]
+    fn workbuddy_confirmation_fields_are_forwarded_for_workbuddy_sources() {
+        let data = serde_json::json!({
+            "category": "command-safety",
+            "commandPreview": "rm -rf /tmp/demo",
+            "messageKey": "securityCenter.audit.commandSafety.needsApproval",
+            "eventType": "command-safety.needs-approval",
+            "messageParams": { "command": "rm -rf /tmp/demo" }
+        });
+
+        for source in ["workbuddy", "workbuddy-ai"] {
+            let mut obj = serde_json::Map::new();
+            copy_workbuddy_confirmation_fields(&mut obj, &data, source);
+
+            assert_eq!(
+                obj.get("category"),
+                Some(&serde_json::json!("command-safety")),
+                "{source}"
+            );
+            assert_eq!(
+                obj.get("commandPreview"),
+                Some(&serde_json::json!("rm -rf /tmp/demo")),
+                "{source}"
+            );
+            assert_eq!(
+                obj.get("messageKey"),
+                Some(&serde_json::json!(
+                    "securityCenter.audit.commandSafety.needsApproval"
+                )),
+                "{source}"
+            );
+            assert_eq!(
+                obj.get("eventType"),
+                Some(&serde_json::json!("command-safety.needs-approval")),
+                "{source}"
+            );
+            assert_eq!(
+                obj.get("messageParams"),
+                Some(&serde_json::json!({ "command": "rm -rf /tmp/demo" })),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn workbuddy_confirmation_fields_are_not_forwarded_for_other_sources() {
+        let data = serde_json::json!({
+            "category": "command-safety",
+            "commandPreview": "rm -rf /tmp/demo",
+            "messageParams": { "command": "rm -rf /tmp/demo" }
+        });
+        let mut obj = serde_json::Map::new();
+
+        copy_workbuddy_confirmation_fields(&mut obj, &data, "claude-code");
+
+        assert!(obj.is_empty());
+    }
+
+    #[test]
+    fn workbuddy_confirmation_fields_are_absent_without_payload_fields() {
+        let mut obj = serde_json::Map::new();
+
+        copy_workbuddy_confirmation_fields(&mut obj, &serde_json::json!({}), "workbuddy");
+
+        assert!(obj.is_empty());
+    }
+
+    #[test]
+    fn permission_request_tool_use_id_reads_workbuddy_tool_call_id() {
+        assert_eq!(
+            permission_request_tool_use_id(&serde_json::json!({ "toolCallId": "toolu_1" })),
+            Some(serde_json::json!("toolu_1"))
+        );
+        assert_eq!(
+            permission_request_tool_use_id(&serde_json::json!({ "tool_use_id": "toolu_2" })),
+            Some(serde_json::json!("toolu_2"))
+        );
+        assert_eq!(permission_request_tool_use_id(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn workbuddy_confirmation_omits_only_empty_tool_input() {
+        let empty = serde_json::json!({});
+        let filled = serde_json::json!({ "command": "ls" });
+
+        assert!(workbuddy_confirmation_omits_tool_input("workbuddy", &empty));
+        assert!(workbuddy_confirmation_omits_tool_input(
+            "workbuddy-ai",
+            &empty
+        ));
+        assert!(!workbuddy_confirmation_omits_tool_input(
+            "workbuddy",
+            &filled
+        ));
+        assert!(!workbuddy_confirmation_omits_tool_input(
+            "claude-code",
+            &empty
+        ));
     }
 }
