@@ -139,16 +139,18 @@ impl AgentAdapter for ClineAdapter {
                 tool_name,
                 tool_input,
                 tool_target: None,
+                // Cline itself nests `success` under `postToolUse`, but the bridge
+                // flattens the event and reports failures as a top-level `tool_error`,
+                // so fall back to the shared helper for that shape.
                 status: if event_payload
                     .and_then(|payload| payload.get("success"))
                     .and_then(|value| value.as_bool())
                     .is_some_and(|success| !success)
                 {
-                    "error"
+                    "error".to_string()
                 } else {
-                    "success"
-                }
-                .to_string(),
+                    super::post_tool_status(raw)
+                },
             }),
             "TaskCancel" => Ok(AgentEvent::Interrupt { session_id }),
             "TaskComplete" => Ok(AgentEvent::AssistantResponseComplete {
@@ -295,5 +297,66 @@ mod tests {
                     && tool_input.contains("src/main.rs")
                     && status == "error"
         ));
+    }
+
+    /// Cline hooks run through `agentbro-bridge --source cline`, which flattens the
+    /// event and never forwards the nested `postToolUse` payload. A failed tool
+    /// arrives as a top-level `tool_error` instead, so the status must come from
+    /// the raw event too.
+    #[test]
+    fn bridge_shaped_tool_error_is_reported_as_a_failure() {
+        let event = adapter()
+            .parse_event(&serde_json::json!({
+                "agent": "cline",
+                "session_id": "task-2",
+                "cwd": "/tmp/demo",
+                "event": "PostToolUse",
+                "status": "processing",
+                "tool": "read_file",
+                "tool_input": { "path": "src/main.rs" },
+                "tool_response": "not found",
+                "tool_error": "Tool reported failure"
+            }))
+            .expect("parse event");
+
+        assert!(matches!(
+            event,
+            AgentEvent::ToolUse { session_id, tool_name, status, .. }
+                if session_id == "task-2" && tool_name == "read_file" && status == "error"
+        ));
+    }
+
+    #[test]
+    fn bridge_shaped_event_without_a_usable_tool_error_stays_successful() {
+        for tool_error in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("")),
+            Some(serde_json::json!("   ")),
+        ] {
+            let mut raw = serde_json::json!({
+                "agent": "cline",
+                "session_id": "task-3",
+                "cwd": "/tmp/demo",
+                "event": "PostToolUse",
+                "status": "processing",
+                "tool": "read_file",
+                "tool_input": { "path": "src/main.rs" },
+                "tool_response": { "exit_code": 0 }
+            });
+            if let Some(value) = tool_error {
+                raw["tool_error"] = value;
+            }
+
+            let event = adapter().parse_event(&raw).expect("parse event");
+
+            assert!(
+                matches!(
+                    event,
+                    AgentEvent::ToolUse { status, .. } if status == "success"
+                ),
+                "unexpected status for {raw}"
+            );
+        }
     }
 }
