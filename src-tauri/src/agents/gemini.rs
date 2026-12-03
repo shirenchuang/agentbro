@@ -132,7 +132,7 @@ impl AgentAdapter for GeminiAdapter {
                     tool_name,
                     tool_input: display_input,
                     tool_target: None,
-                    status: "success".to_string(),
+                    status: super::post_tool_status(raw),
                 })
             }
             "BeforeAgent" => {

@@ -71,6 +71,15 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
     if (await confirmCloseWhileDownloading()) onClose()
   }
 
+  // The close listener below is registered once for the window's lifetime, so it
+  // must read the latest handlers instead of the ones captured on first render:
+  // `t` is rebuilt on every language change and a captured `t` keeps rendering
+  // the previous language.
+  const latestCloseRef = useRef({ confirmCloseWhileDownloading, onClose })
+  useEffect(() => {
+    latestCloseRef.current = { confirmCloseWhileDownloading, onClose }
+  })
+
   const openMarketplaceInstallTask = () => {
     const skillStore = useSkillStoreV2.getState()
     skillStore.setTab('install')
@@ -85,14 +94,15 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
       return getCurrentWindow().onCloseRequested(async (event) => {
         if (!downloadingRef.current) return
         event.preventDefault()
-        if (await confirmCloseWhileDownloading()) onClose()
+        const { confirmCloseWhileDownloading: confirm, onClose: close } = latestCloseRef.current
+        if (await confirm()) close()
       })
     })()
     return () => {
       unlistenPromise.then((unlisten) => unlisten())
     }
-    // onClose is stable for the window's lifetime; t is read at call time.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Registered once for the window's lifetime; the handler reads the current
+    // confirm/onClose through latestCloseRef so a language change is picked up.
   }, [])
 
   return (

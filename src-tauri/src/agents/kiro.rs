@@ -104,7 +104,7 @@ impl AgentAdapter for KiroAdapter {
                 tool_name,
                 tool_input,
                 tool_target: None,
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             "session_end" | "SessionEnd" => Ok(AgentEvent::SessionEnd { session_id }),
             "stop" | "Stop" => Ok(AgentEvent::AssistantResponseComplete {

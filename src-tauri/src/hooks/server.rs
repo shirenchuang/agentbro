@@ -2263,16 +2263,28 @@ impl HookServer {
                 last_main_agent_at,
                 cache_ttl_ms,
             } => {
-                store.set_rate_limits(
-                    session_id,
-                    RateLimitInfo::legacy(
-                        *five_hour_usage,
-                        five_hour_remaining.clone(),
-                        *seven_day_usage,
-                        seven_day_remaining.clone(),
-                    ),
-                    status_line_text.clone(),
-                );
+                if let (
+                    Some(five_hour_usage),
+                    Some(five_hour_remaining),
+                    Some(seven_day_usage),
+                    Some(seven_day_remaining),
+                ) = (
+                    five_hour_usage,
+                    five_hour_remaining,
+                    seven_day_usage,
+                    seven_day_remaining,
+                ) {
+                    store.set_rate_limits(
+                        session_id,
+                        RateLimitInfo::legacy(
+                            *five_hour_usage,
+                            five_hour_remaining.clone(),
+                            *seven_day_usage,
+                            seven_day_remaining.clone(),
+                        ),
+                        status_line_text.clone(),
+                    );
+                }
                 let context_window =
                     match (total_input_tokens, total_output_tokens, context_window_size) {
                         (Some(input), Some(output), Some(size)) => Some(ContextWindowInfo {
@@ -6012,5 +6024,130 @@ mod tests {
         assert!(tool.completed_at.is_some());
         assert_eq!(tool.error.as_deref(), Some("exit status 1"));
         assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_post_tool_use_tool_error_completes_the_tool_as_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PreToolUse",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "false"}
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PostToolUse",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_error": "exit status 1"
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_1")
+            .expect("tool entry should exist");
+        assert_eq!(tool.status, "error");
+        assert!(tool.completed_at.is_some());
+        assert_eq!(tool.error.as_deref(), Some("exit status 1"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_status_line_without_rate_limits_still_updates_context_window() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "StatusLineUpdate",
+                "statusLineText": "5h 42%",
+                "rateLimits": {
+                    "fiveHour": { "usedPercentage": 42, "remaining": "1h20m" },
+                    "sevenDay": { "usedPercentage": 7, "remaining": "6d3h" }
+                },
+                "contextWindow": {
+                    "totalInputTokens": 1000,
+                    "totalOutputTokens": 200,
+                    "contextWindowSize": 200000,
+                    "usedPercentage": 0.6
+                }
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "StatusLineUpdate",
+                "statusLineText": "ctx 7%",
+                "contextWindow": {
+                    "totalInputTokens": 12000,
+                    "totalOutputTokens": 3000,
+                    "contextWindowSize": 200000,
+                    "usedPercentage": 7.5
+                }
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let context_window = session
+            .context_window
+            .expect("context window should be stored");
+        assert_eq!(context_window.total_input_tokens, 12000);
+        assert_eq!(context_window.total_output_tokens, 3000);
+        assert_eq!(context_window.context_window_size, 200000);
+        assert_eq!(context_window.used_percentage, Some(7.5));
+        assert_eq!(session.status_line_text.as_deref(), Some("ctx 7%"));
+
+        let rate_limits = session
+            .rate_limits
+            .expect("earlier rate limits should be preserved");
+        assert_eq!(rate_limits.five_hour_usage, 42.0);
+        assert_eq!(rate_limits.five_hour_remaining, "1h20m");
+        assert_eq!(rate_limits.seven_day_usage, 7.0);
+        assert_eq!(rate_limits.seven_day_remaining, "6d3h");
     }
 }

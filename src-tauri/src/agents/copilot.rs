@@ -145,7 +145,7 @@ impl AgentAdapter for CopilotAdapter {
                 tool_name,
                 tool_input,
                 tool_target: None,
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             "postToolUseFailure" | "PostToolUseFailure" | "post_tool_use_failure" => {
                 if tool_name != "Tool" {

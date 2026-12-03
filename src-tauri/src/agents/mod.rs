@@ -47,6 +47,19 @@ pub fn project_name_from_path(path: &str) -> String {
         .to_string()
 }
 
+pub fn post_tool_status(raw: &serde_json::Value) -> String {
+    let failed = match raw.get("tool_error") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    if failed {
+        "error".to_string()
+    } else {
+        "success".to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AdapterStatus {
     Active,
@@ -123,10 +136,10 @@ pub enum AgentEvent {
     },
     RateLimitUpdate {
         session_id: String,
-        five_hour_usage: f64,
-        five_hour_remaining: String,
-        seven_day_usage: f64,
-        seven_day_remaining: String,
+        five_hour_usage: Option<f64>,
+        five_hour_remaining: Option<String>,
+        seven_day_usage: Option<f64>,
+        seven_day_remaining: Option<String>,
         status_line_text: Option<String>,
         total_input_tokens: Option<u64>,
         total_output_tokens: Option<u64>,
@@ -300,6 +313,7 @@ impl_default_adapter!(
 
 #[cfg(test)]
 mod tests {
+    use super::post_tool_status;
     use super::project_name_from_path;
 
     #[test]
@@ -322,5 +336,42 @@ mod tests {
         );
         assert_eq!(project_name_from_path("agentbro"), "agentbro");
         assert_eq!(project_name_from_path(""), "");
+    }
+
+    #[test]
+    fn post_tool_status_reports_error_when_tool_error_is_present() {
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": "exit status 1" })),
+            "error"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": { "message": "boom" } })),
+            "error"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": true })),
+            "error"
+        );
+    }
+
+    #[test]
+    fn post_tool_status_reports_success_without_a_usable_tool_error() {
+        assert_eq!(post_tool_status(&serde_json::json!({})), "success");
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": null })),
+            "success"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": "" })),
+            "success"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": "   " })),
+            "success"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_response": { "exit_code": 0 } })),
+            "success"
+        );
     }
 }
