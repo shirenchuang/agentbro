@@ -6290,4 +6290,49 @@ mod tests {
         assert!(tool.completed_at.is_some());
         assert_eq!(session.last_tool_status.as_deref(), Some("success"));
     }
+
+    /// Cline hooks reach the server through `agentbro-bridge --source cline`, which
+    /// flattens the event: a failed tool carries a top-level `tool_error` and no
+    /// nested `postToolUse` payload. The session must still record the failure.
+    #[tokio::test]
+    async fn cline_bridge_shaped_tool_error_sets_the_last_tool_status_to_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(crate::agents::cline::ClineAdapter::new())]),
+        );
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "cline",
+                    "session_id": "cline-task",
+                    "cwd": "/tmp/demo",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "tool": "read_file",
+                    "tool_input": { "path": "src/main.rs" }
+                }),
+                serde_json::json!({
+                    "agent": "cline",
+                    "session_id": "cline-task",
+                    "cwd": "/tmp/demo",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "tool": "read_file",
+                    "tool_input": { "path": "src/main.rs" },
+                    "tool_response": "not found",
+                    "tool_error": "Tool reported failure"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("cline-task")
+            .expect("cline session should exist");
+        assert_eq!(session.last_tool_name.as_deref(), Some("read_file"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
 }
