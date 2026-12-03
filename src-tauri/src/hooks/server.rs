@@ -6335,4 +6335,51 @@ mod tests {
         assert_eq!(session.last_tool_name.as_deref(), Some("read_file"));
         assert_eq!(session.last_tool_status.as_deref(), Some("error"));
     }
+
+    /// OpenCode's plugin pipes its payload through `agentbro-bridge`, which forwards
+    /// `tool_state` and derives `tool_error` for a failed tool. The session must
+    /// record the failure instead of defaulting to success.
+    #[tokio::test]
+    async fn opencode_bridge_shaped_tool_state_error_sets_the_last_tool_status_to_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::opencode::OpenCodeAdapter::new(),
+            )]),
+        );
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "opencode",
+                    "session_id": "opencode-abc",
+                    "cwd": "/tmp/demo",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "tool": "Bash",
+                    "tool_input": { "command": "exit 1" }
+                }),
+                serde_json::json!({
+                    "agent": "opencode",
+                    "session_id": "opencode-abc",
+                    "cwd": "/tmp/demo",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "tool": "Bash",
+                    "tool_input": { "command": "exit 1" },
+                    "tool_state": "error",
+                    "tool_error": "Tool reported failure"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("opencode-abc")
+            .expect("opencode session should exist");
+        assert_eq!(session.last_tool_name.as_deref(), Some("Bash"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
 }
