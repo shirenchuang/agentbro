@@ -2,13 +2,13 @@
 
 ## English
 
-AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the changes that landed after `v3.9.0-3`: failed tools are now reported correctly for Cline and OpenCode, plus regression tests for the remote tool-failure chain.
+AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the changes that landed after `v3.9.0-4`: WorkBuddy permission prompts now show the real tool name and keep the command and the tool call id, and remote (SSH) sessions now report subagent context.
 
 ### Highlights
 
-- **Cline tool failures are reported as failures.** Cline hooks run through the AgentBro bridge, which flattens the event and never forwards Cline's nested `postToolUse` payload — but the adapter derived the tool status only from that payload, so every failed Cline tool was recorded as successful and the failure reason was dropped. The adapter now also honors the `tool_error` the bridge emits. [#867](https://github.com/shirenchuang/agentbro/pull/867)
-- **OpenCode tool failures are reported as failures.** The OpenCode plugin sends `tool_state: "error"` for a failed tool, but the bridge dropped that field, so the adapter saw no failure signal and recorded "success" — and a `PostToolUse` from the part-update path could overwrite an already recorded failure. The bridge now forwards `tool_state` and derives a failure message for it. [#869](https://github.com/shirenchuang/agentbro/pull/869)
-- **Regression tests for remote tool failures.** The remote (SSH) hook path is now covered end to end: a remote `PostToolUse` that carries `tool_error` must complete the tracked tool as failed, and the same event without it must stay successful. [#865](https://github.com/shirenchuang/agentbro/pull/865)
+- **WorkBuddy permission prompts show the real tool name.** WorkBuddy sends a `category` with every confirmation request, but the bridge never forwarded it and forced the event name from `--event`, so the permission card always fell back to a generic `Tool`. The bridge now forwards `category` for `workbuddy` / `workbuddy-ai` sources, so the card names the actual tool. [#871](https://github.com/shirenchuang/agentbro/pull/871)
+- **WorkBuddy permission prompts keep the command and the tool call id.** The bridge dropped `commandPreview`, `messageParams`, `messageKey` and `eventType`, ignored `toolCallId`, and always wrote an empty `tool_input` that shadowed the server-side synthesis — so the card showed no command or path, and a pending permission was keyed as `permission:<uuid>` instead of the real tool call id. The bridge now forwards those four fields, maps `toolCallId` to `tool_use_id`, and stops writing the empty `tool_input` for WorkBuddy permission requests. [#873](https://github.com/shirenchuang/agentbro/pull/873)
+- **Remote (SSH) sessions report subagent context.** The embedded remote hook script had no `SubagentStart` / `SubagentStop` branch, so remote subagent events fell through to `status: "unknown"` and carried no context at all, while the local bridge forwards six to seven fields. The script now forwards the same fields as the local bridge and normalizes the four subagent event names. [#875](https://github.com/shirenchuang/agentbro/pull/875)
 
 ### Install and update
 
@@ -25,18 +25,18 @@ AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the changes th
 ### Notes
 
 - Not code-signed and not notarized; do not distribute this build as a stable release.
-- [Changes since v3.9.0-3](https://github.com/shirenchuang/agentbro/compare/v3.9.0-3...v{{VERSION}})
+- [Changes since v3.9.0-4](https://github.com/shirenchuang/agentbro/compare/v3.9.0-4...v{{VERSION}})
 - [Full changes since v3.8.0](https://github.com/shirenchuang/agentbro/compare/v3.8.0...v{{VERSION}})
 
 ## 中文
 
-AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-3` 之后合入的改动：Cline 与 OpenCode 的失败工具现在会正确上报为失败，并为远程工具失败链路补上回归测试。
+AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-4` 之后合入的改动：WorkBuddy 权限确认卡片现在会显示真实的工具名，并保留命令与 tool call id；远程（SSH）会话现在会正确上报 subagent 上下文。
 
 ### 重点更新
 
-- **Cline 的失败工具现在会上报为失败。** Cline 的 hook 走 AgentBro bridge，bridge 会把事件拍平、从不转发 Cline 嵌套的 `postToolUse` payload；而适配器只从该 payload 取工具状态，于是 Cline 的失败工具一律被记成成功，失败原因也被丢弃。现在适配器同时识别 bridge 发出的 `tool_error`。[#867](https://github.com/shirenchuang/agentbro/pull/867)
-- **OpenCode 的失败工具现在会上报为失败。** OpenCode 插件在工具失败时发送 `tool_state: "error"`，但 bridge 把这个字段丢掉了，适配器看不到失败信号、只能记成"成功"，part-update 路径发出的 `PostToolUse` 还可能把已记录的失败覆盖掉。现在 bridge 会转发 `tool_state` 并据此派生失败信息。[#869](https://github.com/shirenchuang/agentbro/pull/869)
-- **远程工具失败链路的回归测试。** 远程（SSH）hook 路径现在有端到端覆盖：带 `tool_error` 的远程 `PostToolUse` 必须把工具记为失败，不带则保持成功。[#865](https://github.com/shirenchuang/agentbro/pull/865)
+- **WorkBuddy 权限确认卡片显示真实工具名。** WorkBuddy 每次确认请求都会带上 `category`，但 bridge 从不转发它，还用 `--event` 强制覆盖事件名，于是卡片只能退回通用的 `Tool`。现在 bridge 会为 `workbuddy` / `workbuddy-ai` 源转发 `category`，卡片会显示实际工具。[#871](https://github.com/shirenchuang/agentbro/pull/871)
+- **WorkBuddy 权限确认卡片保留命令与 tool call id。** bridge 丢弃了 `commandPreview`、`messageParams`、`messageKey`、`eventType`，忽略 `toolCallId`，并且总是写入一个空的 `tool_input` 遮蔽 server 侧的合成逻辑 —— 于是卡片没有命令/路径，待处理权限也被键成 `permission:<uuid>` 而不是真实的 tool call id。现在 bridge 会转发这四个字段，把 `toolCallId` 映射为 `tool_use_id`，并且不再为 WorkBuddy 权限请求写空 `tool_input`。[#873](https://github.com/shirenchuang/agentbro/pull/873)
+- **远程（SSH）会话上报 subagent 上下文。** 内嵌的远程 hook 脚本没有 `SubagentStart` / `SubagentStop` 分支，远程 subagent 事件只能落到 `status: "unknown"`、不带任何上下文字段，而本地 bridge 会转发 6–7 个字段。现在脚本转发与本地 bridge 相同的字段，并补齐 4 个 subagent 事件名的归一化。[#875](https://github.com/shirenchuang/agentbro/pull/875)
 
 ### 安装与更新
 
@@ -53,5 +53,5 @@ AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-3` 之后�
 ### 说明
 
 - 未代码签名、未公证，请勿把此版本当作稳定版分发。
-- [自 v3.9.0-3 以来的改动](https://github.com/shirenchuang/agentbro/compare/v3.9.0-3...v{{VERSION}})
+- [自 v3.9.0-4 以来的改动](https://github.com/shirenchuang/agentbro/compare/v3.9.0-4...v{{VERSION}})
 - [自 v3.8.0 以来的完整改动](https://github.com/shirenchuang/agentbro/compare/v3.8.0...v{{VERSION}})
