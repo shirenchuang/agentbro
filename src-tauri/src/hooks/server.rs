@@ -3759,6 +3759,39 @@ mod tests {
     }
 
     #[test]
+    fn parse_with_adapters_labels_workbuddy_permission_prompt_from_bridge_category() {
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        // Shape emitted by `agentbro-bridge --source workbuddy --event PermissionRequest`.
+        let raw = serde_json::json!({
+            "agent": "workbuddy",
+            "session_id": "workbuddy-permission-session",
+            "cwd": "",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "tool_input": {},
+            "category": "command-safety"
+        });
+
+        let event =
+            HookServer::parse_with_adapters(&adapters, &raw).expect("workbuddy permission parses");
+
+        match event {
+            AgentEvent::PermissionRequest {
+                session_id,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(session_id, "workbuddy-permission-session");
+                assert_eq!(tool_name, "Bash");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
     fn user_prompt_submit_replaces_codex_environment_context_title() {
         let store = Arc::new(SessionStore::new());
         let raw = serde_json::json!({

@@ -179,6 +179,10 @@ fn is_zcode_source(source: &str) -> bool {
     source == "zcode"
 }
 
+fn is_workbuddy_source(source: &str) -> bool {
+    source == "workbuddy" || source == "workbuddy-ai"
+}
+
 fn is_gemini_source(source: &str) -> bool {
     source == "gemini"
 }
@@ -667,6 +671,20 @@ fn copy_optional_field(
     }
 }
 
+/// WorkBuddy confirmation payloads name the requested action through `category`, which the
+/// adapter maps to the tool name on the permission card. The bridge forces `event` from
+/// `--event`, so the adapter's event-name fallback never sees the category either.
+fn copy_workbuddy_confirmation_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    data: &serde_json::Value,
+    source: &str,
+) {
+    if !is_workbuddy_source(source) {
+        return;
+    }
+    copy_optional_field(obj, data, "category", &["category"]);
+}
+
 /// OpenCode reports the tool outcome as a `tool_state` string on `PostToolUse`.
 fn tool_state(data: &serde_json::Value) -> Option<&str> {
     data.get("tool_state")
@@ -1012,6 +1030,7 @@ fn main() {
     copy_optional_field(obj, &data, "termination_reason", &["terminationReason"]);
     copy_optional_field(obj, &data, "fully_idle", &["fullyIdle"]);
     copy_optional_field(obj, &data, "error", &["error"]);
+    copy_workbuddy_confirmation_fields(obj, &data, &source);
     if is_antigravity_source(&source) {
         if hook_event == "PreInvocation" {
             copy_optional_field(obj, &data, "prompt", &["lastUserInput"]);
@@ -2084,5 +2103,40 @@ mod tests {
     fn invalid_input_without_forced_event_is_ignored() {
         assert!(hook_input_data("", None).is_none());
         assert!(hook_input_data("not json", None).is_none());
+    }
+
+    #[test]
+    fn workbuddy_category_is_forwarded_for_workbuddy_sources() {
+        let data = serde_json::json!({ "category": "command-safety" });
+
+        for source in ["workbuddy", "workbuddy-ai"] {
+            let mut obj = serde_json::Map::new();
+            copy_workbuddy_confirmation_fields(&mut obj, &data, source);
+
+            assert_eq!(
+                obj.get("category"),
+                Some(&serde_json::json!("command-safety")),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn workbuddy_category_is_not_forwarded_for_other_sources() {
+        let data = serde_json::json!({ "category": "command-safety" });
+        let mut obj = serde_json::Map::new();
+
+        copy_workbuddy_confirmation_fields(&mut obj, &data, "claude-code");
+
+        assert!(obj.is_empty());
+    }
+
+    #[test]
+    fn workbuddy_category_is_absent_without_a_payload_category() {
+        let mut obj = serde_json::Map::new();
+
+        copy_workbuddy_confirmation_fields(&mut obj, &serde_json::json!({}), "workbuddy");
+
+        assert!(obj.is_empty());
     }
 }
