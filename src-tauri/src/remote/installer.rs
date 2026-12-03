@@ -467,6 +467,10 @@ def _normalize_hook_event(event):
         "permission_denied": "PermissionDenied",
         "stop": "Stop",
         "stop_failure": "StopFailure",
+        "subagent_start": "SubagentStart",
+        "subagentStart": "SubagentStart",
+        "subagent_stop": "SubagentStop",
+        "subagentStop": "SubagentStop",
     }}.get(event, event or "")
 
 def _detect_tty():
@@ -829,6 +833,34 @@ def main():
         summary = _stable_text(_first(data, "summary", "message")) or _latest_assistant_after_prompt(session_id, transcript_path)
         if summary:
             state["summary"] = summary
+    elif hook_event == "SubagentStart":
+        state["status"] = "processing"
+        agent_id = _first(data, "agent_id", "agentId", "agent_name", "tool_use_id", "toolUseId")
+        state["agent_id"] = agent_id if agent_id is not None else "unknown"
+        state["agent_name"] = state["agent_id"]
+        description = _first(data, "description", "prompt", "message")
+        state["description"] = description if description is not None else ""
+        if data.get("prompt") is not None:
+            state["prompt"] = data["prompt"]
+        agent_type = _first(data, "agent_type", "agentType", "type")
+        if agent_type is not None:
+            state["agent_type"] = agent_type
+    elif hook_event == "SubagentStop":
+        state["status"] = "processing"
+        agent_id = _first(data, "agent_id", "agentId", "agent_name", "tool_use_id", "toolUseId")
+        state["agent_id"] = agent_id if agent_id is not None else "unknown"
+        state["agent_name"] = state["agent_id"]
+        agent_status = _first(data, "agent_status", "agentStatus")
+        state["agent_status"] = agent_status if agent_status is not None else "completed"
+        agent_type = _first(data, "agent_type", "agentType", "type")
+        if agent_type is not None:
+            state["agent_type"] = agent_type
+        agent_transcript = _first(data, "agent_transcript_path", "agentTranscriptPath")
+        if agent_transcript is not None:
+            state["agent_transcript_path"] = agent_transcript
+        last_message = _first(data, "response", "last_assistant_message", "lastAssistantMessage", "message")
+        if last_message is not None:
+            state["last_assistant_message"] = last_message
     elif hook_event == "SessionStart":
         state["status"] = "waiting_for_input"
     elif hook_event == "StopFailure":
@@ -2472,5 +2504,61 @@ mod tests {
         assert_eq!(denied["event"], "PermissionDenied");
         assert!(denied.get("tool_response").is_none());
         assert!(denied.get("tool_error").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_subagent_events_forward_the_agent_context() {
+        let start = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "SubagentStart",
+            "session_id": "session-1",
+            "cwd": "/tmp/project",
+            "agent_id": "agent-1",
+            "description": "Research checkout flow",
+            "prompt": "Audit the checkout flow",
+            "agent_type": "research",
+            "transcript_path": "/tmp/main.jsonl",
+        }));
+
+        assert_eq!(start["event"], "SubagentStart");
+        assert_eq!(start["status"], "processing");
+        assert_eq!(start["agent_id"], "agent-1");
+        assert_eq!(start["agent_name"], "agent-1");
+        assert_eq!(start["description"], "Research checkout flow");
+        assert_eq!(start["prompt"], "Audit the checkout flow");
+        assert_eq!(start["agent_type"], "research");
+        assert_eq!(start["transcript_path"], "/tmp/main.jsonl");
+
+        let stop = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "SubagentStop",
+            "session_id": "session-1",
+            "cwd": "/tmp/project",
+            "agent_id": "agent-1",
+            "agent_status": "completed",
+            "agent_type": "research",
+            "transcript_path": "/tmp/main.jsonl",
+            "agent_transcript_path": "/tmp/agent.jsonl",
+            "last_assistant_message": "Audit finished",
+        }));
+
+        assert_eq!(stop["event"], "SubagentStop");
+        assert_eq!(stop["status"], "processing");
+        assert_eq!(stop["agent_id"], "agent-1");
+        assert_eq!(stop["agent_name"], "agent-1");
+        assert_eq!(stop["agent_status"], "completed");
+        assert_eq!(stop["agent_type"], "research");
+        assert_eq!(stop["transcript_path"], "/tmp/main.jsonl");
+        assert_eq!(stop["agent_transcript_path"], "/tmp/agent.jsonl");
+        assert_eq!(stop["last_assistant_message"], "Audit finished");
+
+        let bare = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "subagent_start",
+            "session_id": "session-1",
+        }));
+
+        assert_eq!(bare["event"], "SubagentStart");
+        assert_eq!(bare["agent_id"], "unknown");
+        assert_eq!(bare["agent_name"], "unknown");
+        assert_eq!(bare["description"], "");
     }
 }
