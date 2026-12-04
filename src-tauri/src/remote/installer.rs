@@ -455,22 +455,54 @@ def _tool_response_error(response):
         return "Tool exited with status " + str(code)
     return "Tool result reported an error"
 
+def _forced_event():
+    argv = sys.argv[1:]
+    for index, token in enumerate(argv):
+        if token == "--event" and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith("--event="):
+            return token.split("=", 1)[1]
+    return None
+
 def _normalize_hook_event(event):
     return {{
         "session_start": "SessionStart",
+        "sessionStart": "SessionStart",
         "session_end": "SessionEnd",
+        "sessionEnd": "SessionEnd",
         "user_prompt_submit": "UserPromptSubmit",
+        "userPromptSubmit": "UserPromptSubmit",
+        "userPromptSubmitted": "UserPromptSubmit",
         "pre_tool_use": "PreToolUse",
+        "preToolUse": "PreToolUse",
+        "BeforeTool": "PreToolUse",
         "post_tool_use": "PostToolUse",
+        "postToolUse": "PostToolUse",
+        "AfterTool": "PostToolUse",
         "post_tool_use_failure": "PostToolUseFailure",
+        "postToolUseFailure": "PostToolUseFailure",
+        "errorOccurred": "PostToolUseFailure",
+        "ErrorOccurred": "PostToolUseFailure",
         "permission_request": "PermissionRequest",
+        "permissionRequest": "PermissionRequest",
+        "permission_result": "PermissionResult",
+        "permissionResult": "PermissionResult",
         "permission_denied": "PermissionDenied",
+        "permissionDenied": "PermissionDenied",
+        "notification": "Notification",
         "stop": "Stop",
+        "agentStop": "Stop",
         "stop_failure": "StopFailure",
+        "pre_compact": "PreCompact",
+        "preCompact": "PreCompact",
+        "post_compact": "PostCompact",
+        "postCompact": "PostCompact",
         "subagent_start": "SubagentStart",
         "subagentStart": "SubagentStart",
         "subagent_stop": "SubagentStop",
         "subagentStop": "SubagentStop",
+        "agentSpawn": "SessionStart",
+        "interrupt": "Interrupt",
     }}.get(event, event or "")
 
 def _detect_tty():
@@ -694,7 +726,7 @@ def main():
         return
 
     source = os.environ.get("AGENTBRO_AGENT", "claude-code")
-    hook_event = _normalize_hook_event(_stable_text(_first(data, "hook_event_name", "event", "hookType")))
+    hook_event = _normalize_hook_event(_stable_text(_forced_event()) or _stable_text(_first(data, "hook_event_name", "event", "hookType")))
     session_id = _stable_text(_first(data, "session_id", "sessionId")) or "unknown"
     cwd = _stable_text(data.get("cwd")) or ""
     tool_input = _first(data, "tool_input", "toolInput")
@@ -753,8 +785,12 @@ def main():
                     state["tool_error"] = tool_error
         if hook_event == "PostToolUseFailure" and _first(data, "error", "message") is not None:
             state["tool_error"] = _first(data, "error", "message")
-        if _first(data, "tool_use_id", "toolUseId") is not None:
-            state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId")
+        if hook_event == "PermissionDenied":
+            denial_reason = _first(data, "reason", "message")
+            if denial_reason is not None:
+                state["denial_reason"] = denial_reason
+        if _first(data, "tool_use_id", "toolUseId", "tool_call_id") is not None:
+            state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId", "tool_call_id")
     elif hook_event == "PermissionRequest":
         tool_name = _stable_text(_first(data, "tool_name", "tool")) or ""
         if tool_name == "AskUserQuestion":
@@ -818,6 +854,8 @@ def main():
         if tool_name:
             state["tool"] = tool_name
         state["tool_input"] = tool_input
+        if _first(data, "tool_use_id", "toolUseId", "tool_call_id", "toolCallId") is not None:
+            state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId", "tool_call_id", "toolCallId")
         _permission_output_from_response(_send_and_maybe_receive(state, True), data, tool_input)
         return
     elif hook_event == "Notification":
@@ -861,6 +899,16 @@ def main():
         last_message = _first(data, "response", "last_assistant_message", "lastAssistantMessage", "message")
         if last_message is not None:
             state["last_assistant_message"] = last_message
+    elif hook_event == "BeforeAgent":
+        state["status"] = "processing"
+        prompt = _first(data, "prompt", "message", "description")
+        if prompt is not None:
+            state["prompt"] = prompt
+    elif hook_event == "AfterAgent":
+        state["status"] = "response_received"
+        response = _first(data, "prompt_response", "summary", "last_assistant_message", "message")
+        if response is not None:
+            state["prompt_response"] = response
     elif hook_event == "SessionStart":
         state["status"] = "waiting_for_input"
     elif hook_event == "StopFailure":
@@ -2358,6 +2406,25 @@ mod tests {
 
     #[cfg(unix)]
     fn run_remote_hook_script(payload: &serde_json::Value) -> serde_json::Value {
+        run_remote_hook_script_with_event(payload, None)
+    }
+
+    #[cfg(unix)]
+    fn run_remote_hook_script_with_event(
+        payload: &serde_json::Value,
+        event: Option<&str>,
+    ) -> serde_json::Value {
+        run_remote_hook_script_with_reply(payload, event, None)
+    }
+
+    /// Runs the real remote hook script and answers it when the event waits for a reply
+    /// (`PermissionRequest`, `AskQuestion`, `PlanApproval`).
+    #[cfg(unix)]
+    fn run_remote_hook_script_with_reply(
+        payload: &serde_json::Value,
+        event: Option<&str>,
+        reply: Option<&serde_json::Value>,
+    ) -> serde_json::Value {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
@@ -2370,8 +2437,12 @@ mod tests {
         let listener = UnixListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let mut child = std::process::Command::new("python3")
-            .arg(&script_path)
+        let mut command = std::process::Command::new("python3");
+        command.arg(&script_path);
+        if let Some(event) = event {
+            command.args(["--event", event]);
+        }
+        let mut child = command
             .env("AGENTBRO_SOCKET", &socket_path)
             .env("AGENTBRO_AGENT", "claude-code")
             .env("HOME", &dir)
@@ -2407,9 +2478,15 @@ mod tests {
             }
         };
         stream.set_nonblocking(false).unwrap();
+        let mut responder = stream.try_clone().unwrap();
 
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
+        if let Some(reply) = reply {
+            let _ = responder.write_all(format!("{reply}\n").as_bytes());
+            let _ = responder.flush();
+        }
+        drop(responder);
         let output = child.wait_with_output().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -2560,5 +2637,328 @@ mod tests {
         assert_eq!(bare["agent_id"], "unknown");
         assert_eq!(bare["agent_name"], "unknown");
         assert_eq!(bare["description"], "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_script_uses_the_registered_event_name() {
+        // Gemini registers `BeforeTool` and its payload carries no event name at all.
+        let before_tool = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "cwd": "/srv/app",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pnpm test"},
+                "tool_use_id": "toolu_1",
+            }),
+            Some("BeforeTool"),
+        );
+
+        assert_eq!(before_tool["event"], "PreToolUse");
+        assert_eq!(before_tool["status"], "running_tool");
+        assert_eq!(before_tool["tool"], "Bash");
+        assert_eq!(before_tool["tool_input"]["command"], "pnpm test");
+        assert_eq!(before_tool["tool_use_id"], "toolu_1");
+
+        // Copilot registers camelCase event names.
+        let post_tool = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "tool_name": "Read",
+                "tool_response": {"stdout": "ok"},
+            }),
+            Some("postToolUse"),
+        );
+
+        assert_eq!(post_tool["event"], "PostToolUse");
+        assert_eq!(post_tool["tool"], "Read");
+        assert_eq!(post_tool["tool_response"]["stdout"], "ok");
+
+        // Kiro registers `agentSpawn`, which the bridge maps to SessionStart.
+        let spawned = run_remote_hook_script_with_event(
+            &serde_json::json!({"session_id": "session-1"}),
+            Some("agentSpawn"),
+        );
+
+        assert_eq!(spawned["event"], "SessionStart");
+        assert_eq!(spawned["status"], "waiting_for_input");
+
+        // The registered event wins over a conflicting payload event name, like the bridge.
+        let forced = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+            }),
+            Some("preToolUse"),
+        );
+
+        assert_eq!(forced["event"], "PreToolUse");
+        assert_eq!(forced["status"], "running_tool");
+        assert_eq!(forced["tool"], "Bash");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_script_normalizes_payload_event_names_like_the_bridge() {
+        for (payload_event, expected) in [
+            ("preToolUse", "PreToolUse"),
+            ("BeforeTool", "PreToolUse"),
+            ("postToolUse", "PostToolUse"),
+            ("AfterTool", "PostToolUse"),
+            ("errorOccurred", "PostToolUseFailure"),
+            ("agentStop", "Stop"),
+            ("agentSpawn", "SessionStart"),
+            ("sessionStart", "SessionStart"),
+            ("sessionEnd", "SessionEnd"),
+            ("userPromptSubmitted", "UserPromptSubmit"),
+            ("notification", "Notification"),
+            ("preCompact", "PreCompact"),
+        ] {
+            let state = run_remote_hook_script(&serde_json::json!({
+                "hook_event_name": payload_event,
+                "session_id": "session-1",
+                "tool_name": "Bash",
+            }));
+
+            assert_eq!(state["event"], expected, "{payload_event}");
+            assert_ne!(state["status"], "unknown", "{payload_event}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_script_forwards_agent_lifecycle_events() {
+        let before = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "prompt": "Refactor the parser",
+            }),
+            Some("BeforeAgent"),
+        );
+
+        assert_eq!(before["event"], "BeforeAgent");
+        assert_eq!(before["status"], "processing");
+        assert_eq!(before["prompt"], "Refactor the parser");
+
+        let after = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "prompt_response": "Parser refactored",
+            }),
+            Some("AfterAgent"),
+        );
+
+        assert_eq!(after["event"], "AfterAgent");
+        assert_eq!(after["status"], "response_received");
+        assert_eq!(after["prompt_response"], "Parser refactored");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_commands_carry_the_registered_event_name() {
+        let fixture = HookTestHome::new();
+        let profile = profiles::profile_for_agent("gemini").unwrap();
+        fixture.write(".agentbro/remote/hook.py", "# shared bridge");
+
+        let output = fixture.run(&hook_install_script(&host(), &profile));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.0.join(profile.configuration_path)).unwrap(),
+        )
+        .unwrap();
+        let hooks = settings["hooks"].as_object().expect("hooks object");
+        let events = profiles::effective_event_descriptors(&profile);
+        assert!(!events.is_empty(), "gemini must register events");
+
+        for event in events {
+            let command = hooks[event.name][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing command for {}", event.name));
+            assert!(
+                command.contains(&format!("--event {}", event.name)),
+                "{} command must carry its own event name: {command}",
+                event.name
+            );
+            assert!(command.contains("remote/hook.py"), "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_permission_denied_forwards_the_denial_reason() {
+        let with_reason = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "reason": "User declined the command",
+        }));
+
+        assert_eq!(with_reason["event"], "PermissionDenied");
+        assert_eq!(with_reason["status"], "processing");
+        assert_eq!(with_reason["denial_reason"], "User declined the command");
+        assert!(with_reason.get("tool_error").is_none());
+        assert!(with_reason.get("tool_response").is_none());
+
+        let with_message = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "message": "Declined in the island",
+        }));
+
+        assert_eq!(with_message["denial_reason"], "Declined in the island");
+
+        let without_reason = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+        }));
+
+        assert!(without_reason.get("denial_reason").is_none());
+        assert!(without_reason.get("tool_error").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_tool_events_accept_tool_call_id() {
+        let post_tool = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_call_id": "call_1",
+            "tool_response": {"stdout": "ok"},
+        }));
+
+        assert_eq!(post_tool["tool_use_id"], "call_1");
+
+        let denied = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_call_id": "call_2",
+            "reason": "Declined",
+        }));
+
+        assert_eq!(denied["tool_use_id"], "call_2");
+
+        // `tool_use_id` still wins over `tool_call_id`, like the bridge.
+        let both = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_9",
+            "tool_call_id": "call_9",
+        }));
+
+        assert_eq!(both["tool_use_id"], "toolu_9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_permission_request_forwards_the_tool_use_id() {
+        let allow = serde_json::json!({"decision": "allow"});
+
+        // Same key order as the bridge's `permission_request_tool_use_id`.
+        for (key, expected) in [
+            ("tool_use_id", "toolu_1"),
+            ("toolUseId", "toolu_2"),
+            ("tool_call_id", "call_3"),
+            ("toolCallId", "call_4"),
+        ] {
+            let state = run_remote_hook_script_with_reply(
+                &serde_json::json!({
+                    "hook_event_name": "PermissionRequest",
+                    "session_id": "session-1",
+                    "cwd": "/srv/app",
+                    "tool_name": "Bash",
+                    key: expected,
+                    "tool_input": {"command": "pnpm test"},
+                }),
+                None,
+                Some(&allow),
+            );
+
+            assert_eq!(state["event"], "PermissionRequest");
+            assert_eq!(state["status"], "waiting_for_approval");
+            assert_eq!(state["tool"], "Bash");
+            assert_eq!(state["tool_use_id"], expected, "{key}");
+        }
+
+        // `tool_use_id` wins over the other keys, like the bridge.
+        let both = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_use_id": "toolu_9",
+                "tool_call_id": "call_9",
+                "tool_input": {"command": "pnpm test"},
+            }),
+            None,
+            Some(&allow),
+        );
+
+        assert_eq!(both["tool_use_id"], "toolu_9");
+
+        // No id in the payload -> no `tool_use_id` in the state.
+        let without_id = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pnpm test"},
+            }),
+            None,
+            Some(&allow),
+        );
+
+        assert!(without_id.get("tool_use_id").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_ask_question_and_plan_approval_stay_without_a_tool_use_id() {
+        // The bridge does not forward an id on these two sub-branches either.
+        let ask = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "toolu_1",
+                "tool_input": {
+                    "questions": [
+                        {"header": "Pick", "question": "Which one?", "options": [{"label": "A"}]}
+                    ]
+                },
+            }),
+            None,
+            Some(&serde_json::json!({"answer": "A"})),
+        );
+
+        assert_eq!(ask["event"], "AskQuestion");
+        assert!(ask.get("tool_use_id").is_none());
+
+        let plan = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "toolu_2",
+                "tool_input": {"plan": "# Plan\n- step"},
+            }),
+            None,
+            Some(&serde_json::json!({"mode": "manual"})),
+        );
+
+        assert_eq!(plan["event"], "PlanApproval");
+        assert!(plan.get("tool_use_id").is_none());
     }
 }

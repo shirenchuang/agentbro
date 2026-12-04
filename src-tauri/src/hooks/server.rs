@@ -6481,4 +6481,133 @@ mod tests {
         assert_eq!(session.last_tool_name.as_deref(), Some("Bash"));
         assert_eq!(session.last_tool_status.as_deref(), Some("error"));
     }
+
+    #[tokio::test]
+    async fn claude_code_remote_permission_denied_keeps_the_denial_reason() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        // Shape emitted by the remote (SSH) hook script for a denied tool.
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PreToolUse",
+                "status": "running_tool",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "rm -rf /tmp/demo"},
+                "_remote_host_id": "host-1",
+                "_remote_host_name": "gpu-box"
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PermissionDenied",
+                "status": "processing",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "rm -rf /tmp/demo"},
+                "denial_reason": "Declined in the island",
+                "_remote_host_id": "host-1",
+                "_remote_host_name": "gpu-box"
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_1")
+            .expect("tool entry should exist");
+        assert_eq!(tool.status, "error");
+        assert!(tool.completed_at.is_some());
+        assert_eq!(tool.error.as_deref(), Some("Declined in the island"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_remote_permission_request_keeps_the_tool_use_id() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+
+        let (mut client, connection) = tokio::io::duplex(4096);
+        let task = tokio::spawn(HookServer::handle_connection(
+            connection,
+            server.connection_context(),
+        ));
+        // Remote-shaped payload: what the remote hook script forwards once it keeps the id.
+        let raw = serde_json::json!({
+            "agent": "claude-code",
+            "session_id": "remote-permission",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "cwd": "/srv/app",
+            "tool": "Bash",
+            "tool_use_id": "toolu_remote_1",
+            "tool_input": {"command": "pnpm test"},
+            "_remote_host_id": "host-1",
+            "_remote_host_name": "build-box"
+        });
+        client
+            .write_all(format!("{raw}\n").as_bytes())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .get_session("remote-permission")
+                    .and_then(|session| session.pending_permission)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permission should become visible");
+
+        let session = store.get_session("remote-permission").expect("session");
+        assert_eq!(
+            session
+                .pending_permission
+                .and_then(|permission| permission.tool_use_id)
+                .as_deref(),
+            Some("toolu_remote_1")
+        );
+
+        server
+            .respond_permission("remote-permission", true, false, Some("toolu_remote_1"))
+            .await
+            .unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
