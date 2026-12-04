@@ -765,6 +765,29 @@ def main():
             state["prompt"] = prompt
         _remember_prompt_boundary(session_id, transcript_path)
     elif hook_event == "PreToolUse":
+        if source == "gemini":
+            # Gemini's BeforeTool is the permission gate (it registers no PermissionRequest
+            # event), so block until the island answers and print Gemini's decision shape.
+            tool_name = _stable_text(_first(data, "tool_name", "tool")) or ""
+            state["status"] = "waiting_for_approval"
+            if tool_name:
+                state["tool"] = tool_name
+            elif _first(data, "tool_name", "tool") is not None:
+                state["tool"] = _first(data, "tool_name", "tool")
+            state["tool_input"] = tool_input
+            if _first(data, "tool_use_id", "toolUseId", "tool_call_id") is not None:
+                state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId", "tool_call_id")
+            response = _send_and_maybe_receive(state, True)
+            if response:
+                decision = response.get("decision")
+                decision = decision if isinstance(decision, str) else "allow"
+                reason = response.get("reason")
+                reason = reason if isinstance(reason, str) else ""
+                if decision == "deny":
+                    _print_json({{"decision": {{"behavior": "deny", "message": reason or "Denied by user via AgentBro"}}}})
+                else:
+                    _print_json({{"decision": {{"behavior": "allow"}}}})
+            return
         state["status"] = "running_tool"
         if _first(data, "tool_name", "tool") is not None:
             state["tool"] = _first(data, "tool_name", "tool")
@@ -2425,6 +2448,18 @@ mod tests {
         event: Option<&str>,
         reply: Option<&serde_json::Value>,
     ) -> serde_json::Value {
+        run_remote_hook_script_capture(payload, event, reply, "claude-code").0
+    }
+
+    /// Runs the real remote hook script as `agent` and returns the state it sent plus whatever it
+    /// printed for the agent (the hook output).
+    #[cfg(unix)]
+    fn run_remote_hook_script_capture(
+        payload: &serde_json::Value,
+        event: Option<&str>,
+        reply: Option<&serde_json::Value>,
+        agent: &str,
+    ) -> (serde_json::Value, String) {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
@@ -2444,7 +2479,7 @@ mod tests {
         }
         let mut child = command
             .env("AGENTBRO_SOCKET", &socket_path)
-            .env("AGENTBRO_AGENT", "claude-code")
+            .env("AGENTBRO_AGENT", agent)
             .env("HOME", &dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2495,7 +2530,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_str(line.trim()).expect("remote hook state is JSON")
+        (
+            serde_json::from_str(line.trim()).expect("remote hook state is JSON"),
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )
     }
 
     /// Runs the real remote hook script and asserts it never connects to the socket, i.e. it
@@ -3079,5 +3117,83 @@ mod tests {
             "notification_type": "permission_prompt",
             "message": "Approve this",
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_gemini_before_tool_waits_for_the_permission_decision() {
+        // Gemini registers `BeforeTool` as its permission gate (no `PermissionRequest` event),
+        // so the bridge blocks and answers with Gemini's decision shape. The remote script has to
+        // do the same, otherwise remote Gemini tools run without any approval.
+        let (state, stdout) = run_remote_hook_script_capture(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "cwd": "/srv/app",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "rm -rf build"},
+                "tool_use_id": "toolu_1",
+            }),
+            Some("BeforeTool"),
+            Some(&serde_json::json!({"decision": "allow"})),
+            "gemini",
+        );
+
+        assert_eq!(state["event"], "PreToolUse");
+        assert_eq!(state["status"], "waiting_for_approval");
+        assert_eq!(state["tool"], "run_shell_command");
+        assert_eq!(state["tool_input"]["command"], "rm -rf build");
+        assert_eq!(state["tool_use_id"], "toolu_1");
+
+        let output: serde_json::Value =
+            serde_json::from_str(&stdout).expect("gemini hook output is JSON");
+        assert_eq!(
+            output,
+            serde_json::json!({"decision": {"behavior": "allow"}})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_gemini_before_tool_denies_with_the_reason() {
+        let (state, stdout) = run_remote_hook_script_capture(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "rm -rf build"},
+            }),
+            Some("BeforeTool"),
+            Some(&serde_json::json!({"decision": "deny", "reason": "Too dangerous"})),
+            "gemini",
+        );
+
+        assert_eq!(state["status"], "waiting_for_approval");
+
+        let output: serde_json::Value =
+            serde_json::from_str(&stdout).expect("gemini hook output is JSON");
+        assert_eq!(
+            output,
+            serde_json::json!({"decision": {"behavior": "deny", "message": "Too dangerous"}})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_pre_tool_use_stays_non_blocking_for_other_agents() {
+        // Only Gemini uses `PreToolUse` as a permission gate; every other agent keeps the plain
+        // `running_tool` state without waiting and without printing a hook output.
+        let (state, stdout) = run_remote_hook_script_capture(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+            }),
+            Some("preToolUse"),
+            Some(&serde_json::json!({"decision": "allow"})),
+            "copilot",
+        );
+
+        assert_eq!(state["status"], "running_tool");
+        assert_eq!(state["tool"], "Bash");
+        assert!(stdout.is_empty(), "unexpected hook output: {stdout}");
     }
 }
