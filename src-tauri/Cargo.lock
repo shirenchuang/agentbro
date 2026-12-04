@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "agentbro"
-version = "3.9.0-5"
+version = "3.9.0-6"
 dependencies = [
  "anyhow",
  "async-stream",
