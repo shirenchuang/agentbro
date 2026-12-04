@@ -703,155 +703,19 @@ impl AgentAdapter for ClaudeCodeAdapter {
                     .unwrap_or("Compacting context")
                     .to_string(),
             }),
-            "beforeShellExecution" => {
-                let command = raw
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_input")
-                            .and_then(|v| v.get("command"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                Ok(AgentEvent::ShellExecutionStart {
-                    session_id,
-                    command,
-                    cwd: cwd.clone(),
-                })
-            }
-            "afterShellExecution" => {
-                let command = raw
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_input")
-                            .and_then(|v| v.get("command"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                let exit_code = raw
-                    .get("exit_code")
-                    .and_then(|v| v.as_i64())
-                    .or_else(|| {
-                        raw.get("tool_result")
-                            .and_then(|r| r.get("exit_code"))
-                            .and_then(|v| v.as_i64())
-                    })
-                    .map(|v| v as i32);
-                let stdout = raw
-                    .get("stdout")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_result")
-                            .and_then(|r| r.get("stdout"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .map(|s| s.to_string());
-                let stderr = raw
-                    .get("stderr")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_result")
-                            .and_then(|r| r.get("stderr"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .map(|s| s.to_string());
-                let duration_ms = raw.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(AgentEvent::ShellExecutionEnd {
-                    session_id,
-                    command,
-                    exit_code,
-                    stdout,
-                    stderr,
-                    duration_ms,
-                })
-            }
-            "beforeMCPExecution" => {
-                let server_name = raw
-                    .get("mcp_server")
-                    .or_else(|| raw.get("server_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mcp_tool_name = raw
-                    .get("mcp_tool")
-                    .or_else(|| raw.get("tool_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let arguments = raw
-                    .get("mcp_arguments")
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                Ok(AgentEvent::MCPExecutionStart {
-                    session_id,
-                    server_name,
-                    tool_name: mcp_tool_name,
-                    arguments,
-                })
-            }
-            "afterMCPExecution" => {
-                let server_name = raw
-                    .get("mcp_server")
-                    .or_else(|| raw.get("server_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mcp_tool_name = raw
-                    .get("mcp_tool")
-                    .or_else(|| raw.get("tool_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let result = raw.get("mcp_result").map(|v| v.to_string());
-                let error = raw
-                    .get("mcp_error")
-                    .or_else(|| raw.get("error"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let duration_ms = raw.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(AgentEvent::MCPExecutionEnd {
-                    session_id,
-                    server_name,
-                    tool_name: mcp_tool_name,
-                    result,
-                    error,
-                    duration_ms,
-                })
-            }
-            "afterAgentResponse" => {
-                let content = raw
-                    .get("response_content")
-                    .or_else(|| raw.get("text"))
-                    .or_else(|| raw.get("content"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let ct = raw
-                    .get("content_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("text")
-                    .to_string();
-                Ok(AgentEvent::AgentResponse {
-                    session_id,
-                    content,
-                    content_type: ct,
-                })
-            }
-            "afterAgentThought" => {
-                let thought = raw
-                    .get("thought_content")
-                    .or_else(|| raw.get("thought"))
-                    .or_else(|| raw.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Ok(AgentEvent::AgentThought {
-                    session_id,
-                    thought,
-                })
+            "beforeShellExecution"
+            | "afterShellExecution"
+            | "beforeMCPExecution"
+            | "afterMCPExecution"
+            | "afterAgentResponse"
+            | "afterAgentThought" => {
+                match super::parse_cursor_execution_event(raw, event, &session_id, &cwd) {
+                    Some(parsed) => Ok(parsed),
+                    None => Ok(AgentEvent::Processing {
+                        session_id,
+                        description: format!("Event: {}", event),
+                    }),
+                }
             }
             _ => Ok(AgentEvent::Processing {
                 session_id,
@@ -1998,5 +1862,109 @@ mod tests {
             AgentEvent::ToolUse { status, .. } => assert_eq!(status, "success"),
             other => panic!("expected ToolUse, got {other:?}"),
         }
+    }
+
+    /// The six Cursor-shaped hook events are parsed by a shared helper now, so
+    /// this pins the behaviour the Claude Code adapter had inline before.
+    #[test]
+    fn parses_cursor_shaped_execution_events() {
+        let adapter = ClaudeCodeAdapter::new();
+        let shell_start = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "beforeShellExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "command": "ls -la"
+            }))
+            .expect("parse");
+        assert!(matches!(
+            shell_start,
+            AgentEvent::ShellExecutionStart { command, cwd, .. }
+                if command == "ls -la" && cwd == "/tmp/project"
+        ));
+
+        let shell_end = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterShellExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "command": "ls -la",
+                "tool_result": {"stdout": "ok", "stderr": "", "exit_code": 0},
+                "duration_ms": 12
+            }))
+            .expect("parse");
+        assert!(matches!(
+            shell_end,
+            AgentEvent::ShellExecutionEnd { exit_code, duration_ms, .. }
+                if exit_code == Some(0) && duration_ms == 12
+        ));
+
+        let mcp_start = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "beforeMCPExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "mcp_server": "docs",
+                "mcp_tool": "search",
+                "mcp_arguments": {"query": "rust"}
+            }))
+            .expect("parse");
+        assert!(matches!(
+            mcp_start,
+            AgentEvent::MCPExecutionStart { server_name, tool_name, .. }
+                if server_name == "docs" && tool_name == "search"
+        ));
+
+        let mcp_end = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterMCPExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "mcp_server": "docs",
+                "mcp_tool": "search",
+                "mcp_result": {"hits": 2},
+                "mcp_error": "boom",
+                "duration_ms": 7
+            }))
+            .expect("parse");
+        assert!(matches!(
+            mcp_end,
+            AgentEvent::MCPExecutionEnd { error, duration_ms, .. }
+                if error.as_deref() == Some("boom") && duration_ms == 7
+        ));
+
+        let response = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterAgentResponse",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "response_content": "done",
+                "content_type": "markdown"
+            }))
+            .expect("parse");
+        assert!(matches!(
+            response,
+            AgentEvent::AgentResponse { content, content_type, .. }
+                if content == "done" && content_type == "markdown"
+        ));
+
+        let thought = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterAgentThought",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "thought_content": "thinking"
+            }))
+            .expect("parse");
+        assert!(matches!(
+            thought,
+            AgentEvent::AgentThought { thought, .. } if thought == "thinking"
+        ));
     }
 }
