@@ -854,6 +854,8 @@ def main():
         if tool_name:
             state["tool"] = tool_name
         state["tool_input"] = tool_input
+        if _first(data, "tool_use_id", "toolUseId", "tool_call_id", "toolCallId") is not None:
+            state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId", "tool_call_id", "toolCallId")
         _permission_output_from_response(_send_and_maybe_receive(state, True), data, tool_input)
         return
     elif hook_event == "Notification":
@@ -2412,6 +2414,17 @@ mod tests {
         payload: &serde_json::Value,
         event: Option<&str>,
     ) -> serde_json::Value {
+        run_remote_hook_script_with_reply(payload, event, None)
+    }
+
+    /// Runs the real remote hook script and answers it when the event waits for a reply
+    /// (`PermissionRequest`, `AskQuestion`, `PlanApproval`).
+    #[cfg(unix)]
+    fn run_remote_hook_script_with_reply(
+        payload: &serde_json::Value,
+        event: Option<&str>,
+        reply: Option<&serde_json::Value>,
+    ) -> serde_json::Value {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
@@ -2465,9 +2478,15 @@ mod tests {
             }
         };
         stream.set_nonblocking(false).unwrap();
+        let mut responder = stream.try_clone().unwrap();
 
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
+        if let Some(reply) = reply {
+            let _ = responder.write_all(format!("{reply}\n").as_bytes());
+            let _ = responder.flush();
+        }
+        drop(responder);
         let output = child.wait_with_output().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -2840,5 +2859,106 @@ mod tests {
         }));
 
         assert_eq!(both["tool_use_id"], "toolu_9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_permission_request_forwards_the_tool_use_id() {
+        let allow = serde_json::json!({"decision": "allow"});
+
+        // Same key order as the bridge's `permission_request_tool_use_id`.
+        for (key, expected) in [
+            ("tool_use_id", "toolu_1"),
+            ("toolUseId", "toolu_2"),
+            ("tool_call_id", "call_3"),
+            ("toolCallId", "call_4"),
+        ] {
+            let state = run_remote_hook_script_with_reply(
+                &serde_json::json!({
+                    "hook_event_name": "PermissionRequest",
+                    "session_id": "session-1",
+                    "cwd": "/srv/app",
+                    "tool_name": "Bash",
+                    key: expected,
+                    "tool_input": {"command": "pnpm test"},
+                }),
+                None,
+                Some(&allow),
+            );
+
+            assert_eq!(state["event"], "PermissionRequest");
+            assert_eq!(state["status"], "waiting_for_approval");
+            assert_eq!(state["tool"], "Bash");
+            assert_eq!(state["tool_use_id"], expected, "{key}");
+        }
+
+        // `tool_use_id` wins over the other keys, like the bridge.
+        let both = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_use_id": "toolu_9",
+                "tool_call_id": "call_9",
+                "tool_input": {"command": "pnpm test"},
+            }),
+            None,
+            Some(&allow),
+        );
+
+        assert_eq!(both["tool_use_id"], "toolu_9");
+
+        // No id in the payload -> no `tool_use_id` in the state.
+        let without_id = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pnpm test"},
+            }),
+            None,
+            Some(&allow),
+        );
+
+        assert!(without_id.get("tool_use_id").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_ask_question_and_plan_approval_stay_without_a_tool_use_id() {
+        // The bridge does not forward an id on these two sub-branches either.
+        let ask = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "toolu_1",
+                "tool_input": {
+                    "questions": [
+                        {"header": "Pick", "question": "Which one?", "options": [{"label": "A"}]}
+                    ]
+                },
+            }),
+            None,
+            Some(&serde_json::json!({"answer": "A"})),
+        );
+
+        assert_eq!(ask["event"], "AskQuestion");
+        assert!(ask.get("tool_use_id").is_none());
+
+        let plan = run_remote_hook_script_with_reply(
+            &serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "session-1",
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "toolu_2",
+                "tool_input": {"plan": "# Plan\n- step"},
+            }),
+            None,
+            Some(&serde_json::json!({"mode": "manual"})),
+        );
+
+        assert_eq!(plan["event"], "PlanApproval");
+        assert!(plan.get("tool_use_id").is_none());
     }
 }
