@@ -785,8 +785,12 @@ def main():
                     state["tool_error"] = tool_error
         if hook_event == "PostToolUseFailure" and _first(data, "error", "message") is not None:
             state["tool_error"] = _first(data, "error", "message")
-        if _first(data, "tool_use_id", "toolUseId") is not None:
-            state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId")
+        if hook_event == "PermissionDenied":
+            denial_reason = _first(data, "reason", "message")
+            if denial_reason is not None:
+                state["denial_reason"] = denial_reason
+        if _first(data, "tool_use_id", "toolUseId", "tool_call_id") is not None:
+            state["tool_use_id"] = _first(data, "tool_use_id", "toolUseId", "tool_call_id")
     elif hook_event == "PermissionRequest":
         tool_name = _stable_text(_first(data, "tool_name", "tool")) or ""
         if tool_name == "AskUserQuestion":
@@ -2765,5 +2769,76 @@ mod tests {
             );
             assert!(command.contains("remote/hook.py"), "{command}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_permission_denied_forwards_the_denial_reason() {
+        let with_reason = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "reason": "User declined the command",
+        }));
+
+        assert_eq!(with_reason["event"], "PermissionDenied");
+        assert_eq!(with_reason["status"], "processing");
+        assert_eq!(with_reason["denial_reason"], "User declined the command");
+        assert!(with_reason.get("tool_error").is_none());
+        assert!(with_reason.get("tool_response").is_none());
+
+        let with_message = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "message": "Declined in the island",
+        }));
+
+        assert_eq!(with_message["denial_reason"], "Declined in the island");
+
+        let without_reason = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+        }));
+
+        assert!(without_reason.get("denial_reason").is_none());
+        assert!(without_reason.get("tool_error").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_tool_events_accept_tool_call_id() {
+        let post_tool = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_call_id": "call_1",
+            "tool_response": {"stdout": "ok"},
+        }));
+
+        assert_eq!(post_tool["tool_use_id"], "call_1");
+
+        let denied = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_call_id": "call_2",
+            "reason": "Declined",
+        }));
+
+        assert_eq!(denied["tool_use_id"], "call_2");
+
+        // `tool_use_id` still wins over `tool_call_id`, like the bridge.
+        let both = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session-1",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_9",
+            "tool_call_id": "call_9",
+        }));
+
+        assert_eq!(both["tool_use_id"], "toolu_9");
     }
 }
