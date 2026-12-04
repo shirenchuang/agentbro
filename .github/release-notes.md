@@ -2,13 +2,13 @@
 
 ## English
 
-AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the changes that landed after `v3.9.0-5`, all of them in the embedded remote (SSH) hook script: remote hooks now receive the registered event name, remote permission denials keep their reason, and remote permission prompts keep the tool call id so the island no longer leaves a stale permission card behind.
+AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the changes that landed after `v3.9.0-6`: remote (SSH) notifications now accept the camelCase payload spelling, remote Gemini tool calls now stop at the island's permission gate, and Hermes sessions finally show tool activity, user prompts and assistant replies.
 
 ### Highlights
 
-- **Remote (SSH) hooks now receive the registered event name.** Every remote event shared one command that carried no `--event`, while the local bridge always passes one; the embedded script also recognized 20 fewer event-name aliases than the bridge and had no `BeforeAgent` / `AfterAgent` branch. Gemini, Copilot and Kiro remote events therefore all fell through to `status: "unknown"` and forwarded no `tool`, `tool_input`, `tool_use_id`, `prompt` or `prompt_response`, so the island degraded the tool name to a generic `Tool` with an empty input. Each remote event now carries `--event <registered name>`, the normalization table matches the bridge, and the two agent-lifecycle branches were added. [#877](https://github.com/shirenchuang/agentbro/pull/877)
-- **Remote (SSH) permission denials keep their reason.** The embedded remote hook script merged `PermissionDenied` into the `PostToolUse` / `PostToolUseFailure` branch and never forwarded `denial_reason`, and its `tool_use_id` fallback missed `tool_call_id`. The hook server resolves the error text as `tool_error ?? denial_reason ?? error`, so a remote denial was still marked as an error but with no message at all — locally you could see why a tool was declined, remotely you could not. The script now forwards `denial_reason` from `reason` / `message` and accepts `tool_call_id` as a fallback id. [#879](https://github.com/shirenchuang/agentbro/pull/879)
-- **Remote (SSH) permission prompts keep the tool call id.** The generic `PermissionRequest` branch of the embedded remote hook script forwarded no id, while the local bridge forwards one from four keys. The hook server keys a pending permission on that id and clears it when the tool resolves; without it the server fell back to a heuristic match over recent `PreToolUse` entries — which fails as soon as several calls share a name and input — or to a synthetic `permission:<uuid>` id that never matches the real one, so the permission card could stay in the island after the tool had already resolved itself. The script now forwards the same four keys with the bridge's priority. [#881](https://github.com/shirenchuang/agentbro/pull/881)
+- **Remote (SSH) notifications accept `notificationType`.** The embedded remote hook script only read the snake_case `notification_type`, while the local bridge, the Copilot adapter and the hook server all accept both spellings. A camelCase payload was therefore dropped entirely: `permission_prompt` was no longer suppressed, `idle_prompt` degraded from `waiting_for_input` to a plain notification, and the empty type string masked the adapter's real value. The script now reads `notification_type` first and falls back to `notificationType`, with the suppression and status rules unchanged. [#883](https://github.com/shirenchuang/agentbro/pull/883)
+- **Remote (SSH) Gemini sessions now stop at the permission gate.** Gemini's `BeforeTool` *is* the permission gate — it registers no separate `PermissionRequest` event and is installed with a six-hour timeout because it blocks — but the embedded remote script's `PreToolUse` branch only set `running_tool`, never waited and never printed a decision. Remote Gemini tool calls therefore bypassed island approval entirely. The script now takes a Gemini-specific early path that reports `waiting_for_approval`, forwards the tool, input and call id, blocks until the island answers and prints Gemini's decision shape (`allow`, or `deny` with the reason). Every other agent's `PreToolUse` behaviour is unchanged. [#885](https://github.com/shirenchuang/agentbro/pull/885)
+- **Hermes sessions show tool activity, prompts and replies.** The Hermes plugin AgentBro generates emits eight hook events, but the adapter only implemented three, so `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure` and `Notification` all fell through to a placeholder `Event: <name>` description. Hermes sessions showed no tool name or input, never completed a tool, never marked a failure as an error, and the assistant reply never reached the hook server's `assistant_message` branch that fills the last response. All five events are now parsed; the existing branches are unchanged. [#887](https://github.com/shirenchuang/agentbro/pull/887)
 
 ### Install and update
 
@@ -26,18 +26,18 @@ AgentBro v{{VERSION}} is a prerelease of the 3.9 line. It carries the changes th
 ### Notes
 
 - Not code-signed and not notarized; do not distribute this build as a stable release.
-- [Changes since v3.9.0-5](https://github.com/shirenchuang/agentbro/compare/v3.9.0-5...v{{VERSION}})
+- [Changes since v3.9.0-6](https://github.com/shirenchuang/agentbro/compare/v3.9.0-6...v{{VERSION}})
 - [Full changes since v3.8.0](https://github.com/shirenchuang/agentbro/compare/v3.8.0...v{{VERSION}})
 
 ## 中文
 
-AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-5` 之后合入的改动，全部集中在内嵌的远程（SSH）hook 脚本：远程 hook 现在会拿到注册时的事件名，远程权限拒绝会保留拒绝原因，远程权限确认会保留 tool call id —— 岛内不会再残留过期的权限卡片。
+AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-6` 之后合入的改动：远程（SSH）通知现在接受 camelCase 载荷写法，远程 Gemini 的工具调用会在岛内权限闸门停下，Hermes 会话终于能看到工具活动、用户输入与助手回复。
 
 ### 重点更新
 
-- **远程（SSH）hook 现在会拿到注册时的事件名。** 此前所有远程事件共用同一条命令且不带 `--event`，而本地 bridge 一定带；内嵌脚本的事件名归一化表还比 bridge 少 20 个别名，并且没有 `BeforeAgent` / `AfterAgent` 分支。于是 gemini、copilot、kiro 的远程事件全部落到 `status: "unknown"`，且不转发 `tool` / `tool_input` / `tool_use_id` / `prompt` / `prompt_response`，桌面端工具名退化成通用的 `Tool`、输入为空。现在每个远程事件都会带上 `--event <注册名>`，归一化表与 bridge 对齐，并补上两个 agent 生命周期分支。[#877](https://github.com/shirenchuang/agentbro/pull/877)
-- **远程（SSH）权限拒绝保留拒绝原因。** 内嵌远程 hook 脚本把 `PermissionDenied` 与 `PostToolUse` / `PostToolUseFailure` 合并成一个分支，从不转发 `denial_reason`，`tool_use_id` 的兜底也漏了 `tool_call_id`。server 取错误文案的顺序是 `tool_error ?? denial_reason ?? error`，于是远程被拒的工具仍会被标成 `error`，但**没有任何文案** —— 本地能看到「为什么被拒」，远程看不到。现在脚本会从 `reason` / `message` 转发 `denial_reason`，并接受 `tool_call_id` 作为 id 兜底。[#879](https://github.com/shirenchuang/agentbro/pull/879)
-- **远程（SSH）权限确认保留 tool call id。** 内嵌远程 hook 脚本的通用 `PermissionRequest` 分支不带任何 id，而本地 bridge 会从 4 个键里转发一个。server 用这个 id 给待处理权限定键，并在工具了结时按同一个 id 清理；拿不到 id 就只能回退到对近期 `PreToolUse` 的启发式匹配（一旦有多个同名同输入的调用就会失败），或退化成合成 id `permission:<uuid>` —— 它永远匹配不上真实 id，于是工具自行了结后岛内的权限卡片仍会残留。现在脚本转发与 bridge 相同的 4 个键，优先级也一致。[#881](https://github.com/shirenchuang/agentbro/pull/881)
+- **远程（SSH）通知接受 `notificationType`。** 内嵌远程 hook 脚本此前只读 snake_case 的 `notification_type`，而本地 bridge、Copilot 适配器与 server 都同时接受两种写法。于是 camelCase 载荷被整个丢掉：`permission_prompt` 不再被抑制、`idle_prompt` 从 `waiting_for_input` 退化成普通通知，空类型字符串还会遮蔽适配器里的真实值。现在脚本优先读 `notification_type`、回退到 `notificationType`，抑制与状态规则不变。[#883](https://github.com/shirenchuang/agentbro/pull/883)
+- **远程（SSH）Gemini 会话现在会停在权限闸门。** Gemini 的 `BeforeTool` **就是**权限闸门 —— 它不注册独立的 `PermissionRequest` 事件，并且以 6 小时超时安装（因为它要阻塞等待）—— 但内嵌远程脚本的 `PreToolUse` 分支只置 `running_tool`，既不等待也不输出任何决策，于是远程 Gemini 的工具调用完全绕过岛内审批。现在脚本为 Gemini 走独立早退路径：上报 `waiting_for_approval`、转发工具名/入参/调用 id、阻塞等待岛内响应，并按 Gemini 的格式输出决策（`allow`，或带原因的 `deny`）。其他 agent 的 `PreToolUse` 行为完全不变。[#885](https://github.com/shirenchuang/agentbro/pull/885)
+- **Hermes 会话能看到工具活动、输入与回复。** AgentBro 生成的 Hermes 插件会发出 8 个 hook 事件，但适配器只实现了 3 个，于是 `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Notification` 全部退化成 `Event: <名字>` 占位描述 —— Hermes 会话看不到工具名与入参、工具永远不会结束、失败不会标成 error，助手回复也进不了 server 填写「最近回复」的 `assistant_message` 分支。现在这 5 个事件都会被正确解析，既有分支保持不变。[#887](https://github.com/shirenchuang/agentbro/pull/887)
 
 ### 安装与更新
 
@@ -55,5 +55,5 @@ AgentBro v{{VERSION}} 是 3.9 线的一个预发布，包含 `v3.9.0-5` 之后�
 ### 说明
 
 - 未代码签名、未公证，请勿把此版本当作稳定版分发。
-- [自 v3.9.0-5 以来的改动](https://github.com/shirenchuang/agentbro/compare/v3.9.0-5...v{{VERSION}})
+- [自 v3.9.0-6 以来的改动](https://github.com/shirenchuang/agentbro/compare/v3.9.0-6...v{{VERSION}})
 - [自 v3.8.0 以来的完整改动](https://github.com/shirenchuang/agentbro/compare/v3.8.0...v{{VERSION}})
