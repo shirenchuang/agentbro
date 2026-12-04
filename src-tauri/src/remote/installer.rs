@@ -455,22 +455,54 @@ def _tool_response_error(response):
         return "Tool exited with status " + str(code)
     return "Tool result reported an error"
 
+def _forced_event():
+    argv = sys.argv[1:]
+    for index, token in enumerate(argv):
+        if token == "--event" and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith("--event="):
+            return token.split("=", 1)[1]
+    return None
+
 def _normalize_hook_event(event):
     return {{
         "session_start": "SessionStart",
+        "sessionStart": "SessionStart",
         "session_end": "SessionEnd",
+        "sessionEnd": "SessionEnd",
         "user_prompt_submit": "UserPromptSubmit",
+        "userPromptSubmit": "UserPromptSubmit",
+        "userPromptSubmitted": "UserPromptSubmit",
         "pre_tool_use": "PreToolUse",
+        "preToolUse": "PreToolUse",
+        "BeforeTool": "PreToolUse",
         "post_tool_use": "PostToolUse",
+        "postToolUse": "PostToolUse",
+        "AfterTool": "PostToolUse",
         "post_tool_use_failure": "PostToolUseFailure",
+        "postToolUseFailure": "PostToolUseFailure",
+        "errorOccurred": "PostToolUseFailure",
+        "ErrorOccurred": "PostToolUseFailure",
         "permission_request": "PermissionRequest",
+        "permissionRequest": "PermissionRequest",
+        "permission_result": "PermissionResult",
+        "permissionResult": "PermissionResult",
         "permission_denied": "PermissionDenied",
+        "permissionDenied": "PermissionDenied",
+        "notification": "Notification",
         "stop": "Stop",
+        "agentStop": "Stop",
         "stop_failure": "StopFailure",
+        "pre_compact": "PreCompact",
+        "preCompact": "PreCompact",
+        "post_compact": "PostCompact",
+        "postCompact": "PostCompact",
         "subagent_start": "SubagentStart",
         "subagentStart": "SubagentStart",
         "subagent_stop": "SubagentStop",
         "subagentStop": "SubagentStop",
+        "agentSpawn": "SessionStart",
+        "interrupt": "Interrupt",
     }}.get(event, event or "")
 
 def _detect_tty():
@@ -694,7 +726,7 @@ def main():
         return
 
     source = os.environ.get("AGENTBRO_AGENT", "claude-code")
-    hook_event = _normalize_hook_event(_stable_text(_first(data, "hook_event_name", "event", "hookType")))
+    hook_event = _normalize_hook_event(_stable_text(_forced_event()) or _stable_text(_first(data, "hook_event_name", "event", "hookType")))
     session_id = _stable_text(_first(data, "session_id", "sessionId")) or "unknown"
     cwd = _stable_text(data.get("cwd")) or ""
     tool_input = _first(data, "tool_input", "toolInput")
@@ -861,6 +893,16 @@ def main():
         last_message = _first(data, "response", "last_assistant_message", "lastAssistantMessage", "message")
         if last_message is not None:
             state["last_assistant_message"] = last_message
+    elif hook_event == "BeforeAgent":
+        state["status"] = "processing"
+        prompt = _first(data, "prompt", "message", "description")
+        if prompt is not None:
+            state["prompt"] = prompt
+    elif hook_event == "AfterAgent":
+        state["status"] = "response_received"
+        response = _first(data, "prompt_response", "summary", "last_assistant_message", "message")
+        if response is not None:
+            state["prompt_response"] = response
     elif hook_event == "SessionStart":
         state["status"] = "waiting_for_input"
     elif hook_event == "StopFailure":
@@ -2358,6 +2400,14 @@ mod tests {
 
     #[cfg(unix)]
     fn run_remote_hook_script(payload: &serde_json::Value) -> serde_json::Value {
+        run_remote_hook_script_with_event(payload, None)
+    }
+
+    #[cfg(unix)]
+    fn run_remote_hook_script_with_event(
+        payload: &serde_json::Value,
+        event: Option<&str>,
+    ) -> serde_json::Value {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
@@ -2370,8 +2420,12 @@ mod tests {
         let listener = UnixListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let mut child = std::process::Command::new("python3")
-            .arg(&script_path)
+        let mut command = std::process::Command::new("python3");
+        command.arg(&script_path);
+        if let Some(event) = event {
+            command.args(["--event", event]);
+        }
+        let mut child = command
             .env("AGENTBRO_SOCKET", &socket_path)
             .env("AGENTBRO_AGENT", "claude-code")
             .env("HOME", &dir)
@@ -2560,5 +2614,156 @@ mod tests {
         assert_eq!(bare["agent_id"], "unknown");
         assert_eq!(bare["agent_name"], "unknown");
         assert_eq!(bare["description"], "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_script_uses_the_registered_event_name() {
+        // Gemini registers `BeforeTool` and its payload carries no event name at all.
+        let before_tool = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "cwd": "/srv/app",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pnpm test"},
+                "tool_use_id": "toolu_1",
+            }),
+            Some("BeforeTool"),
+        );
+
+        assert_eq!(before_tool["event"], "PreToolUse");
+        assert_eq!(before_tool["status"], "running_tool");
+        assert_eq!(before_tool["tool"], "Bash");
+        assert_eq!(before_tool["tool_input"]["command"], "pnpm test");
+        assert_eq!(before_tool["tool_use_id"], "toolu_1");
+
+        // Copilot registers camelCase event names.
+        let post_tool = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "tool_name": "Read",
+                "tool_response": {"stdout": "ok"},
+            }),
+            Some("postToolUse"),
+        );
+
+        assert_eq!(post_tool["event"], "PostToolUse");
+        assert_eq!(post_tool["tool"], "Read");
+        assert_eq!(post_tool["tool_response"]["stdout"], "ok");
+
+        // Kiro registers `agentSpawn`, which the bridge maps to SessionStart.
+        let spawned = run_remote_hook_script_with_event(
+            &serde_json::json!({"session_id": "session-1"}),
+            Some("agentSpawn"),
+        );
+
+        assert_eq!(spawned["event"], "SessionStart");
+        assert_eq!(spawned["status"], "waiting_for_input");
+
+        // The registered event wins over a conflicting payload event name, like the bridge.
+        let forced = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": "session-1",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+            }),
+            Some("preToolUse"),
+        );
+
+        assert_eq!(forced["event"], "PreToolUse");
+        assert_eq!(forced["status"], "running_tool");
+        assert_eq!(forced["tool"], "Bash");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_script_normalizes_payload_event_names_like_the_bridge() {
+        for (payload_event, expected) in [
+            ("preToolUse", "PreToolUse"),
+            ("BeforeTool", "PreToolUse"),
+            ("postToolUse", "PostToolUse"),
+            ("AfterTool", "PostToolUse"),
+            ("errorOccurred", "PostToolUseFailure"),
+            ("agentStop", "Stop"),
+            ("agentSpawn", "SessionStart"),
+            ("sessionStart", "SessionStart"),
+            ("sessionEnd", "SessionEnd"),
+            ("userPromptSubmitted", "UserPromptSubmit"),
+            ("notification", "Notification"),
+            ("preCompact", "PreCompact"),
+        ] {
+            let state = run_remote_hook_script(&serde_json::json!({
+                "hook_event_name": payload_event,
+                "session_id": "session-1",
+                "tool_name": "Bash",
+            }));
+
+            assert_eq!(state["event"], expected, "{payload_event}");
+            assert_ne!(state["status"], "unknown", "{payload_event}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_script_forwards_agent_lifecycle_events() {
+        let before = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "prompt": "Refactor the parser",
+            }),
+            Some("BeforeAgent"),
+        );
+
+        assert_eq!(before["event"], "BeforeAgent");
+        assert_eq!(before["status"], "processing");
+        assert_eq!(before["prompt"], "Refactor the parser");
+
+        let after = run_remote_hook_script_with_event(
+            &serde_json::json!({
+                "session_id": "session-1",
+                "prompt_response": "Parser refactored",
+            }),
+            Some("AfterAgent"),
+        );
+
+        assert_eq!(after["event"], "AfterAgent");
+        assert_eq!(after["status"], "response_received");
+        assert_eq!(after["prompt_response"], "Parser refactored");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_hook_commands_carry_the_registered_event_name() {
+        let fixture = HookTestHome::new();
+        let profile = profiles::profile_for_agent("gemini").unwrap();
+        fixture.write(".agentbro/remote/hook.py", "# shared bridge");
+
+        let output = fixture.run(&hook_install_script(&host(), &profile));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.0.join(profile.configuration_path)).unwrap(),
+        )
+        .unwrap();
+        let hooks = settings["hooks"].as_object().expect("hooks object");
+        let events = profiles::effective_event_descriptors(&profile);
+        assert!(!events.is_empty(), "gemini must register events");
+
+        for event in events {
+            let command = hooks[event.name][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing command for {}", event.name));
+            assert!(
+                command.contains(&format!("--event {}", event.name)),
+                "{} command must carry its own event name: {command}",
+                event.name
+            );
+            assert!(command.contains("remote/hook.py"), "{command}");
+        }
     }
 }
