@@ -100,6 +100,24 @@ impl AgentAdapter for CursorCliAdapter {
                     .unwrap_or("Task completed")
                     .to_string(),
             }),
+            // Cursor's own hook events, forwarded by the bridge with its key
+            // names (`command`, `tool_result`, `mcp_*`, `response_content`,
+            // `thought_content`).
+            "beforeShellExecution"
+            | "afterShellExecution"
+            | "beforeMCPExecution"
+            | "afterMCPExecution"
+            | "afterAgentResponse"
+            | "afterAgentThought" => {
+                let cwd = raw.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+                match super::parse_cursor_execution_event(raw, event, &session_id, cwd) {
+                    Some(parsed) => Ok(parsed),
+                    None => Ok(AgentEvent::Processing {
+                        session_id,
+                        description: format!("Event: {}", event),
+                    }),
+                }
+            }
             _ => Ok(AgentEvent::Processing {
                 session_id,
                 description: format!("Event: {}", event),
@@ -109,5 +127,210 @@ impl AgentAdapter for CursorCliAdapter {
 
     fn hook_config_paths(&self) -> Vec<PathBuf> {
         vec![self.settings_path()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn adapter() -> CursorCliAdapter {
+        CursorCliAdapter {
+            config_root: PathBuf::from("/tmp"),
+            status: AdapterStatus::Unavailable,
+        }
+    }
+
+    /// Cursor's shell hooks arrive with the bridge's key names
+    /// (`bridge/main.rs` `beforeShellExecution` / `afterShellExecution`), so the
+    /// adapter must produce the execution events instead of `Event: <name>`.
+    #[test]
+    fn parse_event_maps_cursor_shell_execution_hooks() {
+        let start = json!({
+            "agent": "cursor-cli",
+            "event": "beforeShellExecution",
+            "session_id": "cursor-cli-1",
+            "cwd": "/work",
+            "status": "shell_starting",
+            "command": "ls -la",
+            "shell_cwd": "/work",
+        });
+        match adapter().parse_event(&start).expect("parse") {
+            AgentEvent::ShellExecutionStart {
+                session_id,
+                command,
+                cwd,
+            } => {
+                assert_eq!(session_id, "cursor-cli-1");
+                assert_eq!(command, "ls -la");
+                assert_eq!(cwd, "/work");
+            }
+            other => panic!("expected ShellExecutionStart, got {other:?}"),
+        }
+
+        let end = json!({
+            "agent": "cursor-cli",
+            "event": "afterShellExecution",
+            "session_id": "cursor-cli-1",
+            "cwd": "/work",
+            "status": "shell_completed",
+            "command": "ls -la",
+            "stdout": "a\nb",
+            "stderr": "",
+            "exit_code": 0,
+            "duration_ms": 42,
+        });
+        match adapter().parse_event(&end).expect("parse") {
+            AgentEvent::ShellExecutionEnd {
+                command,
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(command, "ls -la");
+                assert_eq!(exit_code, Some(0));
+                assert_eq!(stdout.as_deref(), Some("a\nb"));
+                assert_eq!(stderr.as_deref(), Some(""));
+                assert_eq!(duration_ms, 42);
+            }
+            other => panic!("expected ShellExecutionEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_event_maps_cursor_mcp_execution_hooks() {
+        let start = json!({
+            "agent": "cursor-cli",
+            "event": "beforeMCPExecution",
+            "session_id": "cursor-cli-2",
+            "status": "mcp_starting",
+            "mcp_tool": "search",
+            "mcp_server": "docs",
+            "mcp_arguments": {"query": "rust"},
+        });
+        match adapter().parse_event(&start).expect("parse") {
+            AgentEvent::MCPExecutionStart {
+                session_id,
+                server_name,
+                tool_name,
+                arguments,
+            } => {
+                assert_eq!(session_id, "cursor-cli-2");
+                assert_eq!(server_name, "docs");
+                assert_eq!(tool_name, "search");
+                assert_eq!(arguments, r#"{"query":"rust"}"#);
+            }
+            other => panic!("expected MCPExecutionStart, got {other:?}"),
+        }
+
+        let end = json!({
+            "agent": "cursor-cli",
+            "event": "afterMCPExecution",
+            "session_id": "cursor-cli-2",
+            "status": "mcp_completed",
+            "mcp_tool": "search",
+            "mcp_server": "docs",
+            "mcp_result": {"hits": 2},
+            "mcp_error": "boom",
+            "duration_ms": 7,
+        });
+        match adapter().parse_event(&end).expect("parse") {
+            AgentEvent::MCPExecutionEnd {
+                server_name,
+                tool_name,
+                result,
+                error,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(server_name, "docs");
+                assert_eq!(tool_name, "search");
+                assert_eq!(result.as_deref(), Some(r#"{"hits":2}"#));
+                assert_eq!(error.as_deref(), Some("boom"));
+                assert_eq!(duration_ms, 7);
+            }
+            other => panic!("expected MCPExecutionEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_event_maps_cursor_agent_response_and_thought() {
+        let response = json!({
+            "agent": "cursor-cli",
+            "event": "afterAgentResponse",
+            "session_id": "cursor-cli-3",
+            "status": "response_received",
+            "response_content": "done",
+            "content_type": "markdown",
+        });
+        match adapter().parse_event(&response).expect("parse") {
+            AgentEvent::AgentResponse {
+                session_id,
+                content,
+                content_type,
+            } => {
+                assert_eq!(session_id, "cursor-cli-3");
+                assert_eq!(content, "done");
+                assert_eq!(content_type, "markdown");
+            }
+            other => panic!("expected AgentResponse, got {other:?}"),
+        }
+
+        let thought = json!({
+            "agent": "cursor-cli",
+            "event": "afterAgentThought",
+            "session_id": "cursor-cli-3",
+            "status": "thought_processed",
+            "thought_content": "thinking",
+        });
+        match adapter().parse_event(&thought).expect("parse") {
+            AgentEvent::AgentThought {
+                session_id,
+                thought,
+            } => {
+                assert_eq!(session_id, "cursor-cli-3");
+                assert_eq!(thought, "thinking");
+            }
+            other => panic!("expected AgentThought, got {other:?}"),
+        }
+    }
+
+    /// The existing session / stop branches must keep working.
+    #[test]
+    fn parse_event_keeps_session_and_stop_branches() {
+        let start = json!({
+            "agent": "cursor-cli",
+            "event": "SessionStart",
+            "session_id": "cursor-cli-4",
+            "cwd": "/work/project",
+        });
+        assert!(matches!(
+            adapter().parse_event(&start).expect("parse"),
+            AgentEvent::SessionStart { session_id, .. } if session_id == "cursor-cli-4"
+        ));
+
+        let end = json!({
+            "agent": "cursor-cli",
+            "event": "session_end",
+            "session_id": "cursor-cli-4",
+        });
+        assert!(matches!(
+            adapter().parse_event(&end).expect("parse"),
+            AgentEvent::SessionEnd { session_id } if session_id == "cursor-cli-4"
+        ));
+
+        let stop = json!({
+            "agent": "cursor-cli",
+            "event": "Stop",
+            "session_id": "cursor-cli-4",
+            "summary": "all done",
+        });
+        assert!(matches!(
+            adapter().parse_event(&stop).expect("parse"),
+            AgentEvent::AssistantResponseComplete { text, .. } if text == "all done"
+        ));
     }
 }
