@@ -859,7 +859,7 @@ def main():
         _permission_output_from_response(_send_and_maybe_receive(state, True), data, tool_input)
         return
     elif hook_event == "Notification":
-        notification_type = _stable_text(data.get("notification_type")) or ""
+        notification_type = _stable_text(_first(data, "notification_type", "notificationType")) or ""
         if notification_type == "permission_prompt":
             return
         state["status"] = "waiting_for_input" if notification_type == "idle_prompt" else "notification"
@@ -2498,6 +2498,55 @@ mod tests {
         serde_json::from_str(line.trim()).expect("remote hook state is JSON")
     }
 
+    /// Runs the real remote hook script and asserts it never connects to the socket, i.e. it
+    /// suppressed the event entirely (`Notification` with `permission_prompt`).
+    #[cfg(unix)]
+    fn run_remote_hook_script_expecting_no_state(payload: &serde_json::Value) {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("abr-{}", &id[..8]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("hook.py");
+        std::fs::write(&script_path, RemoteInstaller::hook_script_content(&host())).unwrap();
+        let socket_path = dir.join("h.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut child = std::process::Command::new("python3")
+            .arg(&script_path)
+            .env("AGENTBRO_SOCKET", &socket_path)
+            .env("AGENTBRO_AGENT", "claude-code")
+            .env("HOME", &dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+
+        let output = child.wait_with_output().unwrap();
+        // The script has exited, so any connection it made is already queued in the backlog.
+        let connected = matches!(listener.accept(), Ok(_));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !connected,
+            "the hook must not send any state for this payload"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn remote_post_tool_use_forwards_the_tool_response_and_reports_failures() {
@@ -2960,5 +3009,75 @@ mod tests {
 
         assert_eq!(plan["event"], "PlanApproval");
         assert!(plan.get("tool_use_id").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_notification_accepts_the_camel_case_notification_type() {
+        let idle = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "session-1",
+            "cwd": "/srv/app",
+            "notificationType": "idle_prompt",
+            "message": "Waiting for you",
+        }));
+
+        assert_eq!(idle["event"], "Notification");
+        assert_eq!(idle["status"], "waiting_for_input");
+        assert_eq!(idle["notification_type"], "idle_prompt");
+        assert_eq!(idle["message"], "Waiting for you");
+
+        let assistant = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "session-1",
+            "notificationType": "assistant_message",
+            "message": "Done",
+        }));
+
+        assert_eq!(assistant["status"], "notification");
+        assert_eq!(assistant["notification_type"], "assistant_message");
+
+        // snake_case still wins over camelCase, like the bridge.
+        let both = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "session-1",
+            "notification_type": "idle_prompt",
+            "notificationType": "assistant_message",
+        }));
+
+        assert_eq!(both["status"], "waiting_for_input");
+        assert_eq!(both["notification_type"], "idle_prompt");
+
+        // The snake_case spelling keeps working.
+        let snake = run_remote_hook_script(&serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "session-1",
+            "notification_type": "idle_prompt",
+        }));
+
+        assert_eq!(snake["status"], "waiting_for_input");
+        assert_eq!(snake["notification_type"], "idle_prompt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_notification_suppresses_the_camel_case_permission_prompt() {
+        // The bridge returns early for `permission_prompt`: the approval already goes through
+        // the `PermissionRequest` hook.
+        run_remote_hook_script_expecting_no_state(&serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "session-1",
+            "cwd": "/srv/app",
+            "notificationType": "permission_prompt",
+            "message": "Approve this",
+        }));
+
+        // ... and the snake_case spelling stays suppressed too.
+        run_remote_hook_script_expecting_no_state(&serde_json::json!({
+            "hook_event_name": "Notification",
+            "session_id": "session-1",
+            "notification_type": "permission_prompt",
+            "message": "Approve this",
+        }));
     }
 }
