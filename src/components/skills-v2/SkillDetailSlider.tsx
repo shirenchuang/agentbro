@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { skillApiV2 } from '../../services/skillApiV2'
 import type { CopyTargetDiffPreview, SkillDetail, SkillSummary, FileTreeNode, SkillSourceUpdateCheck } from '../../services/skillApiV2'
 import { useSkillStoreV2 } from '../../stores/skillStoreV2'
-import { useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
+import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
 import { SlideOver } from './SlideOver'
 import { AgentIconBadge } from './AgentIconBadge'
 import { skillModeLabel, skillSourceTypeLabel, targetClaimLabel } from './skillLabels'
@@ -447,7 +447,7 @@ export function SkillDetailSlider({
               onConfirmBatchDelete={() => setBatchDeleteTargetIds(selectedBatchDeleteTargets.map((target) => target.id))}
             />
           )}
-          {tab === 'source' && <SourceTab key={detail.id} detail={detail} updateAllowed={!readOnly} onUpdated={refreshUpdatedSource} />}
+          {tab === 'source' && <SourceTab key={detail.id} detail={detail} updateAllowed={!readOnly && environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID} onUpdated={refreshUpdatedSource} />}
         </div>
       )}
     </SlideOver>
