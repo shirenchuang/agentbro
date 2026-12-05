@@ -159,9 +159,8 @@ impl AgentAdapter for CopilotAdapter {
                 } else {
                     Ok(AgentEvent::Error {
                         session_id,
-                        message: string_field(raw, &["error", "message"])
-                            .unwrap_or("Copilot reported an error")
-                            .to_string(),
+                        message: error_text(raw, &["error", "message", "tool_error"])
+                            .unwrap_or_else(|| "Copilot reported an error".to_string()),
                     })
                 }
             }
@@ -252,16 +251,8 @@ impl AgentAdapter for CopilotAdapter {
             }),
             "errorOccurred" | "ErrorOccurred" => Ok(AgentEvent::Error {
                 session_id,
-                message: raw
-                    .get("error")
-                    .and_then(|value| {
-                        value
-                            .as_str()
-                            .or_else(|| value.get("message").and_then(|message| message.as_str()))
-                    })
-                    .or_else(|| string_field(raw, &["message"]))
-                    .unwrap_or("Copilot reported an error")
-                    .to_string(),
+                message: error_text(raw, &["error", "message", "tool_error"])
+                    .unwrap_or_else(|| "Copilot reported an error".to_string()),
             }),
             _ => Ok(AgentEvent::Processing {
                 session_id,
@@ -278,6 +269,22 @@ impl AgentAdapter for CopilotAdapter {
 fn string_field<'a>(raw: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| raw.get(key).and_then(|value| value.as_str()))
+}
+
+/// Error text as the bridge and the remote script forward it. Copilot's
+/// `errorOccurred` is normalized to `PostToolUseFailure`, and that branch puts
+/// the payload's `error` / `message` / `result` into `tool_error`
+/// (`bridge/main.rs`, `remote/installer.rs`), so it has to be read as well.
+/// Values may be a string or an object carrying a `message` string; blank text
+/// is skipped so the caller can fall back.
+fn error_text(raw: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let value = raw.get(*key)?;
+        let text = value
+            .as_str()
+            .or_else(|| value.get("message").and_then(|message| message.as_str()))?;
+        (!text.trim().is_empty()).then(|| text.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -351,5 +358,92 @@ mod tests {
                     && tool_input.contains("false")
                     && status == "error"
         ));
+    }
+
+    /// The bridge and the remote script normalize Copilot's `errorOccurred` into
+    /// `PostToolUseFailure` and forward the payload's error text as `tool_error`,
+    /// so a tool-less failure must keep that text instead of degrading to the
+    /// generic fallback.
+    #[test]
+    fn parses_normalized_error_occurred_keeps_forwarded_tool_error() {
+        let event = adapter()
+            .parse_event(&serde_json::json!({
+                "agent": "copilot",
+                "session_id": "s3",
+                "cwd": "/tmp/demo",
+                "event": "PostToolUseFailure",
+                "status": "processing",
+                "tool_input": {},
+                "tool_error": "model overloaded"
+            }))
+            .expect("parse event");
+
+        assert!(matches!(
+            event,
+            AgentEvent::Error { session_id, message }
+                if session_id == "s3" && message == "model overloaded"
+        ));
+    }
+
+    #[test]
+    fn parses_normalized_error_occurred_reads_object_tool_error() {
+        let event = adapter()
+            .parse_event(&serde_json::json!({
+                "event": "PostToolUseFailure",
+                "session_id": "s4",
+                "cwd": "/tmp/demo",
+                "tool_error": { "message": "boom" }
+            }))
+            .expect("parse event");
+
+        assert!(matches!(
+            event,
+            AgentEvent::Error { message, .. } if message == "boom"
+        ));
+    }
+
+    #[test]
+    fn prefers_explicit_error_text_over_forwarded_tool_error() {
+        let event = adapter()
+            .parse_event(&serde_json::json!({
+                "event": "PostToolUseFailure",
+                "session_id": "s5",
+                "cwd": "/tmp/demo",
+                "error": "explicit failure",
+                "tool_error": "derived failure"
+            }))
+            .expect("parse event");
+
+        assert!(matches!(
+            event,
+            AgentEvent::Error { message, .. } if message == "explicit failure"
+        ));
+    }
+
+    #[test]
+    fn keeps_generic_fallback_without_any_error_text() {
+        for raw in [
+            serde_json::json!({
+                "event": "PostToolUseFailure",
+                "session_id": "s6",
+                "cwd": "/tmp/demo"
+            }),
+            serde_json::json!({
+                "event": "PostToolUseFailure",
+                "session_id": "s6",
+                "cwd": "/tmp/demo",
+                "error": "   ",
+                "tool_error": ""
+            }),
+        ] {
+            let event = adapter().parse_event(&raw).expect("parse event");
+            assert!(
+                matches!(
+                    event,
+                    AgentEvent::Error { message, .. } if message == "Copilot reported an error"
+                ),
+                "unexpected event for {raw}"
+            );
+        }
     }
 }
