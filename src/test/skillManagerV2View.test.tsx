@@ -3127,6 +3127,31 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(screen.getByText('Updated instructions.')).toBeInTheDocument()
   })
 
+  it('hides the source update controls for a Skill on an SSH runtime', async () => {
+    const sourceUri = 'https://github.com/example/skills/tree/main/release-checklist'
+    const source = {
+      sourceType: 'github', sourceUri, sourceRef: 'a'.repeat(40),
+      importedFromAgent: null, importedFromPath: null, installedVia: 'remote_git',
+      createdAt: '2026-11-19T12:00:00Z', updatedAt: '2026-11-19T12:00:00Z',
+    }
+    const detail: SkillDetail = {
+      ...makeSkill({ sourceType: 'github', sourceUri }), source,
+      centerResolvedPath: null, files: previewFiles('/center/release-checklist', ['SKILL.md']), frontmatter: {}, targets: [],
+    }
+    vi.spyOn(skillApiV2, 'getSkillDetail').mockResolvedValue(detail)
+    vi.spyOn(skillApiV2, 'overview').mockResolvedValue(makeOverview())
+    useRuntimeEnvironmentStore.setState({ selectedEnvironmentId: 'remote-host' })
+
+    const { SkillDetailSlider } = await import('../components/skills-v2/SkillDetailSlider')
+    render(<SkillDetailSlider skillId={detail.id} open onClose={() => {}} />)
+    fireEvent.click(await screen.findByRole('button', { name: '来源' }))
+
+    // The source details stay visible, only the unsupported update action is gone.
+    expect(screen.getByText(sourceUri)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '检查更新' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '私有仓库' })).not.toBeInTheDocument()
+  })
+
   it('loads the file tree for unmanaged fallback skills', async () => {
     vi.spyOn(skillApiV2, 'getSkillDetail').mockRejectedValueOnce(new Error('not in center'))
     const readFileTree = vi.spyOn(skillApiV2, 'readFileTree').mockResolvedValueOnce({

@@ -35,6 +35,20 @@ function invokeNativePath(
   return isTauriRuntime() ? invoke<void>(command, { path }, environmentId) : Promise.resolve()
 }
 
+// The remote Skill Manager script implements no source-update command, so
+// forwarding these to an SSH host would only surface its raw
+// "Unsupported remote Skill Manager command" traceback.
+function invokeSourceUpdate<T>(
+  command: 'check_skill_source_update' | 'apply_skill_source_update',
+  args: Record<string, unknown>,
+  environmentId = useRuntimeEnvironmentStore.getState().selectedEnvironmentId,
+): Promise<T> {
+  if (environmentId !== LOCAL_RUNTIME_ENVIRONMENT_ID) {
+    return Promise.reject(new Error('Skill source updates are not available on an SSH host.'))
+  }
+  return invoke<T>(command, args, environmentId)
+}
+
 // ── Skill Manager v2 DTO types ────────────────────────────────────
 
 export interface SkillManagerMetrics {
@@ -1285,10 +1299,10 @@ export const skillApiV2 = {
     isTauriRuntime() ? invoke<SkillSummary[]>('list_center_skills_v2') : Promise.resolve([]),
   getSkillDetail: (skillId: string, environmentId?: string) =>
     isTauriRuntime() ? invoke<SkillDetail>('get_skill_detail_v2', { skillId }, environmentId) : Promise.resolve(null as unknown as SkillDetail),
-  checkSkillSourceUpdate: (skillId: string, githubToken?: string) =>
-    invoke<SkillSourceUpdateCheck>('check_skill_source_update', { skillId, githubToken }),
-  applySkillSourceUpdate: (skillId: string, expected: SkillSourceUpdateCheck, githubToken?: string) =>
-    invoke<SkillDetail>('apply_skill_source_update', { skillId, expected, githubToken }),
+  checkSkillSourceUpdate: (skillId: string, githubToken?: string, environmentId?: string) =>
+    invokeSourceUpdate<SkillSourceUpdateCheck>('check_skill_source_update', { skillId, githubToken }, environmentId),
+  applySkillSourceUpdate: (skillId: string, expected: SkillSourceUpdateCheck, githubToken?: string, environmentId?: string) =>
+    invokeSourceUpdate<SkillDetail>('apply_skill_source_update', { skillId, expected, githubToken }, environmentId),
   readFileTree: (skillPath: string, environmentId?: string) =>
     isTauriRuntime()
       ? invoke<FileTreeNode>('read_skill_files', { skillPath }, environmentId)
