@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 #[repr(u8)]
 pub enum DisplayLevel {
     Dormant = 0,
@@ -192,5 +193,28 @@ impl DisplayController {
 impl Default for DisplayController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `DisplayLevel` must serialize to the lowercase variants declared by the frontend
+    /// `DisplayLevel` type in `src/types/agent.ts`.
+    #[test]
+    fn display_level_serializes_lowercase_variants() {
+        for (level, expected) in [
+            (DisplayLevel::Dormant, "dormant"),
+            (DisplayLevel::Compact, "compact"),
+            (DisplayLevel::Visible, "visible"),
+        ] {
+            let value = serde_json::to_value(level).expect("serialize DisplayLevel");
+            assert_eq!(
+                value,
+                serde_json::Value::String(expected.to_string()),
+                "DisplayLevel::{level:?} must serialize as {expected}"
+            );
+        }
     }
 }

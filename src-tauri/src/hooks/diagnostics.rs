@@ -19,6 +19,7 @@ pub enum DiagnosticSeverity {
 
 /// A single diagnostic event stored in the ring buffer
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiagnosticEvent {
     /// Monotonic sequence number (never reused within a session)
     pub seq: u64,
@@ -260,5 +261,46 @@ mod tests {
         let s0 = buf.push(DiagnosticSeverity::Info, "x", "a", None);
         let s1 = buf.push(DiagnosticSeverity::Info, "x", "b", None);
         assert!(s1 > s0);
+    }
+
+    /// `DiagnosticEvent` must serialize `timestamp_ms` as `timestampMs`, matching the
+    /// frontend `DiagnosticEvent` declaration in `src/services/tauriApi.ts`.
+    #[test]
+    fn test_diagnostic_event_serializes_camel_case_keys() {
+        let event = DiagnosticEvent {
+            seq: 7,
+            timestamp_ms: 1_700_000_000_000,
+            severity: DiagnosticSeverity::Warning,
+            component: "terminal".to_string(),
+            message: "hello".to_string(),
+            payload: Some(serde_json::json!({ "k": 1 })),
+        };
+
+        let value = serde_json::to_value(&event).expect("serialize DiagnosticEvent");
+
+        assert_eq!(
+            value["timestampMs"],
+            serde_json::json!(1_700_000_000_000u64),
+            "timestampMs must be emitted"
+        );
+        assert!(
+            value.get("timestamp_ms").is_none(),
+            "snake_case timestamp_ms must not be emitted"
+        );
+
+        // Every other key is a single word and must stay untouched.
+        for key in ["seq", "severity", "component", "message", "payload"] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert_eq!(value["severity"], serde_json::json!("warning"));
+
+        // rename_all applies to both directions, so a round trip stays consistent.
+        let back: DiagnosticEvent =
+            serde_json::from_value(value).expect("deserialize DiagnosticEvent");
+        assert_eq!(back.seq, 7);
+        assert_eq!(back.timestamp_ms, 1_700_000_000_000);
+        assert_eq!(back.severity, DiagnosticSeverity::Warning);
+        assert_eq!(back.component, "terminal");
+        assert_eq!(back.message, "hello");
     }
 }
