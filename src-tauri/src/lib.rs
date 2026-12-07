@@ -136,6 +136,15 @@ async fn notify_expand(state: tauri::State<'_, commands::AppState>) -> Result<()
 async fn set_notch_focusable(app: tauri::AppHandle, focusable: bool) -> Result<(), String> {
     let handle = app.clone();
     app.run_on_main_thread(move || {
+        #[cfg(target_os = "windows")]
+        if focusable
+            && handle
+                .get_webview_window("settings")
+                .is_some_and(|settings| settings.is_focused().unwrap_or(false))
+            && windows_first_run_pending(&handle)
+        {
+            return;
+        }
         if let Some(window) = handle.get_webview_window("notch") {
             #[cfg(target_os = "macos")]
             {
@@ -531,10 +540,11 @@ fn configured_engine_instance(
 
 fn configured_engine_adapter(
     instance: &config::EngineInstance,
-) -> agents::claude_code::ClaudeCodeAdapter {
-    agents::claude_code::ClaudeCodeAdapter::with_config_root(
+) -> Result<agents::claude_code::ClaudeCodeAdapter, String> {
+    agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
         agents::claude_code::expand_tilde(&instance.config_root),
         instance.label.clone(),
+        instance.settings_file.as_deref(),
     )
 }
 
@@ -559,7 +569,7 @@ async fn install_agent_hook(
     tool_name: String,
 ) -> Result<(), String> {
     if let Some(instance) = configured_engine_instance(&state, &tool_name) {
-        configured_engine_adapter(&instance)
+        configured_engine_adapter(&instance)?
             .install_hooks()
             .map_err(|error| error.to_string())?;
         persist_engine_enabled(&state, &instance.id, true)?;
@@ -717,7 +727,7 @@ async fn uninstall_agent_hook(
     tool_name: String,
 ) -> Result<(), String> {
     if let Some(instance) = configured_engine_instance(&state, &tool_name) {
-        configured_engine_adapter(&instance)
+        configured_engine_adapter(&instance)?
             .remove_hooks()
             .map_err(|error| error.to_string())?;
         persist_engine_enabled(&state, &instance.id, false)?;
@@ -735,7 +745,7 @@ async fn uninstall_agent_hook(
             .ok_or_else(|| format!("Unknown hook profile: {}", entry.profile_id))?;
         let base_dir = std::path::PathBuf::from(expand_tilde_target(&entry.install_directory));
         let target = agents::profiles::custom_installation_path(&profile, &base_dir);
-        if target.exists() {
+        if target.exists() || profile.id == "opencode" {
             agents::profiles::uninstall_at(&profile, &target).map_err(|e| e.to_string())?;
         }
         cfg.custom_hook_installs.remove(idx);
@@ -778,7 +788,7 @@ async fn configure_agent_hook_events(
         let profile = agents::profiles::claude_code_profile();
         agents::profiles::save_event_selection(&profile, &enabled_events)
             .map_err(|error| error.to_string())?;
-        configured_engine_adapter(&instance)
+        configured_engine_adapter(&instance)?
             .install_hooks()
             .map_err(|error| error.to_string())?;
         persist_engine_enabled(&state, &instance.id, true)?;
@@ -911,7 +921,19 @@ async fn get_all_hook_status(
     let cfg = state.config_store.get();
     for instance in &cfg.engine_instances {
         let root = agents::claude_code::expand_tilde(&instance.config_root);
-        let settings_path = root.join("settings.json");
+        let settings_path = match agents::claude_code::resolve_settings_file(
+            &root,
+            instance.settings_file.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                log::warn!(
+                    "Falling back to the default Settings file for engine {}: {error}",
+                    instance.label
+                );
+                root.join("settings.json")
+            }
+        };
         let profile = agents::profiles::claude_code_profile();
         let hook_health = agents::profiles::install_health(&profile, &settings_path);
         let installed = hook_health.is_present();
@@ -1107,7 +1129,7 @@ async fn uninstall_all_hooks(
         };
         let base_dir = std::path::PathBuf::from(expand_tilde_target(&entry.install_directory));
         let target = agents::profiles::custom_installation_path(&profile, &base_dir);
-        if target.exists() {
+        if target.exists() || profile.id == "opencode" {
             let result =
                 agents::profiles::uninstall_at(&profile, &target).map_err(|e| e.to_string());
             if let Err(e) = result {
@@ -1904,10 +1926,19 @@ async fn is_cursor_over_notch(
         let right = left + hit_width.min(window_width_logical);
         let bottom = top + hit_height.min(window_height_logical);
 
-        Ok(cursor_x_logical >= left
+        let inside = cursor_x_logical >= left
             && cursor_x_logical <= right
             && cursor_y_logical >= top
-            && cursor_y_logical <= bottom)
+            && cursor_y_logical <= bottom;
+        #[cfg(target_os = "windows")]
+        if inside {
+            return platform::windows_display::window_is_uncovered_at(
+                &window,
+                cursor_x as i32,
+                cursor_y as i32,
+            );
+        }
+        Ok(inside)
     })
 }
 
@@ -2645,6 +2676,29 @@ fn show_settings_window(app: &tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn receive_provider_link(app: &tauri::AppHandle, raw: &str) {
+    let imports = app.state::<switch::deeplink::ProviderLinkImports>();
+    if !imports.enqueue(raw) {
+        return;
+    }
+    let _ = app.emit_to("settings", "switch-provider-link-available", ());
+    if imports.request_settings() {
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Err(error) = show_settings_window_on_main_thread(&handle) {
+                log::warn!("Could not open the provider link preview: {error}");
+            }
+            handle
+                .state::<switch::deeplink::ProviderLinkImports>()
+                .settings_opened();
+        }) {
+            imports.settings_opened();
+            log::warn!("Could not schedule the provider link preview: {error}");
+        }
+    }
+}
+
 fn show_settings_window_on_main_thread(
     app: &tauri::AppHandle,
 ) -> Result<tauri::WebviewWindow, String> {
@@ -2672,7 +2726,27 @@ fn show_settings_window_on_main_thread(
     #[cfg(target_os = "macos")]
     activate_agentbro_app();
     focus_settings_window_native(&window);
+    #[cfg(target_os = "windows")]
+    set_windows_first_run_settings_topmost(app, window.is_focused().unwrap_or(false));
     Ok(window)
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_first_run_settings_topmost(app: &tauri::AppHandle, focused: bool) {
+    if let Some(settings) = app.get_webview_window("settings") {
+        let topmost = focused && windows_first_run_pending(app);
+        if let Err(error) = settings.set_always_on_top(topmost) {
+            log::warn!("Could not update first-run Settings window order: {error}");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_first_run_pending(app: &tauri::AppHandle) -> bool {
+    !app.state::<AppState>()
+        .config_store
+        .get()
+        .analytics_consent_prompt_completed
 }
 
 #[cfg(target_os = "windows")]
@@ -2717,6 +2791,10 @@ fn build_settings_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow,
 fn attach_settings_close_handler(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     let app_handle = app.clone();
     window.on_window_event(move |event| {
+        #[cfg(target_os = "windows")]
+        if let tauri::WindowEvent::Focused(focused) = event {
+            set_windows_first_run_settings_topmost(&app_handle, *focused);
+        }
         if let tauri::WindowEvent::CloseRequested { .. } = event {
             #[cfg(target_os = "macos")]
             let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -6085,19 +6163,39 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let endpoint = hook_endpoint::current();
     #[cfg(target_os = "windows")]
-    let (_startup_lock, startup_lock_error, reopen_event) = {
+    let startup_provider_link = switch::deeplink::launch_link(std::env::args_os());
+    #[cfg(target_os = "windows")]
+    let (_startup_lock, startup_lock_error, reopen_event, provider_link_pipe) = {
         let directory = data_dir::agentbro_home();
         // The primary must hold the event before it acquires the lock so an immediate reopen can queue.
         let event = platform::windows_startup::ReopenEvent::open(&directory, endpoint.tcp_port);
         match data_dir::try_windows_startup_lock(&directory, endpoint.tcp_port) {
-            Ok(Some(lock)) => (Some(lock), None, Some(event)),
+            Ok(Some(lock)) => {
+                let pipe = tauri::async_runtime::block_on(async {
+                    platform::windows_startup::ProviderLinkPipe::open(&directory, endpoint.tcp_port)
+                });
+                (Some(lock), None, Some(event), Some(pipe))
+            }
             Ok(None) => {
-                if std::env::args_os().nth(1).is_none() {
+                if let Some(link) = startup_provider_link.as_deref() {
+                    if let Err(error) = tauri::async_runtime::block_on(
+                        platform::windows_startup::ProviderLinkPipe::forward(
+                            &directory,
+                            endpoint.tcp_port,
+                            link,
+                        ),
+                    ) {
+                        log::warn!(
+                            "Could not forward a provider link to the running instance: {error}"
+                        );
+                        let _ = event.and_then(|event| event.signal());
+                    }
+                } else if std::env::args_os().nth(1).is_none() {
                     let _ = event.and_then(|event| event.signal());
                 }
                 return;
             }
-            Err(error) => (None, Some(error), None),
+            Err(error) => (None, Some(error), None, None),
         }
     };
 
@@ -6150,7 +6248,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_deep_link::init())
+        .manage(switch::deeplink::ProviderLinkImports::default())
         .setup(move |app| {
             #[cfg(target_os = "windows")]
             let hook_socket = {
@@ -6295,10 +6393,21 @@ pub fn run() {
                 for inst in &config.engine_instances {
                     if inst.enabled {
                         let root = agents::claude_code::expand_tilde(&inst.config_root);
-                        cc_adapters.push(ClaudeCodeAdapter::with_config_root(
-                            root,
+                        let adapter = match ClaudeCodeAdapter::for_engine_instance(
+                            root.clone(),
                             inst.label.clone(),
-                        ));
+                            inst.settings_file.as_deref(),
+                        ) {
+                            Ok(adapter) => adapter,
+                            Err(error) => {
+                                log::warn!(
+                                    "Falling back to the default Settings file for engine {}: {error}",
+                                    inst.label
+                                );
+                                ClaudeCodeAdapter::with_config_root(root, inst.label.clone())
+                            }
+                        };
+                        cc_adapters.push(adapter);
                     }
                 }
             }
@@ -6498,8 +6607,6 @@ pub fn run() {
 
             // Initialize diagnostic ring buffer
             let diagnostic_buffer = Arc::new(hooks::diagnostics::DiagnosticRingBuffer::new());
-            let network_monitor = Arc::new(NetworkMonitor::new());
-
             let switch_db = Arc::new(switch::db::SwitchDatabase::open().unwrap_or_else(|err| {
                 log::error!("Failed to open switch database: {err}");
                 switch::db::SwitchDatabase::open_in_memory().unwrap_or_else(|fallback_err| {
@@ -6507,6 +6614,7 @@ pub fn run() {
                     std::process::exit(1);
                 })
             }));
+            let network_monitor = Arc::new(NetworkMonitor::new(switch_db.clone()));
             let telemetry = Arc::new(TelemetryService::new());
 
             let app_state = AppState {
@@ -6596,25 +6704,37 @@ pub fn run() {
                 let _ = show_settings_window(app.handle());
             }
 
-            // Deep link handler
-            {
-                use tauri_plugin_deep_link::DeepLinkExt;
-                let handle = app.handle().clone();
-                app.deep_link().on_open_url(move |event| {
-                    for url in event.urls() {
-                        if let Some(payload) = switch::deeplink::parse_deep_link(url.as_str()) {
-                            let _ = handle.emit("switch-deep-link", &payload);
-                        }
-                    }
-                });
-            }
-
             #[cfg(target_os = "windows")]
             {
                 if !startup_setup.setup_finished() {
                     return Ok(());
                 }
                 log::info!("Startup: Windows desktop setup complete");
+                if let Some(link) = startup_provider_link.as_deref() {
+                    receive_provider_link(app.handle(), link);
+                }
+                if let Some(pipe) = provider_link_pipe {
+                    match pipe {
+                        Ok(mut pipe) => {
+                            let handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                loop {
+                                    match pipe.receive().await {
+                                        Ok(Some(link)) => receive_provider_link(&handle, &link),
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            log::warn!("Provider link listener stopped: {error}");
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            log::warn!("Could not open the provider link listener: {error}")
+                        }
+                    }
+                }
                 if let Some(event) = reopen_event {
                     if let Err(error) = event.and_then(|event| {
                         event.watch(app.handle().clone(), reopen_windows_settings)
@@ -6884,10 +7004,9 @@ pub fn run() {
             switch::commands::switch_toggle_prompt,
             switch::commands::switch_apply_prompts,
             switch::commands::switch_list_presets,
-            switch::commands::switch_get_usage_summary,
-            switch::commands::switch_get_usage_by_provider,
-            switch::commands::switch_get_usage_by_model,
-            switch::commands::switch_get_daily_cost,
+            switch::commands::switch_pending_provider_link,
+            switch::commands::switch_resolve_provider_link,
+            switch::commands::switch_get_usage_report,
             switch::commands::switch_list_model_pricing,
             switch::commands::switch_get_provider_health,
             switch::commands::switch_speed_test,
@@ -6960,9 +7079,19 @@ pub fn run() {
             skills::v2::commands::list_unmanaged_v2,
             skills::v2::commands::list_agent_skill_inventory_v2,
             skills::v2::commands::list_skill_projects_v2,
+            skills::v2::commands::discover_skill_projects_v2,
+            skills::v2::commands::get_project_activity_v2,
+            skills::v2::commands::read_project_conversation_v2,
             skills::v2::commands::add_skill_project_v2,
+            skills::v2::commands::update_skill_project_path_v2,
             skills::v2::commands::remove_skill_project_v2,
+            skills::v2::commands::set_skill_project_pinned_v2,
             skills::v2::commands::get_skill_project_detail_v2,
+            skills::v2::commands::list_project_conversations,
+            skills::v2::commands::preview_project_conversation_migration,
+            skills::v2::commands::export_project_conversation_handoff,
+            skills::v2::commands::migrate_project_conversations,
+            commands::open_migrated_codex_thread,
             skills::v2::commands::scan_skill_project_v2,
             skills::v2::commands::restore_project_skill_lock_v2,
             skills::v2::commands::verify_project_skill_lock_v2,
@@ -6986,5 +7115,12 @@ pub fn run() {
     if let Err(error) = startup.watch(platform::windows_startup::STARTUP_TIMEOUT) {
         log::warn!("Could not start the Windows startup monitor: {error}");
     }
-    app.run(|_, _| {});
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            for url in urls {
+                receive_provider_link(_app, url.as_str());
+            }
+        }
+    });
 }

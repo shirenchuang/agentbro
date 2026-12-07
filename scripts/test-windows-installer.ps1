@@ -504,13 +504,14 @@ if ($VerifyStartupFailure) {
 }
 
 if ($VerifyDrag) { $env:AGENTBRO_TRACE_ISLAND_DRAG = '1' }
-$app = Start-Process -FilePath $appPath -WorkingDirectory $installDir -PassThru `
-    -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-function Wait-AppCondition([string]$Description, [scriptblock]$Condition) {
+function Wait-AppCondition([string]$Description, [scriptblock]$Condition, [switch]$SampleStartupWindows) {
     $deadline = (Get-Date).AddSeconds(45)
     do {
         if ($app.HasExited) {
             throw "AgentBro exited with code $($app.ExitCode) while waiting for $Description"
+        }
+        if ($SampleStartupWindows -and $startupSampler) {
+            Write-StartupWindowSnapshot $Description
         }
         if (& $Condition) {
             return
@@ -520,11 +521,7 @@ function Wait-AppCondition([string]$Description, [scriptblock]$Condition) {
     throw "Timed out waiting for $Description"
 }
 
-function Write-LocalStartupStacks {
-    $pdb = Get-ChildItem -LiteralPath $SymbolsDirectory -Filter agentbro.pdb -Recurse -File |
-        Select-Object -First 1
-    if (-not $pdb) { throw 'The Windows artifact does not contain the AgentBro PDB' }
-
+function Build-LocalStartupSampler {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
         throw 'The Visual Studio toolset locator is unavailable'
@@ -543,7 +540,31 @@ function Write-LocalStartupStacks {
         Pop-Location
     }
 
-    $sampler = Join-Path $stage 'windows-startup-stacks.exe'
+    Join-Path $stage 'windows-startup-stacks.exe'
+}
+
+function Write-StartupWindowSnapshot([string]$Description) {
+    $tree = (& $startupSampler $app.Id '--windows-only' | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'The native startup window snapshot failed' }
+    if ($tree -ne $startupWindowTrace.Latest -or $Description -ne $startupWindowTrace.Stage) {
+        Write-Host "Startup window snapshot while waiting for $Description at $([DateTimeOffset]::UtcNow.ToString('O')):"
+        Write-Host $tree
+        $startupWindowTrace.Latest = $tree
+        $startupWindowTrace.Stage = $Description
+    }
+}
+
+function Test-StartupWindowTree([string]$Tree) {
+    $Tree -match '(?m)^\s*native-window top .* class=Tauri Window\r?$' -and
+        $Tree -match '(?m)^\s*native-window child .* class=Chrome_(WidgetWin_1|RenderWidgetHostHWND)\r?$'
+}
+
+function Write-LocalStartupStacks {
+    $pdb = Get-ChildItem -LiteralPath $SymbolsDirectory -Filter agentbro.pdb -Recurse -File |
+        Select-Object -First 1
+    if (-not $pdb) { throw 'The Windows artifact does not contain the AgentBro PDB' }
+
+    $sampler = if ($startupSampler) { $startupSampler } else { Build-LocalStartupSampler }
     $start = [System.Diagnostics.ProcessStartInfo]::new($sampler)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -557,6 +578,10 @@ function Write-LocalStartupStacks {
         $errors = $capture.StandardError.ReadToEndAsync()
         if (-not $capture.WaitForExit(15000)) {
             $capture.Kill()
+            if ($capture.WaitForExit(3000)) {
+                Write-Output ($output.GetAwaiter().GetResult())
+                Write-Output ($errors.GetAwaiter().GetResult())
+            }
             throw 'Local startup stack capture timed out'
         }
         $stacks = $output.GetAwaiter().GetResult()
@@ -566,6 +591,9 @@ function Write-LocalStartupStacks {
         }
         if ($stacks -notmatch '(?m)^  agentbro![^+]+\+0x') {
             throw 'Local startup stacks do not contain a resolved AgentBro frame'
+        }
+        if ($VerifyStartupStackSampler -and -not (Test-StartupWindowTree $stacks)) {
+            throw 'Startup sampler did not capture both a native AgentBro host and a WebView2 child'
         }
     } finally {
         $capture.Dispose()
@@ -718,21 +746,24 @@ function Test-InstalledIsland([string]$ProjectName, [string]$SessionId, [string]
     }
 }
 
-$hookReady = $false
+$startupSampler = if ($VerifyStartupStackSampler) {
+    if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+        throw 'The local startup stack sampler requires x64 Windows'
+    }
+    Build-LocalStartupSampler
+}
+$app = Start-Process -FilePath $appPath -WorkingDirectory $installDir -PassThru `
+    -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+$startupWindowTrace = @{ Latest = $null; Stage = $null }
 $desktopReady = $false
 try {
     Wait-AppCondition 'the installed app to listen on its Hook port' {
         Get-NetTCPConnection -LocalPort $port -State Listen -OwningProcess $app.Id -ErrorAction SilentlyContinue
-    }
-    $hookReady = $true
-    if ($VerifyStartupLock) {
-        Test-DuplicateStartup 'active-primary'
-    }
+    } -SampleStartupWindows
     if ($VerifyStartupOrder) {
         Wait-AppCondition 'the installed Windows desktop setup to finish' {
             Select-String -LiteralPath $stdoutPath -SimpleMatch 'Startup: Windows desktop setup complete' -Quiet
-        }
-        $desktopReady = $true
+        } -SampleStartupWindows
         $listener = Select-String -LiteralPath $stdoutPath -SimpleMatch "Listening on TCP: 127.0.0.1:$port" |
             Select-Object -First 1
         $notch = Select-String -LiteralPath $stdoutPath -SimpleMatch "Startup: creating Windows window 'notch'" |
@@ -743,8 +774,15 @@ try {
         Write-Output 'The Hook listener opened before the Island WebView, and desktop setup completed.'
     }
     if ($VerifyStartupStackSampler) {
+        Wait-AppCondition 'the installed Island WebView2 renderer window' {
+            Test-StartupWindowTree $startupWindowTrace.Latest
+        } -SampleStartupWindows
         Write-StartupStacks
         Write-Output 'Local stack sampler resolved AgentBro frames before the installed desktop check.'
+    }
+    $desktopReady = $true
+    if ($VerifyStartupLock) {
+        Test-DuplicateStartup 'active-primary'
     }
     Wait-AppCondition 'AgentBro to restore the Unicode session' {
         Select-String -LiteralPath $stdoutPath -SimpleMatch "session ${restoredSession}: project=$restoredProjectName" -Quiet
@@ -822,7 +860,7 @@ try {
             Get-Content -LiteralPath $diagnosticLog -Tail 30
         }
     }
-    if ($SymbolsDirectory -and (-not $hookReady -or ($VerifyStartupOrder -and -not $desktopReady)) -and -not $app.HasExited) {
+    if ($SymbolsDirectory -and -not $desktopReady -and -not $app.HasExited) {
         try {
             Write-StartupStacks
         } catch {

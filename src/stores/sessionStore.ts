@@ -7,7 +7,7 @@ import { isQuietHours } from '../utils/quietHours'
 import { isSessionPastDisplayTimeout, timestampToMs } from '../utils/sessionDisplay'
 import { sessionMatchesLegacyCwdExclusion, sessionMatchesSilenceRule } from '../utils/sessionSilence'
 import { isCodexTitleMetadata } from '../utils/codexMetadata'
-import { respondAutoApprove, respondPermission, respondPlan, respondQuestion, saveSessions as saveSessionsToBackend } from '../services/tauriApi'
+import { respondAutoApprove, respondPermission, respondPlan, respondQuestion, sendMessage, saveSessions as saveSessionsToBackend } from '../services/tauriApi'
 
 // Debounce helper
 function debounce<T extends (...args: Parameters<T>) => void>(fn: T, ms: number): T {
@@ -24,6 +24,8 @@ const saveSessionsDebounced = debounce(() => {
   saveSessionsToBackend(sessions).catch((err) => console.warn('Failed to persist sessions:', err))
 }, 1000)
 
+const muteTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
 type PermissionIdentity = Pick<PermissionRequest, 'toolUseId' | 'toolName'> & { toolInput?: unknown }
 type PermissionReply = { permission: PermissionIdentity | undefined; error?: string }
 export type QuestionIdentity = Pick<AskQuestion, 'question' | 'toolUseId' | 'multiSelect' | 'questions'> & {
@@ -32,6 +34,7 @@ export type QuestionIdentity = Pick<AskQuestion, 'question' | 'toolUseId' | 'mul
 type QuestionReply = { question: QuestionIdentity; error?: string }
 export type PlanIdentity = Pick<SessionState, 'planRequestId' | 'planTitle' | 'planContent'>
 type PlanReply = { plan: PlanIdentity; error?: string }
+type FollowUpDraft = { draft?: { text: string }; sending?: symbol; error?: string }
 type InteractionKind = 'permission' | 'question' | 'plan'
 type AcknowledgedIds = Partial<Record<InteractionKind, readonly string[]>>
 const MAX_ACKNOWLEDGED_IDS_PER_KIND = 16
@@ -42,6 +45,7 @@ interface SessionStore {
   permissionReplies: ReadonlyMap<string, PermissionReply>
   questionReplies: ReadonlyMap<string, QuestionReply>
   planReplies: ReadonlyMap<string, PlanReply>
+  followUpDrafts: ReadonlyMap<string, FollowUpDraft>
   sessionList: SessionState[]
   activeSessionId: string | null
   panelState: PanelState
@@ -107,14 +111,44 @@ function rememberAcknowledgedId(
   })
 }
 
-function hasAcknowledgedInteraction(session: SessionState, acknowledged: AcknowledgedIds | undefined): boolean {
-  if (!acknowledged) return false
-  const pendingIds = [
-    ['permission', session.pendingPermission?.toolUseId],
-    ['question', session.pendingQuestion?.toolUseId],
-    ['plan', session.planRequestId],
-  ] as const
-  return pendingIds.some(([kind, id]) => id && acknowledged[kind]?.includes(id))
+function isWaitingPhase(phase: SessionState['phase']) {
+  return phase === 'waiting_approval' || phase === 'waiting_input'
+}
+
+function reconcileWaitingPhase(session: SessionState, fallback: SessionState['phase'] = 'processing'): SessionState {
+  if (!isWaitingPhase(session.phase)) return session
+  const hasApproval = Boolean(session.pendingPermission || session.planRequestId || session.planTitle || session.planContent)
+  const hasQuestion = Boolean(session.pendingQuestion || session.permissionInHostApp)
+  if (session.phase === 'waiting_approval' ? hasApproval : hasQuestion) return session
+  const phase = hasApproval ? 'waiting_approval' : hasQuestion ? 'waiting_input' : fallback
+  return { ...session, phase, unattendedSince: isWaitingPhase(phase) ? session.unattendedSince : undefined }
+}
+
+function reconcileAcknowledgedInteractions(
+  incoming: SessionState,
+  existing: SessionState | undefined,
+  acknowledged: AcknowledgedIds | undefined,
+): SessionState {
+  if (!acknowledged) return incoming
+  const permission = incoming.pendingPermission?.toolUseId
+  const question = incoming.pendingQuestion?.toolUseId
+  const plan = incoming.planRequestId
+  const stalePermission = permission && acknowledged.permission?.includes(permission)
+  const staleQuestion = question && acknowledged.question?.includes(question)
+  const stalePlan = plan && acknowledged.plan?.includes(plan)
+  if (!stalePermission && !staleQuestion && !stalePlan) return incoming
+
+  const next = { ...incoming }
+  if (stalePermission) next.pendingPermission = existing?.pendingPermission
+  if (staleQuestion) next.pendingQuestion = existing?.pendingQuestion
+  if (stalePlan) {
+    next.planRequestId = existing?.planRequestId
+    next.planTitle = existing?.planTitle
+    next.planContent = existing?.planContent
+    next.planPermissions = existing?.planPermissions
+  }
+  const fallback = existing && !isWaitingPhase(existing.phase) ? existing.phase : 'processing'
+  return reconcileWaitingPhase(next, fallback)
 }
 
 function samePermission(first: PermissionIdentity | undefined, second: PermissionIdentity | undefined): boolean {
@@ -281,6 +315,57 @@ export async function answerDisplayedPlan(
   }
 }
 
+function updateFollowUpDraft(sessionId: string, update: (current: FollowUpDraft) => FollowUpDraft) {
+  useSessionStore.setState((state) => {
+    const current = state.followUpDrafts.get(sessionId) ?? {}
+    const next = update(current)
+    if (next === current) return state
+    const followUpDrafts = new Map(state.followUpDrafts)
+    if (next.draft || next.sending || next.error !== undefined) followUpDrafts.set(sessionId, next)
+    else followUpDrafts.delete(sessionId)
+    return { followUpDrafts }
+  })
+}
+
+export function setFollowUpDraft(sessionId: string, text: string) {
+  updateFollowUpDraft(sessionId, (current) => ({ ...current, draft: text ? { text } : undefined }))
+}
+
+export function dismissFollowUpError(sessionId: string) {
+  updateFollowUpDraft(sessionId, (current) => ({ ...current, error: undefined }))
+}
+
+export async function sendDisplayedFollowUp(sessionId: string, text: string) {
+  const state = useSessionStore.getState()
+  const session = state.sessions[sessionId]
+  const { draft, sending } = state.followUpDrafts.get(sessionId) ?? {}
+  if (state.activeSessionId !== sessionId || !session || hasPendingInteraction(session)
+    || sending || !text.trim() || draft?.text !== text) return
+
+  const request = Symbol()
+  updateFollowUpDraft(sessionId, (current) => ({ ...current, sending: request, error: undefined }))
+  try {
+    await sendMessage(sessionId, text)
+    const current = useSessionStore.getState()
+    if (current.followUpDrafts.get(sessionId)?.sending !== request) return
+    updateFollowUpDraft(sessionId, (entry) => ({ draft: entry.draft === draft ? undefined : entry.draft }))
+    const latest = current.sessions[sessionId]
+    if (latest && !hasPendingInteraction(latest)) {
+      current.updateSession({ type: 'user_message', sessionId, content: text })
+    }
+  } catch (error) {
+    updateFollowUpDraft(sessionId, (current) => current.sending === request
+      ? { ...current, sending: undefined, error: (error instanceof Error ? error.message : String(error)) }
+      : current)
+  }
+}
+
+function retainFollowUpDrafts(drafts: SessionStore['followUpDrafts'], sessions: SessionStore['sessions']) {
+  if (!drafts.size) return drafts
+  const remaining = [...drafts].filter(([id]) => Object.hasOwn(sessions, id))
+  return remaining.length === drafts.size ? drafts : new Map(remaining)
+}
+
 function hasPendingInteraction(session: SessionState): boolean {
   return Boolean(session.pendingPermission || session.pendingQuestion || session.planTitle || session.planContent)
 }
@@ -323,7 +408,7 @@ function mergeLocalUserMessages(remoteMessages: ChatMessage[], localMessages: Ch
   const latestRemoteTimestamp = remoteMessages.reduce((latest, message) => Math.max(latest, message.timestamp || 0), 0)
 
   for (const message of localMessages) {
-    if (message.role !== 'user') continue
+    if (message.role !== 'user' || !message.optimistic) continue
     const key = normalizedPromptText(message.content)
     if (!key || remoteUserKeys.has(key)) continue
     if (latestRemoteTimestamp > 0 && message.timestamp < latestRemoteTimestamp) continue
@@ -558,6 +643,14 @@ function sessionActivityAnchor(session: SessionState, now: number): number {
     ?? now
 }
 
+function isPastIdleTimeout(session: SessionState, timeoutMs: number, now: number): boolean {
+  if (timeoutMs <= 0) return false
+  if (session.phase !== 'ready' && session.phase !== 'processing' && session.phase !== 'compacting') return false
+  if (session.activeTools.some((tool) => tool.status === 'running')) return false
+  const lastActivityAt = timestampToMs(session.lastActivityAt ?? session.startedAt) ?? now
+  return now - lastActivityAt > timeoutMs
+}
+
 function didBackendActivityChange(incoming: SessionState, existing?: SessionState): boolean {
   if (!existing) return true
   const passivePhaseRefresh = (incoming.phase === 'ready' && existing.phase === 'idle')
@@ -590,6 +683,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
   permissionReplies: new Map(),
   questionReplies: new Map(),
   planReplies: new Map(),
+  followUpDrafts: new Map(),
   sessionList: [],
   activeSessionId: null,
   panelState: 'collapsed',
@@ -663,7 +757,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         case 'user_message': {
           const session = sessions[event.sessionId]
           if (session) {
-            const msg: ChatMessage = { role: 'user', content: event.content, timestamp: Date.now() }
+            const msg: ChatMessage = { role: 'user', content: event.content, timestamp: Date.now(), optimistic: true }
             sessions[event.sessionId] = {
               ...clearBlockingState(session),
               phase: 'processing',
@@ -959,7 +1053,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       }
 
       const permissionReplies = retainPermissionReplies(state.permissionReplies, sessions)
-      return { sessions, sessionList: toList(sessions), panelState, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, permissionReplies }
+      const followUpDrafts = event.type === 'session_end' ? retainFollowUpDrafts(state.followUpDrafts, sessions) : state.followUpDrafts
+      return { sessions, sessionList: toList(sessions), panelState, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, permissionReplies, followUpDrafts }
     })
     // Trigger debounced save after update
     saveSessionsDebounced()
@@ -1004,7 +1099,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         const ids = Object.keys(sessions)
         activeSessionId = ids[0] ?? null
       }
-      return { sessions, sessionList: toList(sessions), activeSessionId, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies }
+      const followUpDrafts = retainFollowUpDrafts(state.followUpDrafts, sessions)
+      return { sessions, sessionList: toList(sessions), activeSessionId, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies, followUpDrafts }
     })
     saveSessionsDebounced()
   },
@@ -1015,16 +1111,14 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
     const remoteNewPromptSessionIds = new Set<string>()
     const suppressed = options?.suppressed === true
     const now = Date.now()
+    const idleTimeoutMs = useConfigStore.getState().idleTimeoutMinutes * 60_000
 
     set((state) => {
       const sessions: Record<string, SessionState> = {}
-      for (const incoming of newSessions) {
-        const prev = prevState.sessions[incoming.id]
-        const existing = state.sessions[incoming.id]
-        if (existing && hasAcknowledgedInteraction(incoming, state.acknowledgedInteractionIds.get(incoming.id))) {
-          sessions[incoming.id] = existing
-          continue
-        }
+      for (const snapshot of newSessions) {
+        const prev = prevState.sessions[snapshot.id]
+        const existing = state.sessions[snapshot.id]
+        const incoming = reconcileAcknowledgedInteractions(snapshot, existing, state.acknowledgedInteractionIds.get(snapshot.id))
         const enteredIdle = incoming.phase === 'idle' && existing?.phase !== 'idle'
         const enteredDone = incoming.phase === 'done' && existing?.phase !== 'done'
         const lastUserMessageChanged = Boolean(incoming.lastUserMessage)
@@ -1032,9 +1126,10 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         const activityChanged = isActivityPhase(incoming.phase) || (incoming.phase === 'ready' && Boolean(existing))
           ? didBackendActivityChange(incoming, existing)
           : false
-        const basePhase = incoming.phase === 'ready' && existing?.phase === 'idle' && !activityChanged
-          ? 'idle'
-          : incoming.phase
+        const shouldShowIdle = incoming.lastActivityAt !== undefined
+          ? isPastIdleTimeout(incoming, idleTimeoutMs, now)
+          : incoming.phase === 'ready' && existing?.phase === 'idle' && !activityChanged
+        const basePhase = shouldShowIdle ? 'idle' : incoming.phase
         const hasCompactingHint = isCompactingContextText(incoming.description) || isCompactingContextText(incoming.lastToolName)
         const phase = basePhase === 'processing' && hasCompactingHint && existing?.phase !== 'compacting'
           ? 'compacting'
@@ -1233,7 +1328,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       const planReplies = state.planReplies.size
         ? new Map([...state.planReplies].filter(([id, reply]) => samePlan(reply.plan, sessions[id])))
         : state.planReplies
-      return { sessions, sessionList, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies }
+      const followUpDrafts = retainFollowUpDrafts(state.followUpDrafts, sessions)
+      return { sessions, sessionList, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies, followUpDrafts }
     })
     // Push new overlays after state update
     if (newOverlays.length > 0) {
@@ -1291,7 +1387,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       }
       const sessions = {
         ...state.sessions,
-        [sessionId]: { ...session, phase: 'processing' as const, pendingPermission: undefined, unattendedSince: undefined },
+        [sessionId]: reconcileWaitingPhase({ ...session, pendingPermission: undefined }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'permission'))
       return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
@@ -1306,13 +1402,9 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       if (!sameQuestion(session.pendingQuestion, question)) {
         return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
       }
-      let phase = session.phase
-      if (phase === 'waiting_input') {
-        phase = session.pendingPermission || session.planTitle || session.planContent ? 'waiting_approval' : 'processing'
-      }
       const sessions = {
         ...state.sessions,
-        [sessionId]: { ...session, phase, pendingQuestion: undefined, unattendedSince: phase === 'processing' ? undefined : session.unattendedSince },
+        [sessionId]: reconcileWaitingPhase({ ...session, pendingQuestion: undefined }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'question'))
       return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
@@ -1327,21 +1419,15 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       if (!samePlan(plan, session)) {
         return acknowledgedInteractionIds === state.acknowledgedInteractionIds ? state : { acknowledgedInteractionIds }
       }
-      let phase = session.phase
-      if (phase === 'waiting_approval' && !session.pendingPermission) {
-        phase = session.pendingQuestion ? 'waiting_input' : 'processing'
-      }
       const sessions = {
         ...state.sessions,
-        [sessionId]: {
+        [sessionId]: reconcileWaitingPhase({
           ...session,
-          phase,
           planRequestId: undefined,
           planTitle: undefined,
           planContent: undefined,
           planPermissions: undefined,
-          unattendedSince: phase === 'processing' ? undefined : session.unattendedSince,
-        },
+        }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'plan'))
       return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
@@ -1372,7 +1458,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
 
   applyIdleTimeout: (now = Date.now()) => {
     const idleTimeoutMinutes = useConfigStore.getState().idleTimeoutMinutes
-    const timeoutMs = idleTimeoutMinutes * 60 * 1000
+    const timeoutMs = idleTimeoutMinutes * 60_000
     let changed = false
     let shouldSave = false
 
@@ -1380,10 +1466,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
       const sessions = { ...state.sessions }
       if (idleTimeoutMinutes > 0) {
         for (const session of Object.values(state.sessions)) {
-          if (session.phase !== 'ready' && session.phase !== 'processing' && session.phase !== 'compacting') continue
-          if (session.activeTools.some((tool) => tool.status === 'running')) continue
-          const lastActivityAt = timestampToMs(session.lastActivityAt ?? session.startedAt) ?? now
-          if (now - lastActivityAt <= timeoutMs) continue
+          if (!isPastIdleTimeout(session, timeoutMs, now)) continue
           sessions[session.id] = {
             ...session,
             phase: 'idle',
@@ -1460,12 +1543,25 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
     set((state) => ({
       mutedSessions: { ...state.mutedSessions, [id]: expiry },
     }))
-    setTimeout(() => {
-      useSessionStore.getState().unmuteSession(id)
-    }, durationMs)
+    const pending = muteTimers.get(id)
+    if (pending) clearTimeout(pending)
+    muteTimers.set(
+      id,
+      setTimeout(() => {
+        muteTimers.delete(id)
+        if (useSessionStore.getState().mutedSessions[id] === expiry) {
+          useSessionStore.getState().unmuteSession(id)
+        }
+      }, durationMs),
+    )
   },
 
   unmuteSession: (id) => {
+    const pending = muteTimers.get(id)
+    if (pending) {
+      clearTimeout(pending)
+      muteTimers.delete(id)
+    }
     set((state) => {
       const mutedSessions = { ...state.mutedSessions }
       delete mutedSessions[id]

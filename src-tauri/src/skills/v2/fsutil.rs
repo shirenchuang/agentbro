@@ -140,40 +140,40 @@ fn ensure_destination_not_inside_source(src: &Path, dst: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Open a path or URL in the OS-default app. Best-effort.
+/// Open a path or URL in the OS-default app.
 pub fn open_path(target: &str) -> Result<(), String> {
-    let target = target.trim();
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("open: target path is empty".to_string());
+    }
+    let target = if is_url(trimmed) { trimmed } else { target };
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(expand_tilde(target));
-        c
-    };
+    {
+        macos_path_action(&expand_tilde(target), false)
+    }
     #[cfg(target_os = "windows")]
     {
-        return open_path_windows(target);
+        open_path_windows(target)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(expand_tilde(target));
-        c
-    };
-    #[cfg(not(target_os = "windows"))]
-    cmd.spawn().map(|_| ()).map_err(|e| format!("open: {}", e))
+    {
+        std::process::Command::new("xdg-open")
+            .arg(expand_tilde(target))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("open: {error}"))
+    }
 }
 
 /// Reveal a path in the file manager without resolving symlinks to their destination.
 pub fn reveal_path(target: &str) -> Result<(), String> {
+    if target.trim().is_empty() {
+        return Err("reveal: target path is empty".to_string());
+    }
     let target = expand_tilde(target);
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("reveal: {}", e))
+        macos_path_action(&target, true)
     }
     #[cfg(target_os = "windows")]
     {
@@ -185,12 +185,32 @@ pub fn reveal_path(target: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_path_action(path: &Path, reveal: bool) -> Result<(), String> {
+    let action = if reveal { "reveal" } else { "open" };
+    let mut command = std::process::Command::new("/usr/bin/open");
+    if reveal {
+        command.arg("-R");
+    }
+    let output = command
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|error| format!("{action} {}: {error}", path.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!("{action} {}: {}", path.display(), output.status))
+    } else {
+        Err(detail.to_owned())
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn open_path_windows(target: &str) -> Result<(), String> {
-    if target.is_empty() {
-        return Err("open: target path is empty".to_string());
-    }
-
     if is_url(target) {
         return std::process::Command::new("rundll32.exe")
             .args(["url.dll,FileProtocolHandler", target])
@@ -362,7 +382,6 @@ mod windows_shell {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn is_url(target: &str) -> bool {
     target.starts_with("http://")
         || target.starts_with("https://")
@@ -522,6 +541,18 @@ pub(crate) fn replace_skill_directory<T>(
     prepare: impl FnOnce(&Path) -> Result<(), String>,
     commit: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    replace_skill_directory_checked(destination, prepare, |_| Ok(()), |_| commit())
+}
+
+pub(crate) fn replace_skill_directory_checked<P, T>(
+    destination: &Path,
+    prepare: impl FnOnce(&Path) -> Result<P, String>,
+    check_previous: impl Fn(&Path) -> Result<(), String>,
+    commit: impl FnOnce(P) -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::data_dir::rename_path_if_absent;
+
+    check_previous(destination)?;
     let parent = destination
         .parent()
         .ok_or_else(|| format!("Skill path '{}' has no parent.", destination.display()))?;
@@ -535,14 +566,14 @@ pub(crate) fn replace_skill_directory<T>(
     let mut activated = false;
 
     let result = (|| {
-        prepare(&pending)?;
+        let prepared = prepare(&pending)?;
         if !is_skill_dir(&pending) {
             return Err(format!(
                 "Replacement Skill '{}' is missing SKILL.md.",
                 destination.display()
             ));
         }
-        match fs::rename(destination, &backup) {
+        match rename_path_if_absent(destination, &backup) {
             Ok(()) => saved_previous = true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -552,29 +583,20 @@ pub(crate) fn replace_skill_directory<T>(
                 ));
             }
         }
-        fs::rename(&pending, destination)
+        check_previous(&backup)?;
+        rename_path_if_absent(&pending, destination)
             .map_err(|error| format!("Activate Skill '{}': {error}", destination.display()))?;
         activated = true;
-        commit()
+        commit(prepared)
     })();
 
     if let Err(error) = &result {
         let restore = (|| {
             if activated {
-                fs::rename(destination, &pending)?;
+                rename_path_if_absent(destination, &pending)?;
             }
             if saved_previous {
-                match destination.symlink_metadata() {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            "The replacement path is occupied",
-                        ))
-                    }
-                }
-                fs::rename(&backup, destination)?;
+                rename_path_if_absent(&backup, destination)?;
             }
             Ok::<(), std::io::Error>(())
         })();
@@ -589,6 +611,47 @@ pub(crate) fn replace_skill_directory<T>(
         log::warn!("Could not clean up Skill replacement directory: {error}");
     }
     result
+}
+
+pub(crate) type StageSkillRemoval<'a> = dyn FnMut(&Path) -> Result<(), String> + 'a;
+
+pub(crate) fn with_staged_skill_removals<T>(
+    operation: impl FnOnce(&mut StageSkillRemoval<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::data_dir::rename_path_if_absent;
+
+    let mut staged = Vec::new();
+    let result = operation(&mut |path| {
+        let backup = path.with_file_name(format!(".agentbro-revoke-{}.tmp", uuid::Uuid::new_v4()));
+        match rename_path_if_absent(path, &backup) {
+            Ok(()) => staged.push((path.to_owned(), backup)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Stage Skill removal '{}': {error}", path.display())),
+        }
+        Ok(())
+    });
+    match result {
+        Ok(value) => {
+            for (_, backup) in staged {
+                if let Err(error) = remove_path(&backup) {
+                    log::warn!("Could not clean up Skill removal backup: {error}");
+                }
+            }
+            Ok(value)
+        }
+        Err(mut error) => {
+            for (path, backup) in staged.into_iter().rev() {
+                if let Err(restore_error) = rename_path_if_absent(&backup, &path) {
+                    error.push_str(&format!(
+                        " Restoration of '{}' failed: {restore_error}. Skill recovery files are at '{}'.",
+                        path.display(),
+                        backup.display()
+                    ));
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Recursive copy of a directory, skipping ignored entries. Used for `copy`

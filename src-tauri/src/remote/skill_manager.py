@@ -11,6 +11,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -74,9 +75,13 @@ STATE_MUTATING_COMMANDS = {
     "execute_remove_skill_pack_from_agent",
     "execute_remove_skill_from_pack",
     "add_skill_project_v2",
+    "update_skill_project_path_v2",
     "remove_skill_project_v2",
+    "set_skill_project_pinned_v2",
     "get_skill_project_detail_v2",
     "scan_skill_project_v2",
+    "install_center_skills_to_project_v2",
+    "install_skill_pack_to_project_v2",
     "execute_move_direct_skill_to_pack",
     "write_agent_config_file_v2",
     "set_plugin_enabled_v2",
@@ -418,7 +423,7 @@ def project_root_path(value):
     if resolved == pathlib.Path("/"):
         raise ValueError("The remote filesystem root cannot be added as a project")
     if not resolved.is_dir():
-        raise FileNotFoundError(str(resolved))
+        raise FileNotFoundError(f"Project directory does not exist or is not a directory: {resolved}")
     return resolved
 
 
@@ -776,8 +781,16 @@ def pack_git_source_from_record(record):
     return source if valid_pack_git_source(source) else None
 
 
+def pack_destination_names(names):
+    by_case = {}
+    for name in sorted(names):
+        by_case.setdefault(name.lower(), name)
+    return by_case
+
+
 def skill_pack_fingerprints(skill_ids, include_sources=False):
     paths = {path.name: path for path in center_path().iterdir()}
+    by_case = pack_destination_names(paths)
     items = []
     sources = {}
     for skill_id in skill_ids:
@@ -789,7 +802,11 @@ def skill_pack_fingerprints(skill_ids, include_sources=False):
             (path / "SKILL.md").lstat()
             entry["fingerprint"] = pack_content_fingerprint(path)
         except (FileNotFoundError, NotADirectoryError):
-            entry["missing"] = True
+            occupied = by_case.get(skill_id.lower())
+            if occupied is None:
+                entry["missing"] = True
+            else:
+                entry["occupiedBy"] = occupied
         except (OSError, RuntimeError, ValueError):
             pass
         if (include_sources and entry["fingerprint"]
@@ -875,6 +892,18 @@ def validate_reviewable_skill_pack(manifest):
         raise ValueError("Suggested Agent IDs must be unique lowercase identifiers")
 
 
+def ensure_pack_restore_destination(destination):
+    name = destination.name
+    names = {path.name for path in destination.parent.iterdir()}
+    if name in names:
+        raise ValueError("The Skill already exists in the selected library")
+    occupied = pack_destination_names(names).get(name.lower())
+    if occupied is not None:
+        raise ValueError(f"The destination for '{name}' is occupied by '{occupied}'.")
+    if path_present(destination):
+        raise ValueError("The Skill already exists in the selected library")
+
+
 def restore_pack_skill(manifest, skill_id):
     validate_reviewable_skill_pack(manifest)
     source = manifest.get("skillSources", {}).get(skill_id)
@@ -882,8 +911,7 @@ def restore_pack_skill(manifest, skill_id):
         raise ValueError("The Skill has no pinned GitHub source")
     center = center_path().resolve()
     destination = center / skill_id
-    if path_present(destination):
-        raise ValueError("The Skill already exists in the selected library")
+    ensure_pack_restore_destination(destination)
     commit = source["commit"]
     repository = "https://github.com/" + source["repository"] + ".git"
     checkout, temporary = checked_pack_checkout(source["repository"], commit)
@@ -892,6 +920,7 @@ def restore_pack_skill(manifest, skill_id):
         with tempfile.TemporaryDirectory(prefix=".agentbro-skill-import-", dir=str(center)) as staging:
             staged = pathlib.Path(staging) / "skill"
             stage_verified_pack_skill(checkout, source, staged, expected)
+            ensure_pack_restore_destination(destination)
             try:
                 destination.mkdir()
             except FileExistsError:
@@ -930,6 +959,8 @@ def import_reviewed_skill_pack(manifest, reviewed, accept_local_copies):
         raise ValueError("The selected library changed since review. Recheck the Skill Pack.")
     for item in current:
         skill_id = item["skillId"]
+        if item.get("occupiedBy"):
+            raise ValueError(f"The destination for '{skill_id}' is occupied by '{item['occupiedBy']}'.")
         if item["missing"]:
             raise ValueError(f"Skill '{skill_id}' is missing from the center library.")
         if not item["fingerprint"]:
@@ -1012,9 +1043,28 @@ def independent_center_skill_hash(path):
         return None
 
 
+def publish_new_skill(staged, destination):
+    if staged.is_symlink():
+        destination.symlink_to(readlink(staged), target_is_directory=True)
+        return
+    # Reserve the name exclusively so an empty directory created after preview
+    # also blocks publication.
+    destination.mkdir()
+    reservation = destination.lstat()
+    try:
+        os.replace(staged, destination)
+    except OSError:
+        try:
+            if os.path.samestat(destination.lstat(), reservation):
+                destination.rmdir()
+        except OSError:
+            pass
+        raise
+
+
 def atomic_replace_skill_directory(
     source, destination, after_replace=None, preserve_symlinks=False, link=False,
-    before_replace=None,
+    before_replace=None, create_only=False, allow_retained_backup=False,
 ):
     source = pathlib.Path(source)
     destination = pathlib.Path(destination)
@@ -1027,6 +1077,9 @@ def atomic_replace_skill_directory(
         raise ValueError("Center Skill overlaps the Agent copy")
     if preserve_symlinks and not destination.is_symlink() and paths_overlap(source, destination):
         raise ValueError("Source Skill overlaps its destination")
+    had_destination = path_present(destination)
+    if create_only and had_destination:
+        raise FileExistsError(f"Skill path '{destination}' already exists. Preview distribution again.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     recovery_root = pathlib.Path(tempfile.mkdtemp(
         prefix=".shared-skill-replace-",
@@ -1036,7 +1089,6 @@ def atomic_replace_skill_directory(
     backup = recovery_root / "backup"
     failed_replacement = recovery_root / "failed-replacement"
     keep_recovery = False
-    had_destination = path_present(destination)
     try:
         if link:
             staged.symlink_to(source, target_is_directory=True)
@@ -1053,7 +1105,10 @@ def atomic_replace_skill_directory(
             os.replace(str(destination), str(backup))
         activated = False
         try:
-            os.replace(str(staged), str(destination))
+            if create_only:
+                publish_new_skill(staged, destination)
+            else:
+                os.replace(str(staged), str(destination))
             activated = True
             if verified_skill_hash(destination, "Replaced Skill") != expected_hash:
                 raise ValueError("Replaced Skill failed final verification")
@@ -1076,7 +1131,7 @@ def atomic_replace_skill_directory(
                         rollback_errors.append("old destination could not be restored: " + str(error))
                 else:
                     rollback_errors.append("old destination backup is missing")
-            elif path_present(destination):
+            elif (activated or not create_only) and path_present(destination):
                 rollback_errors.append("new destination could not be rolled back")
             source_restored = False
             try:
@@ -1103,13 +1158,16 @@ def atomic_replace_skill_directory(
                 remove_path(backup)
             except Exception as cleanup_error:
                 keep_recovery = True
-                raise ValueError(
+                message = (
                     "Atomic Skill replacement succeeded but its old destination backup "
                     "could not be cleaned. Recovery artifacts retained at "
                     + str(recovery_root)
                     + ": "
                     + str(cleanup_error)
-                ) from cleanup_error
+                )
+                if not allow_retained_backup:
+                    raise ValueError(message) from cleanup_error
+                print(message, file=sys.stderr)
         return expected_hash
     finally:
         if recovery_root.exists() and not keep_recovery:
@@ -1248,22 +1306,13 @@ def prepare_shared_target_write(path, center_source, replace_center=False):
     return path
 
 
-def remove_shared_skill_path(path):
+def remove_shared_skill_path(path, remove=remove_path):
     path = shared_skill_mutation_path(path)
     detach_center_symlink_dependents(path)
     path = shared_skill_mutation_path(path)
     if center_symlink_dependents(path):
         raise ValueError("Dependent center Skill links still reference the shared source")
-    remove_path(path)
-
-
-def copy_or_link(source, target, mode):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if mode == "link":
-        target.symlink_to(source, target_is_directory=True)
-        return "link"
-    shutil.copytree(source, target, symlinks=True)
-    return "copy"
+    remove(path)
 
 
 def skill_target_scope(agent_id, root):
@@ -1306,7 +1355,54 @@ def filter_pack_target_claims(pack_id, keep):
         STATE["packTargetClaims"][pack_id] = remaining
     else:
         STATE["packTargetClaims"].pop(pack_id, None)
+    syncs = STATE["packs"].get(pack_id, {}).get("agentSyncs", {})
+    if syncs:
+        applied = pack_applied_scopes(pack_id)
+        for scope in set(syncs) - applied:
+            del syncs[scope]
     return remaining != claims
+
+
+def pack_claimed_member_count(pack_id, scope, member_ids):
+    if scope in STATE["packs"].get(pack_id, {}).get("appliedAgents", []):
+        return len(member_ids)
+    claims = STATE["packTargetClaims"].get(pack_id, {})
+    return sum(scope + "::" + skill_id in claims for skill_id in member_ids)
+
+
+def set_pack_agent_sync(pack, scope, status, error=None):
+    revision = pack.get("revision", 1)
+    syncs = pack.setdefault("agentSyncs", {})
+    synced_revision = revision
+    if status != "synced":
+        previous = syncs.get(scope)
+        member_ids = pack.get("skillIds", [])
+        if previous:
+            synced_revision = previous["syncedRevision"]
+        elif pack_claimed_member_count(pack["id"], scope, member_ids) < len(member_ids):
+            synced_revision = 0
+    state = {
+        "syncedRevision": synced_revision,
+        "syncStatus": status,
+        "syncError": error,
+    }
+    changed = syncs.get(scope) != state
+    syncs[scope] = state
+    return changed
+
+
+def change_pack_members(pack_id, skill_ids):
+    pack = STATE["packs"][pack_id]
+    old_members = pack.get("skillIds", [])
+    if old_members == skill_ids:
+        return False
+    for scope in pack_applied_scopes(pack_id):
+        set_pack_agent_sync(pack, scope, "pending")
+    for scope in pack.pop("appliedAgents", []):
+        add_pack_target_claims(pack_id, [scope + "::" + skill_id for skill_id in old_members])
+    pack["skillIds"] = skill_ids
+    pack["revision"] = pack.get("revision", 1) + 1
+    return True
 
 
 def pack_claims(target_id):
@@ -1521,8 +1617,9 @@ def pack_detail(pack_id, skills=None, agents=None):
         data = STATE["packs"].get(pack_id)
         if not data:
             raise ValueError("Skill Pack not found: " + pack_id)
+    member_ids = data.get("skillIds", [])
     members = []
-    for index, skill_id in enumerate(data.get("skillIds", [])):
+    for index, skill_id in enumerate(member_ids):
         skill = skills.get(skill_id)
         members.append({
             "skillId": skill_id,
@@ -1532,17 +1629,23 @@ def pack_detail(pack_id, skills=None, agents=None):
             "missing": skill is None,
         })
     applied = []
-    claimed_targets = STATE["packTargetClaims"].get(pack_id, {})
-    legacy_agents = set(data.get("appliedAgents", []))
     active_agents = {agent["targetScope"]: agent for agent in agents}
+    revision = data.get("revision", 1)
+    syncs = data.get("agentSyncs", {})
     for scope in sorted(pack_applied_scopes(pack_id)):
         agent = active_agents.get(scope)
         if not agent and scope.partition("@")[0] == "claude-code":
             continue
         agent_id = agent["id"] if agent else scope
-        member_count = len(members) if scope in legacy_agents else sum(
-            scope + "::" + item["skillId"] in claimed_targets for item in members
-        )
+        member_count = pack_claimed_member_count(pack_id, scope, member_ids)
+        synced = pack_id == "default" or member_count == len(members)
+        state = syncs.get(scope, {
+            "syncedRevision": revision if synced else 0,
+            "syncStatus": "synced" if synced else "pending",
+            "syncError": None,
+        })
+        if state["syncStatus"] == "synced" and (not synced or state["syncedRevision"] < revision):
+            state = {**state, "syncStatus": "pending"}
         applied.append({
             "packId": data["id"],
             "packName": data["name"],
@@ -1550,11 +1653,15 @@ def pack_detail(pack_id, skills=None, agents=None):
             "agentId": agent_id,
             "displayName": agent["displayName"] if agent else agent_id,
             "iconKey": agent["iconKey"] if agent else agent_id,
-            "packRevision": data.get("revision", 1),
-            "syncedRevision": data.get("revision", 1),
-            "syncStatus": "synced",
-            "syncError": None,
+            "packRevision": revision,
+            **state,
         })
+    failed = sum(item["syncStatus"] == "failed" for item in applied)
+    pending = sum(item["syncStatus"] == "pending" for item in applied)
+    if failed:
+        status = "partial" if len(applied) > failed + pending else "failed"
+    else:
+        status = "pending" if pending else "synced"
     return {
         "id": data["id"],
         "name": data["name"],
@@ -1562,10 +1669,10 @@ def pack_detail(pack_id, skills=None, agents=None):
         "tags": data.get("tags", []),
         "members": members,
         "appliedAgents": applied,
-        "revision": data.get("revision", 1),
-        "syncStatus": "synced",
-        "pendingSyncCount": 0,
-        "failedSyncCount": 0,
+        "revision": revision,
+        "syncStatus": status,
+        "pendingSyncCount": pending,
+        "failedSyncCount": failed,
         "createdAt": data.get("createdAt", now()),
         "updatedAt": data.get("updatedAt", now()),
     }
@@ -1896,8 +2003,11 @@ def execute_distribution(preview, skills, confirmed_decisions):
             )
             completed.append({**change, "action": "overwrite"})
         elif action == "create":
-            actual_mode = copy_or_link(source, target, mode)
-            completed.append({**change, "action": "create", "actualMode": actual_mode})
+            atomic_replace_skill_directory(
+                source, target, preserve_symlinks=True, link=mode == "link",
+                before_replace=verify_paths, create_only=True,
+            )
+            completed.append({**change, "action": "create", "actualMode": mode})
         else:
             completed.append(change)
     return {
@@ -2042,9 +2152,9 @@ def takeover_center_agent_skill(agent_id, unmanaged_id, skills, targets):
     return skill_id
 
 
-def remove_agent_skill_path(agent_id, target_id, path):
+def remove_agent_skill_path(agent_id, target_id, path, remove=remove_path):
     if agent_id == SHARED_SKILLS_AGENT_ID:
-        remove_shared_skill_path(path)
+        remove_shared_skill_path(path, remove)
         return
     path = pathlib.Path(path)
     if agent_id == "claude-code":
@@ -2052,7 +2162,7 @@ def remove_agent_skill_path(agent_id, target_id, path):
         if skill_target_scope(agent_id, root) + "::" + path.name != target_id:
             raise ValueError("The Claude Code Skills directory changed. Refresh Agent Skills and try again.")
         path = root / path.name
-    remove_path(path)
+    remove(path)
 
 
 def remove_unmanaged_item(item, requested_agent_id):
@@ -2061,13 +2171,58 @@ def remove_unmanaged_item(item, requested_agent_id):
     remove_agent_skill_path(requested_agent_id, item["id"], item["path"])
 
 
-def remove_target_distribution(target):
-    remove_agent_skill_path(target["agentId"], target["id"], target["targetPath"])
+def remove_target_distribution(target, remove=remove_path):
+    remove_agent_skill_path(target["agentId"], target["id"], target["targetPath"], remove)
     changed = False
     for pack_id in list(STATE["packTargetClaims"]):
         if filter_pack_target_claims(pack_id, lambda target_id: target_id != target["id"]):
             changed = True
     return changed
+
+
+@contextmanager
+def staged_skill_removals():
+    staged = []
+
+    def stage(path):
+        if not path_present(path):
+            return
+        root = pathlib.Path(tempfile.mkdtemp(prefix=".agentbro-revoke-", dir=str(path.parent)))
+        backup = root / "previous"
+        try:
+            path.rename(backup)
+        except OSError:
+            root.rmdir()
+            raise
+        staged.append((path, backup))
+
+    try:
+        yield stage
+    except Exception as error:
+        failures = []
+        for path, backup in reversed(staged):
+            try:
+                if backup.is_symlink() or backup.is_dir():
+                    publish_new_skill(backup, path)
+                else:
+                    os.link(backup, path)
+            except OSError as restore_error:
+                failures.append(f"Could not restore '{path}': {restore_error}. Recovery files are at '{backup}'.")
+                continue
+            clean_removal_backup(backup)
+        if failures:
+            raise ValueError(f"{error} {' '.join(failures)}") from error
+        raise
+    else:
+        for _, backup in staged:
+            clean_removal_backup(backup)
+
+
+def clean_removal_backup(backup):
+    try:
+        remove_path(backup.parent)
+    except OSError as error:
+        print(f"Could not clean up Skill removal backup '{backup}': {error}", file=sys.stderr)
 
 
 def adopt_preview(agent_id, unmanaged_id):
@@ -2168,7 +2323,31 @@ def execute_adopt(agent_id, unmanaged_id, option, renamed_id=None):
     if agent_id == SHARED_SKILLS_AGENT_ID:
         source = shared_skill_mutation_path(source)
     skill_id = safe_id(renamed_id if option == "rename" else preview["inferredSkillId"])
+    if skill_id in (".", ".."):
+        raise ValueError("Invalid Skill identifier")
     target = center_path() / skill_id
+
+    def record_import():
+        previous = STATE["sources"].get(skill_id)
+        STATE["sources"][skill_id] = {
+            "sourceType": "agent_import",
+            "sourceUri": None,
+            "sourceRef": None,
+            "importedFromAgent": agent_id,
+            "importedFromPath": str(source),
+            "installedVia": "remote_adopt",
+            "createdAt": now(),
+            "updatedAt": now(),
+        }
+        try:
+            save_state()
+        except Exception:
+            if previous is None:
+                STATE["sources"].pop(skill_id, None)
+            else:
+                STATE["sources"][skill_id] = previous
+            raise
+
     if agent_id == SHARED_SKILLS_AGENT_ID:
         detach_center_symlink_dependents(source)
         source = shared_skill_mutation_path(source)
@@ -2187,41 +2366,41 @@ def execute_adopt(agent_id, unmanaged_id, option, renamed_id=None):
             target,
             after_replace=lambda: remove_shared_skill_path(source),
         )
-        STATE["sources"][skill_id] = {
-            "sourceType": "agent_import",
-            "sourceUri": None,
-            "sourceRef": None,
-            "importedFromAgent": agent_id,
-            "importedFromPath": str(source),
-            "installedVia": "remote_adopt",
-            "createdAt": now(),
-            "updatedAt": now(),
-        }
-        save_state()
+        record_import()
         return skill_id
-    if target.exists() and option == "center_over_agent":
-        remove_path(source)
-        copy_or_link(target, source, STATE["settings"]["defaultDistributeMode"])
+
+    source_fingerprint = distribution_fingerprint(source)
+    target_fingerprint = distribution_fingerprint(target)
+
+    def verify_import():
+        ensure_reviewed_distribution_path(source, source_fingerprint)
+        ensure_reviewed_distribution_path(target, target_fingerprint)
+
+    if option == "center_over_agent":
+        atomic_replace_skill_directory(
+            target, source, preserve_symlinks=True,
+            link=STATE["settings"]["defaultDistributeMode"] == "link", before_replace=verify_import,
+        )
         return skill_id
-    if target.exists() and option == "overwrite_center":
-        remove_path(target)
-    elif target.exists() and option not in ("overwrite_center",):
+    target_present = path_present(target)
+    if target_present and option != "overwrite_center":
         raise ValueError("Center Skill already exists: " + skill_id)
-    shutil.copytree(source, target, symlinks=True)
-    STATE["sources"][skill_id] = {
-        "sourceType": "agent_import",
-        "sourceUri": None,
-        "sourceRef": None,
-        "importedFromAgent": agent_id,
-        "importedFromPath": str(source),
-        "installedVia": "remote_adopt",
-        "createdAt": now(),
-        "updatedAt": now(),
-    }
-    if option in ("import_link", "import_cleanup"):
-        remove_path(source)
-        copy_or_link(target, source, "link" if option == "import_link" else "copy")
-    save_state()
+
+    def finish_import():
+        if option in ("import_link", "import_cleanup"):
+            atomic_replace_skill_directory(
+                target, source, preserve_symlinks=True, link=option == "import_link",
+                before_replace=lambda: ensure_reviewed_distribution_path(source, source_fingerprint),
+                after_replace=record_import, allow_retained_backup=True,
+            )
+        else:
+            ensure_reviewed_distribution_path(source, source_fingerprint)
+            record_import()
+
+    atomic_replace_skill_directory(
+        source, target, preserve_symlinks=True, before_replace=verify_import,
+        after_replace=finish_import, create_only=not target_present, allow_retained_backup=True,
+    )
     return skill_id
 
 
@@ -2425,26 +2604,27 @@ def execute_add(input_value, decisions):
             temporary.cleanup()
 
 
-def upsert_pack(pack):
+def upsert_pack(pack, defer_sync=False):
     pack_id = "pack-" + uuid.uuid4().hex if pack["id"] == "" else safe_id(pack["id"])
     if pack_id == "default":
         raise ValueError("The default Skill Pack cannot be edited")
-    existing = STATE["packs"].get(pack_id, {})
     skill_ids = [safe_id(item) for item in pack.get("skillIds", [])]
-    filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[2] in skill_ids)
     stamp = now()
-    STATE["packs"][pack_id] = {
+    if pack_id in STATE["packs"]:
+        members_changed = change_pack_members(pack_id, skill_ids)
+    else:
+        STATE["packs"][pack_id] = {"skillIds": skill_ids, "revision": 1, "createdAt": stamp}
+        members_changed = False
+    STATE["packs"][pack_id].update({
         "id": pack_id,
         "name": str(pack.get("name") or pack_id),
         "description": str(pack.get("description") or ""),
         "tags": [str(item) for item in pack.get("tags", [])],
-        "skillIds": skill_ids,
-        "appliedAgents": existing.get("appliedAgents", []),
-        "revision": int(existing.get("revision", 0)) + 1,
-        "createdAt": existing.get("createdAt", stamp),
         "updatedAt": stamp,
-    }
+    })
     save_state()
+    if members_changed and not defer_sync and STATE["settings"]["autoSyncSkillPacks"]:
+        sync_pack_to_agents(pack_id, [])
     return pack_detail(pack_id)
 
 
@@ -2454,6 +2634,17 @@ def preview_pack_distribution(pack_id, target_agents, requested_mode, skills, ag
     return distribution_preview(skill_ids, target_agents, requested_mode, skills)
 
 
+def record_failed_pack_sync(pack_id, scopes, error):
+    if pack_id == "default":
+        return
+    pack = STATE["packs"][pack_id]
+    changed = False
+    for scope in pack_applied_scopes(pack_id).intersection(scopes):
+        changed |= set_pack_agent_sync(pack, scope, "failed", error)
+    if changed:
+        save_state()
+
+
 def apply_pack(pack_id, target_agents, requested_mode, decisions=None, reviewed=None, snapshot=None):
     skills, agents, _, _ = inventory() if snapshot is None else snapshot
     preview = preview_pack_distribution(pack_id, target_agents, requested_mode, skills, agents)
@@ -2461,15 +2652,40 @@ def apply_pack(pack_id, target_agents, requested_mode, decisions=None, reviewed=
         validate_distribution_review(reviewed, preview)
     if preview["blockers"] and not decisions:
         return preview
-    result = execute_distribution(preview, skills, decisions or [])
+    scopes = {agent["id"]: agent["targetScope"] for agent in agents}
+    selected = {agent_id: scopes[agent_id] for agent_id in preview["targetAgents"] if agent_id in scopes}
+    try:
+        result = execute_distribution(preview, skills, decisions or [])
+    except (OSError, ValueError, RuntimeError) as error:
+        record_failed_pack_sync(pack_id, selected.values(), str(error))
+        raise
     applied_targets = [
         item["targetId"]
         for item in result["changes"] if item["action"] != "skip"
     ]
-    if applied_targets:
-        add_pack_target_claims(pack_id, applied_targets)
-        if pack_id != "default":
-            STATE["packs"][pack_id]["updatedAt"] = now()
+    add_pack_target_claims(pack_id, applied_targets)
+    changed = bool(applied_targets)
+    if pack_id != "default":
+        pack = STATE["packs"][pack_id]
+        applied = pack_applied_scopes(pack_id)
+        members = set(preview["skillIds"])
+        skipped = {item["agentId"] for item in result["changes"] if item["action"] == "skip"}
+        for agent_id, scope in selected.items():
+            if scope not in applied:
+                continue
+            if agent_id in skipped:
+                changed |= set_pack_agent_sync(pack, scope, "pending")
+                continue
+            changed |= filter_pack_target_claims(
+                pack_id,
+                lambda target_id: not target_id.startswith(scope + "::")
+                or target_id.partition("::")[2] in members,
+            )
+            if scope in pack_applied_scopes(pack_id):
+                changed |= set_pack_agent_sync(pack, scope, "synced")
+        if changed:
+            pack["updatedAt"] = now()
+    if changed:
         save_state()
     return result
 
@@ -2479,6 +2695,7 @@ def sync_pack_to_agents(pack_id, target_agents):
     skills, agents, _, _ = snapshot
     detail = pack_detail(pack_id, skills, agents)
     target_agents = target_agents or [item["agentId"] for item in detail["appliedAgents"]]
+    scopes = {agent["id"]: agent["targetScope"] for agent in agents}
     mode = STATE["settings"]["defaultDistributeMode"]
     results = []
     for agent_id in dict.fromkeys(target_agents):
@@ -2490,6 +2707,8 @@ def sync_pack_to_agents(pack_id, target_agents):
                 error = f"{len(result['blockers'])} conflict(s) need review before syncing."
         except (OSError, ValueError, RuntimeError) as failure:
             error = str(failure)
+        if error and agent_id in scopes:
+            record_failed_pack_sync(pack_id, [scopes[agent_id]], error)
         results.append({
             "agentId": agent_id,
             "displayName": spec["displayName"] if spec else agent_id,
@@ -2628,102 +2847,318 @@ def project_summary(project):
         key: detail[key]
         for key in (
             "id", "name", "rootPath", "createdAt", "updatedAt", "lastScannedAt",
-            "detectedAgentCount", "skillCount", "mcpCount", "pluginCount",
+            "pinned", "detectedAgents", "detectedAgentCount", "skillCount", "mcpCount", "pluginCount",
             "instructionCount", "issueCount",
         )
     }
 
 
+PROJECT_INSTRUCTIONS = {
+    "claude-code": (".claude/CLAUDE.md", "CLAUDE.md"),
+    "codex": ("AGENTS.override.md", "AGENTS.md"),
+    "copilot": (".github/copilot-instructions.md",),
+}
+
+
+def project_resource_paths(spec):
+    agent_id = spec["id"]
+    if agent_id == "claude-code":
+        settings = (spec["config"], ".claude/settings.local.json")
+        return {
+            "skillsDirs": (spec["skills"],),
+            "configPaths": settings,
+            "mcpConfigPaths": (".mcp.json", spec["config"]),
+            "pluginConfigPaths": settings,
+        }
+    if agent_id == "codex":
+        return {
+            "skillsDirs": (".agents/skills", spec["skills"]),
+            "configPaths": (spec["config"], ".codex/hooks.json"),
+            "mcpConfigPaths": (spec["config"],),
+            "pluginConfigPaths": (spec["config"],),
+        }
+    if agent_id == "kimi":
+        return {
+            "skillsDirs": (".kimi-code/skills", spec["skills"]),
+            "configPaths": (spec["config"], ".kimi-code/agents", ".agents/agents"),
+            "mcpConfigPaths": (spec["mcp"], ".kimi-code/mcp.json"),
+            "pluginConfigPaths": (spec["plugins"],),
+        }
+    return {
+        "skillsDirs": (spec["skills"],),
+        "configPaths": (spec["config"],),
+        "mcpConfigPaths": (spec["mcp"],),
+        "pluginConfigPaths": (spec["plugins"],),
+    }
+
+
+def project_resource(root, path, directory, warn):
+    try:
+        target = path.resolve(strict=True)
+        if root not in target.parents:
+            warn("invalid_project_resource", path, "Resource points outside the project")
+            return None
+        metadata = target.stat()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError):
+        warn("unreadable_project_resource", path, "Cannot access project resource")
+        return None
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(metadata.st_mode):
+        warn("invalid_project_resource", path, "Expected a directory" if directory else "Expected a regular file")
+        return None
+    return target, metadata
+
+
+def read_project_configuration(path, toml):
+    content = path.read_bytes()
+    if toml:
+        return parse_codex_config_document(content)
+    try:
+        document = json.loads(content) if content.strip() else {}
+        if isinstance(document, dict):
+            return document
+    except ValueError:
+        pass
+    raise ValueError("Invalid project JSON configuration")
+
+
+def project_mcp_server(name, config):
+    command = config.get("command", "")
+    url = config.get("url", "")
+    args = config.get("args", [])
+    valid = (
+        isinstance(command, str) and isinstance(url, str)
+        and bool(command.strip()) != bool(url.strip())
+        and isinstance(args, list) and all(isinstance(arg, str) for arg in args)
+    )
+    if valid and url.strip():
+        try:
+            parts = urllib.parse.urlsplit(url)
+            valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+            authority = parts.netloc.rsplit("@", 1)[-1]
+            command = urllib.parse.urlunsplit((parts.scheme, authority, parts.path, "", ""))
+        except ValueError:
+            valid = False
+    return {
+        "name": name,
+        "command": command if valid else "",
+        "args": args if valid else [],
+        "valid": valid,
+        "message": "configured" if valid else "Expected a command with string arguments or an HTTP URL",
+    }
+
+
+def project_mcp_servers(document, codex, path, warn):
+    entries = document.get("mcp_servers", {})
+    if not codex:
+        entries = document.get("mcpServers", entries)
+    if not isinstance(entries, dict):
+        warn("invalid_project_config", path, "Invalid project MCP configuration")
+        return {}
+    servers = {
+        name: project_mcp_server(name, config)
+        for name, config in entries.items() if isinstance(config, dict)
+    }
+    if len(servers) != len(entries) or any(not server["valid"] for server in servers.values()):
+        warn("invalid_project_config", path, "Invalid project MCP configuration")
+    return servers
+
+
+def project_plugins(document, codex, path, warn):
+    entries = document.get("plugins" if codex else "enabledPlugins", {})
+    if not isinstance(entries, dict):
+        warn("invalid_project_config", path, "Invalid project plugin configuration")
+        return {}
+    plugins = {}
+    for plugin_id, setting in entries.items():
+        enabled = setting.get("enabled", True) if codex and isinstance(setting, dict) else setting
+        if isinstance(enabled, bool) and (not codex or isinstance(setting, dict)):
+            plugins[plugin_id] = {
+                "id": plugin_id,
+                "name": plugin_id,
+                "enabled": enabled,
+                "version": None,
+                "source": "project-config" if codex else "project-settings",
+            }
+    if len(plugins) != len(entries):
+        warn("invalid_project_config", path, "Invalid project plugin configuration")
+    return plugins
+
+
+def scan_project_skills(agent_id, root, directories):
+    skills = {}
+    center = center_path()
+    for directory in directories:
+        for path in skill_directories(root / directory):
+            if path.name in skills:
+                continue
+            meta = frontmatter(path / "SKILL.md", path.name)
+            skill_hash = hash_dir(path)
+            center_skill = center / path.name
+            status = "projectOnly"
+            if center_skill.is_dir():
+                status = "centerSynced" if skill_hash and hash_dir(center_skill) == skill_hash else "centerDiff"
+            skills[path.name] = {
+                "id": agent_id + "::" + path.name,
+                "name": meta["name"],
+                "description": meta["description"],
+                "agentId": agent_id,
+                "path": str(path),
+                "hash": skill_hash,
+                "status": status,
+                "importable": True,
+            }
+    return list(skills.values())
+
+
+def scan_project_agent(root, spec):
+    agent_id = spec["id"]
+    health = []
+
+    def warn(kind, path, message):
+        health.append({
+            "agentId": agent_id,
+            "kind": kind,
+            "message": f"{spec['displayName']} · {message} ({path})",
+            "severity": "warning",
+        })
+
+    paths = project_resource_paths(spec)
+    directories = set(paths["skillsDirs"]) | {spec["plugins"], ".kimi-code/agents", ".agents/agents"}
+    instruction_paths = PROJECT_INSTRUCTIONS.get(agent_id, ())
+    candidates = [relative for entries in paths.values() for relative in entries]
+    candidates.extend(instruction_paths)
+    resources = {}
+    for relative in dict.fromkeys(candidates):
+        existing = project_resource(root, root / relative, relative in directories, warn)
+        if existing is not None:
+            resources[relative] = existing
+    paths = {role: [relative for relative in entries if relative in resources] for role, entries in paths.items()}
+    instructions = [{
+        "agentId": agent_id,
+        "path": str(root / relative),
+        "exists": True,
+        "bytes": resources[relative][1].st_size,
+    } for relative in instruction_paths if relative in resources]
+    if not resources and not health:
+        return None, instructions
+
+    mcp_paths = paths["mcpConfigPaths"]
+    plugin_paths = paths["pluginConfigPaths"] if agent_id in ("codex", "claude-code") else ()
+    servers, plugins = {}, {}
+    for relative in dict.fromkeys([*mcp_paths, *plugin_paths]):
+        path = root / relative
+        try:
+            document = read_project_configuration(resources[relative][0], path.suffix == ".toml")
+        except OSError:
+            warn("unreadable_project_resource", path, "Cannot read project configuration")
+            continue
+        except ValueError as error:
+            warn("invalid_project_config", path, str(error))
+            continue
+        if relative in mcp_paths:
+            servers.update(project_mcp_servers(document, agent_id == "codex", path, warn))
+        if relative in plugin_paths:
+            plugins.update(project_plugins(document, agent_id == "codex", path, warn))
+
+    return {
+        "agentId": agent_id,
+        "displayName": spec["displayName"],
+        "iconKey": spec["iconKey"],
+        **{role: [str(root / relative) for relative in entries] for role, entries in paths.items()},
+        "skills": scan_project_skills(agent_id, root, paths["skillsDirs"]),
+        "mcpServers": [servers[name] for name in sorted(servers, key=str.lower)],
+        "plugins": [plugins[plugin_id] for plugin_id in sorted(plugins, key=str.lower)],
+        "health": health,
+    }, instructions
+
+
 def scan_project_data(project):
-    root = project_root_path(project["rootPath"])
     agents = []
     instructions = []
     health = []
-    skill_count = 0
-    for spec in AGENTS:
-        skill_roots = [
-            root / ".agents" / "skills",
-            root / spec["skills"],
-        ]
-        skill_items = []
-        seen = set()
-        for skills_root in skill_roots:
-            for path in skill_directories(skills_root):
-                if path.name in seen:
-                    continue
-                seen.add(path.name)
-                meta = frontmatter(path / "SKILL.md", path.name)
-                center_skill = center_path() / path.name
-                status = "projectOnly"
-                if center_skill.is_dir():
-                    status = "centerSynced" if hash_dir(center_skill) == hash_dir(path) else "centerDiff"
-                skill_items.append({
-                    "id": spec["id"] + "::" + path.name,
-                    "name": meta["name"],
-                    "description": meta["description"],
-                    "agentId": spec["id"],
-                    "path": str(path),
-                    "hash": hash_dir(path),
-                    "status": status,
-                    "importable": True,
-                })
-        config_path = root / spec["config"]
-        mcp_path = root / spec["mcp"]
-        plugin_path = root / spec["plugins"]
-        instruction_candidates = [
-            root / "AGENTS.md",
-            root / "CLAUDE.md",
-            root / ".github" / "copilot-instructions.md",
-        ]
-        existing_instructions = []
-        for item in instruction_candidates:
-            if item.is_file():
-                existing_instructions.append(item)
-                instructions.append({
-                    "agentId": spec["id"],
-                    "path": str(item),
-                    "exists": True,
-                    "bytes": item.stat().st_size,
-                })
-        if skill_items or config_path.exists() or mcp_path.exists() or plugin_path.exists():
-            agents.append({
-                "agentId": spec["id"],
-                "displayName": spec["displayName"],
-                "iconKey": spec["iconKey"],
-                "skillsDirs": [str(item) for item in skill_roots],
-                "configPaths": [str(config_path)],
-                "mcpConfigPaths": [str(mcp_path)],
-                "pluginConfigPaths": [str(plugin_path)],
-                "skills": skill_items,
-                "mcpServers": [],
-                "plugins": [],
-                "health": [],
-            })
-            skill_count += len(skill_items)
+    try:
+        root = project_root_path(project["rootPath"])
+        if str(root) != project["rootPath"]:
+            raise ValueError("The registered project path now points to a different location")
+    except (OSError, ValueError, RuntimeError) as error:
+        health.append({
+            "agentId": None,
+            "kind": "project_missing",
+            "severity": "error",
+            "message": f"Project directory is unavailable: {error}",
+        })
+    for spec in AGENTS if not health else []:
+        agent, agent_instructions = scan_project_agent(root, spec)
+        instructions.extend(agent_instructions)
+        if agent is not None:
+            agents.append(agent)
     stamp = now()
     return {
         "id": project["id"],
         "name": project["name"],
-        "rootPath": str(root),
+        "rootPath": project["rootPath"],
         "createdAt": project.get("createdAt", stamp),
-        "updatedAt": stamp,
-        "lastScannedAt": stamp,
+        "updatedAt": project.get("updatedAt", stamp),
+        "lastScannedAt": project.get("lastScannedAt"),
+        "pinned": project.get("pinned", False),
+        "detectedAgents": {agent["agentId"]: agent["displayName"] for agent in agents},
         "detectedAgentCount": len(agents),
-        "skillCount": skill_count,
-        "mcpCount": 0,
-        "pluginCount": 0,
+        "skillCount": sum(len(agent["skills"]) for agent in agents),
+        "mcpCount": sum(len(agent["mcpServers"]) for agent in agents),
+        "pluginCount": sum(len(agent["plugins"]) for agent in agents),
         "instructionCount": len(instructions),
-        "issueCount": len(health),
+        "issueCount": len(health) + sum(len(agent["health"]) for agent in agents),
         "agents": agents,
         "instructions": instructions,
         "health": health,
     }
 
 
-def install_to_project(project_id, agent_id, skill_ids, mode):
+def record_project_scan(project):
+    detail = scan_project_data(project)
+    if not any(issue["kind"] == "project_missing" for issue in detail["health"]):
+        save_project_scan(project, detail)
+    return detail
+
+
+def save_project_scan(project, detail):
+    stamp = now()
+    for field in ("updatedAt", "lastScannedAt"):
+        detail[field] = project[field] = stamp
+    STATE["projects"][project["id"]] = project
+    save_state()
+
+
+def project_at_path(root):
+    return next((project for project in STATE["projects"].values() if project["rootPath"] == str(root)), None)
+
+
+def update_project_path(project_id, expected_root_path, root_path):
+    project = STATE["projects"].get(project_id)
+    if not project or project["rootPath"] != expected_root_path:
+        raise ValueError("The project path changed. Reload the project before editing its path.")
+    root = project_root_path(root_path)
+    if str(root) == expected_root_path:
+        return scan_project_data(project)
+    if project_at_path(root):
+        raise ValueError(f"The directory is already registered as another project: {root}")
+    updated = {**project, "name": root.name, "rootPath": str(root)}
+    detail = scan_project_data(updated)
+    if any(issue["kind"] == "project_missing" for issue in detail["health"]):
+        raise ValueError(detail["health"][0]["message"])
+    save_project_scan(updated, detail)
+    return detail
+
+
+def install_to_project(project_id, expected_root_path, agent_id, skill_ids, mode):
     project = STATE["projects"].get(project_id)
     if not project:
         raise ValueError("Project not found: " + project_id)
+    if project["rootPath"] != expected_root_path:
+        raise ValueError("The project path changed. Reload the project before installing skills.")
     registered_root = pathlib.Path(project["rootPath"])
     root = project_root_path(registered_root)
     if root != registered_root:
@@ -2736,14 +3171,28 @@ def install_to_project(project_id, agent_id, skill_ids, mode):
         raise ValueError("The Skill directory is outside the registered project")
     for skill_id in skill_ids:
         skill_id = safe_id(skill_id)
+        if skill_id in (".", ".."):
+            raise ValueError("Invalid Skill identifier")
         source = center_path() / skill_id
         if not source.is_dir():
             raise ValueError("Skill not found: " + skill_id)
         target = target_root / skill_id
-        if target.exists() or target.is_symlink():
-            remove_path(target)
-        copy_or_link(source, target, mode)
-    return scan_project_data(project)
+        link = mode == "link"
+        if link and target.is_symlink() and target.resolve() == source.resolve():
+            continue
+        create_only = not path_present(target)
+        fingerprint = distribution_fingerprint(target)
+
+        def verify_target():
+            if project_root_path(registered_root) != root or target_root.resolve() != target_root:
+                raise ValueError("The project Skills directory changed. Reload the project before installing Skills.")
+            ensure_reviewed_distribution_path(target, fingerprint)
+
+        atomic_replace_skill_directory(
+            source, target, preserve_symlinks=True, link=link,
+            before_replace=verify_target, create_only=create_only,
+        )
+    return record_project_scan(project)
 
 
 def run_repository_git(root, *args, deadline=None):
@@ -2986,20 +3435,23 @@ def toml_config_parser():
     return parser
 
 
-def parse_codex_mcp_config(content):
+def parse_codex_config_document(content):
     if not content.strip():
         return {}
     parser = toml_config_parser()
     if parser is None:
         raise ValueError("Reading remote Codex MCP TOML requires Python 3.11+ or an installed tomli parser.")
 
-    message = "Fix the remote Codex MCP TOML configuration before inspecting its servers."
     try:
-        servers = parser.loads(content.decode("utf-8")).get("mcp_servers", {})
+        return parser.loads(content.decode("utf-8"))
     except ValueError:
-        raise ValueError(message) from None
+        raise ValueError("Fix the remote Codex MCP TOML configuration before inspecting its servers.") from None
+
+
+def parse_codex_mcp_config(content):
+    servers = parse_codex_config_document(content).get("mcp_servers", {})
     if not isinstance(servers, dict) or any(not isinstance(server, dict) for server in servers.values()):
-        raise ValueError(message)
+        raise ValueError("Fix the remote Codex MCP TOML configuration before inspecting its servers.")
     return servers
 
 
@@ -4248,6 +4700,37 @@ def global_npm_installation(binary, package):
     return None
 
 
+def agent_skill_cleanup_directories(agent_id):
+    path = shared_skills_path() if agent_id == SHARED_SKILLS_AGENT_ID else agent_skills_path(agent_id)
+    try:
+        resolved = path.resolve(strict=True) if path.is_dir() else None
+    except (OSError, RuntimeError):
+        resolved = None
+    return [{"path": str(path), "resolvedPath": str(resolved) if resolved else None}]
+
+
+SKILL_CLEANUP_DIRECTORY_CHANGED = "SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED"
+
+
+def verify_agent_skill_cleanup(review):
+    agent_id = review["agentId"]
+    current = agent_skill_cleanup_directories(agent_id)
+    if current != review["directories"]:
+        raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
+    ids = [SHARED_SKILLS_AGENT_ID] + [spec["id"] for spec in management_agent_specs()]
+    for other_id in ids:
+        if other_id == agent_id:
+            continue
+        for root in current:
+            for other in agent_skill_cleanup_directories(other_id):
+                if root["resolvedPath"] and other["resolvedPath"]:
+                    shared = root["resolvedPath"] == other["resolvedPath"]
+                else:
+                    shared = root["path"] == other["path"]
+                if shared:
+                    raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
+
+
 def agent_programs():
     result = []
     for spec in AGENTS:
@@ -4306,6 +4789,7 @@ def agent_programs():
             ),
             "hooksInstalled": hooks_installed,
             "skillsDir": str(agent_skills_path(spec["id"])),
+            "skillDirectories": agent_skill_cleanup_directories(spec["id"]),
             "isCustom": False,
         })
     for agent_id, record in STATE["customAgents"].items():
@@ -4315,6 +4799,7 @@ def agent_programs():
                        if key not in ("category", "settingsFile", "mcpConfig", "pluginDir")}
             program["configDir"] = str(spec["configDir"])
             program["skillsDir"] = str(spec["skills"])
+            program["skillDirectories"] = agent_skill_cleanup_directories(agent_id)
             program["status"] = "installed" if agent_installed(spec) else "notInstalled"
             result.append(program)
     return result
@@ -4635,6 +5120,11 @@ def dispatch():
             item["id"]: item
             for item in inventory()[2]
         }
+        review = args.get("cleanupReview")
+        if review is not None:
+            if review["agentId"] != requested_agent_id:
+                raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
+            verify_agent_skill_cleanup(review)
         failures = []
         deleted = 0
         for unmanaged_id in ids:
@@ -4710,6 +5200,12 @@ def dispatch():
             else args.get("targetIds", [])
         )
         _, _, _, targets = inventory()
+        review = args.get("cleanupReview")
+        if review is not None:
+            verify_agent_skill_cleanup(review)
+            if any(targets[target_id]["agentId"] != review["agentId"]
+                   for target_id in ids if target_id in targets):
+                raise ValueError(SKILL_CLEANUP_DIRECTORY_CHANGED)
         failures = []
         deleted = 0
         claims_changed = False
@@ -4741,7 +5237,7 @@ def dispatch():
     if command == "execute_import_skill_pack_manifest":
         return import_reviewed_skill_pack(args["manifest"], args["reviewed"], args["acceptLocalCopies"])
     if command == "execute_upsert_skill_pack":
-        return upsert_pack(args["pack"])
+        return upsert_pack(args["pack"], args.get("deferSync", False))
     if command == "preview_delete_skill_pack":
         detail = pack_detail(args["packId"])
         return {
@@ -4809,17 +5305,18 @@ def dispatch():
             targetScope=scope, affectedTargets=affected,
         )
         removed = 0
-        for target in agent_targets:
-            if len(target["claims"]) == 1:
-                remove_target_distribution(target)
-                removed += 1
-        if scope == agent_id and pack_id in STATE["packs"]:
-            STATE["packs"][pack_id]["appliedAgents"] = [
-                item for item in STATE["packs"][pack_id].get("appliedAgents", [])
-                if item != agent_id
-            ]
-        filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[0] != scope)
-        save_state()
+        with staged_skill_removals() as stage:
+            for target in agent_targets:
+                if len(target["claims"]) == 1:
+                    remove_target_distribution(target, stage)
+                    removed += 1
+            if scope == agent_id and pack_id in STATE["packs"]:
+                STATE["packs"][pack_id]["appliedAgents"] = [
+                    item for item in STATE["packs"][pack_id].get("appliedAgents", [])
+                    if item != agent_id
+                ]
+            filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[0] != scope)
+            save_state()
         return {
             "packId": pack_id,
             "agentId": agent_id,
@@ -4856,26 +5353,27 @@ def dispatch():
         pack = STATE["packs"].get(pack_id)
         if not pack:
             raise ValueError("Skill Pack not found")
-        if args.get("alsoRemoveTargets"):
-            _, agents, _, targets = inventory()
-            member_targets = [
-                target for target in targets_claimed_by_pack(pack_id, targets)
-                if target["skillId"] == skill_id
+        with staged_skill_removals() as stage:
+            if args.get("alsoRemoveTargets"):
+                _, agents, _, targets = inventory()
+                member_targets = [
+                    target for target in targets_claimed_by_pack(pack_id, targets)
+                    if target["skillId"] == skill_id
+                ]
+                validate_removal_review(
+                    args.get("reviewedPreview"), packId=pack_id, skillId=skill_id,
+                    affectedTargets=[affected_target(target, agents) for target in member_targets],
+                )
+                for target in member_targets:
+                    if len(target["claims"]) == 1:
+                        remove_target_distribution(target, stage)
+            filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[2] != skill_id)
+            pack["skillIds"] = [
+                item for item in pack.get("skillIds", [])
+                if item != skill_id
             ]
-            validate_removal_review(
-                args.get("reviewedPreview"), packId=pack_id, skillId=skill_id,
-                affectedTargets=[affected_target(target, agents) for target in member_targets],
-            )
-            for target in member_targets:
-                if len(target["claims"]) == 1:
-                    remove_target_distribution(target)
-        filter_pack_target_claims(pack_id, lambda target_id: target_id.partition("::")[2] != skill_id)
-        pack["skillIds"] = [
-            item for item in pack.get("skillIds", [])
-            if item != skill_id
-        ]
-        pack["revision"] = int(pack.get("revision", 1)) + 1
-        save_state()
+            pack["revision"] = int(pack.get("revision", 1)) + 1
+            save_state()
         return None
     if command == "list_managed_agents_v2":
         return overview()["agents"]
@@ -5014,33 +5512,45 @@ def dispatch():
         ]
     if command == "add_skill_project_v2":
         root = project_root_path(args["rootPath"])
-        project_id = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-        project = {
-            "id": project_id,
+        project = project_at_path(root) or {
+            "id": uuid.uuid4().hex,
             "name": root.name,
             "rootPath": str(root),
             "createdAt": now(),
             "updatedAt": now(),
         }
-        STATE["projects"][project_id] = project
-        save_state()
-        return scan_project_data(project)
+        return record_project_scan(project)
+    if command == "update_skill_project_path_v2":
+        return update_project_path(args["projectId"], args["expectedRootPath"], args["rootPath"])
     if command == "remove_skill_project_v2":
-        STATE["projects"].pop(args["projectId"], None)
+        project = STATE["projects"].get(args["projectId"])
+        if project:
+            expected = args.get("expectedRootPath")
+            if expected is not None and project["rootPath"] != expected:
+                raise ValueError("The project path changed. Refresh the project before removing it.")
+            del STATE["projects"][args["projectId"]]
+            save_state()
+        return None
+    if command == "set_skill_project_pinned_v2":
+        project = STATE["projects"].get(args["projectId"])
+        if not project:
+            raise ValueError("Project not found")
+        if not isinstance(args["pinned"], bool):
+            raise ValueError("Expected a boolean favorite state")
+        project["pinned"] = args["pinned"]
         save_state()
         return None
     if command in ("get_skill_project_detail_v2", "scan_skill_project_v2"):
         project = STATE["projects"].get(args["projectId"])
         if not project:
             raise ValueError("Project not found")
-        detail = scan_project_data(project)
-        project["updatedAt"] = detail["updatedAt"]
-        project["lastScannedAt"] = detail["lastScannedAt"]
-        save_state()
-        return detail
+        if command == "scan_skill_project_v2":
+            return record_project_scan(project)
+        return scan_project_data(project)
     if command == "install_center_skills_to_project_v2":
         return install_to_project(
             args["projectId"],
+            args["expectedRootPath"],
             args["agentId"],
             args.get("skillIds", []),
             args.get("requestedMode", "copy"),
@@ -5049,6 +5559,7 @@ def dispatch():
         detail = pack_detail(args["packId"])
         return install_to_project(
             args["projectId"],
+            args["expectedRootPath"],
             args["agentId"],
             [item["skillId"] for item in detail["members"] if not item["missing"]],
             args.get("requestedMode", "copy"),

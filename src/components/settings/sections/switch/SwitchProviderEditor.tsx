@@ -61,8 +61,9 @@ function deepSet(obj: Record<string, unknown>, path: string, value: unknown): Re
 
 export function SwitchProviderEditor({ provider, onClose }: Props) {
   const { activeAppType, presets, createProvider, updateProvider, loadPresets } = useSwitchStore()
+  const [appType] = useState(provider?.app_type ?? activeAppType)
   const isNew = !provider
-  const isClaude = activeAppType === 'claude'
+  const isClaude = appType === 'claude'
 
   // --- Base fields ---
   const [name, setName] = useState(provider?.name ?? '')
@@ -92,7 +93,7 @@ export function SwitchProviderEditor({ provider, onClose }: Props) {
     if (isNew && presets.length === 0) loadPresets()
   }, [isNew, loadPresets, presets.length])
 
-  const filteredPresets = presets.filter((p) => p.supported_apps.includes(activeAppType))
+  const filteredPresets = presets.filter((p) => p.supported_apps.includes(appType))
 
   // --- Derived fields ---
   const apiFormat = (meta.apiFormat as ClaudeApiFormat) || 'anthropic'
@@ -170,7 +171,7 @@ export function SwitchProviderEditor({ provider, onClose }: Props) {
     setIconColor(preset.icon_color)
     setCategory(preset.category)
     const template = JSON.parse(JSON.stringify(preset.settings_template)) as Record<string, unknown>
-    if (template.baseUrl) {
+    if (isClaude && template.baseUrl) {
       const next = deepSet(template, 'env.ANTHROPIC_BASE_URL', template.baseUrl)
       delete next.baseUrl
       setSettingsConfig(next)
@@ -195,7 +196,7 @@ export function SwitchProviderEditor({ provider, onClose }: Props) {
 
     const data: SwitchProvider = {
       id: provider?.id ?? crypto.randomUUID(),
-      app_type: activeAppType,
+      app_type: appType,
       name: name.trim(),
       settings_config: settingsConfig,
       website_url: websiteUrl || null,
@@ -211,12 +212,8 @@ export function SwitchProviderEditor({ provider, onClose }: Props) {
     }
 
     try {
-      if (isNew) {
-        await createProvider(data)
-      } else {
-        await updateProvider(data)
-      }
-      onClose()
+      const saved = await (isNew ? createProvider(data) : updateProvider(data))
+      if (saved) onClose()
     } finally {
       setSaving(false)
     }

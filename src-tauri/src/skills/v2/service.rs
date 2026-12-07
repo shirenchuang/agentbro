@@ -12,6 +12,7 @@ use crate::skills::v2::agent_meta;
 use crate::skills::v2::db::{self, Db};
 use crate::skills::v2::fsutil::{self, inspect_path, PathKind};
 use crate::skills::v2::models::*;
+use crate::skills::v2::session_migration::project_discovery::{self, ProjectDiscovery};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,6 +31,25 @@ pub struct Service {
     pub home: PathBuf,
     center_import_lock: Mutex<()>,
     pub(super) snapshot_write_lock: Mutex<()>,
+}
+
+struct DistributionReplacement<'a> {
+    fingerprint: Option<&'a str>,
+    managed_target_id: Option<&'a str>,
+}
+
+enum PackClaimScope<'a> {
+    Agent(&'a str),
+    ObsoleteForAgent(&'a str),
+    Member(&'a str),
+}
+
+struct PackRemovalClaim {
+    id: String,
+    target_id: String,
+    agent_id: String,
+    target_path: String,
+    has_other_claims: bool,
 }
 
 struct PreparedCenterSkillImport {
@@ -1531,29 +1551,128 @@ impl Service {
             .collect()
     }
 
+    pub(super) fn discover_projects(&self) -> Result<ProjectDiscovery, String> {
+        let registered = self
+            .project_rows()?
+            .into_iter()
+            .map(|row| (row.root_path, row.id))
+            .collect();
+        Ok(project_discovery::discover(self.home(), registered))
+    }
+
     pub fn add_project(&self, root_path: String) -> Result<ProjectDetail, String> {
         let root = normalize_project_root(&root_path)?;
-        let id = project_id_for_path(&root);
+        let new_id = format!("project-{}", uuid::Uuid::new_v4().simple());
         let name = project_name_for_path(&root);
         let root_path = root.display().to_string();
         let now = db::now_iso();
-        self.db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO projects(id, name, root_path, created_at, updated_at, last_scanned_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?4)
-                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at, last_scanned_at = excluded.last_scanned_at",
-                params![id, name, root_path, now],
+        let id = self.db.with_conn(|c| {
+            c.query_row(
+                "INSERT INTO projects(id, name, root_path, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(root_path) DO UPDATE SET name = excluded.name
+                 RETURNING id",
+                params![new_id, name, root_path, now],
+                |row| row.get::<_, String>(0),
             )
-            .map_err(|e| e.to_string())?;
-            Ok(())
+            .map_err(|e| e.to_string())
         })?;
-        self.get_project_detail(&id)
+        self.scan_project(&id)
     }
 
-    pub fn remove_project(&self, project_id: &str) -> Result<(), String> {
-        self.db.with_conn(|c| {
-            c.execute("DELETE FROM projects WHERE id = ?1", params![project_id])
-                .map_err(|e| e.to_string())?;
+    pub fn update_project_path(
+        &self,
+        project_id: &str,
+        expected_root_path: &str,
+        root_path: &str,
+    ) -> Result<ProjectDetail, String> {
+        let stale = "The project path changed. Reload the project before editing its path.";
+        let mut row = self.project_row(project_id)?.ok_or(stale)?;
+        if row.root_path != expected_root_path {
+            return Err(stale.to_string());
+        }
+        let root = normalize_project_root(root_path)?;
+        let new_path = root.display().to_string();
+        if new_path == expected_root_path {
+            return self.project_detail_for_row(&row);
+        }
+        row.name = project_name_for_path(&root);
+        row.root_path = new_path;
+        let mut detail = self.project_detail_for_row(&row)?;
+        if let Some(issue) = detail
+            .health
+            .iter()
+            .find(|issue| issue.kind == "project_missing")
+        {
+            return Err(issue.message.clone());
+        }
+        let now = db::now_iso();
+        self.db.transaction(|tx| {
+            let registered: Option<String> = tx.query_row(
+                "SELECT id FROM projects WHERE root_path = ?1",
+                [&row.root_path],
+                |result| result.get(0),
+            ).optional().map_err(|error| error.to_string())?;
+            if registered.as_deref().is_some_and(|id| id != project_id) {
+                return Err(format!("The directory is already registered as another project: {}", row.root_path));
+            }
+            let changed = tx.execute(
+                "UPDATE projects SET root_path = ?2, name = ?3, updated_at = ?4, last_scanned_at = ?4
+                 WHERE id = ?1 AND root_path = ?5",
+                params![project_id, row.root_path, row.name, now, expected_root_path],
+            ).map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(stale.to_string());
+            }
+            Ok(())
+        })?;
+        detail.summary.updated_at = now.clone();
+        detail.summary.last_scanned_at = Some(now);
+        Ok(detail)
+    }
+
+    pub fn remove_project(
+        &self,
+        project_id: &str,
+        expected_root_path: Option<&str>,
+    ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            let removed = tx
+                .execute(
+                    "DELETE FROM projects WHERE id = ?1 AND (?2 IS NULL OR root_path = ?2)",
+                    params![project_id, expected_root_path],
+                )
+                .map_err(|error| error.to_string())?;
+            if removed == 0 && expected_root_path.is_some() {
+                let registered: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                        [project_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if registered {
+                    return Err(
+                        "The project path changed. Refresh the project before removing it."
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<(), String> {
+        self.db.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET pinned = ?2 WHERE id = ?1",
+                    params![project_id, pinned],
+                )
+                .map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(format!("Project not found: {project_id}"));
+            }
             Ok(())
         })
     }
@@ -1565,22 +1684,50 @@ impl Service {
         self.project_detail_for_row(&row)
     }
 
+    pub(super) fn project_root(&self, project_id: &str) -> Result<String, String> {
+        self.project_row(project_id)?
+            .map(|row| row.root_path)
+            .ok_or_else(|| format!("Project not found: {project_id}"))
+    }
+
     pub fn scan_project(&self, project_id: &str) -> Result<ProjectDetail, String> {
+        let row = self
+            .project_row(project_id)?
+            .ok_or_else(|| format!("Project not found: {project_id}"))?;
+        self.scan_registered_project(&row)
+    }
+
+    fn scan_registered_project(&self, row: &ProjectRow) -> Result<ProjectDetail, String> {
+        let mut detail = self.project_detail_for_row(row)?;
+        if detail
+            .health
+            .iter()
+            .any(|issue| issue.kind == "project_missing")
+        {
+            return Ok(detail);
+        }
         let now = db::now_iso();
         self.db.with_conn(|c| {
-            c.execute(
-                "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1",
-                params![project_id, now],
-            )
-            .map_err(|e| e.to_string())?;
+            let changed = c
+                .execute(
+                    "UPDATE projects SET last_scanned_at = ?2, updated_at = ?2 WHERE id = ?1 AND root_path = ?3",
+                    params![row.id, now, row.root_path],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("The project changed while scanning. Reload it and scan again.".to_string());
+            }
             Ok(())
         })?;
-        self.get_project_detail(project_id)
+        detail.summary.last_scanned_at = Some(now.clone());
+        detail.summary.updated_at = now;
+        Ok(detail)
     }
 
     pub fn install_center_skills_to_project(
         &self,
         project_id: &str,
+        expected_root_path: &str,
         agent_id: &str,
         skill_ids: Vec<String>,
         requested_mode: String,
@@ -1588,19 +1735,29 @@ impl Service {
         let row = self
             .project_row(project_id)?
             .ok_or_else(|| format!("Project not found: {project_id}"))?;
-        let root = PathBuf::from(&row.root_path);
-        let skills_dir = project_agent_skills_dir(&root, agent_id)?;
-        std::fs::create_dir_all(&skills_dir)
-            .map_err(|e| format!("mkdir {}: {}", skills_dir.display(), e))?;
-        for skill_id in skill_ids {
-            self.install_one_center_skill_to_project(&skill_id, &skills_dir, &requested_mode)?;
+        if row.root_path != expected_root_path {
+            return Err(
+                "The project path changed. Reload the project before installing skills."
+                    .to_string(),
+            );
         }
-        self.scan_project(project_id)
+        let skills_dir = project_agent_skills_dir(Path::new(&row.root_path), agent_id, true)?;
+        for skill_id in skill_ids {
+            self.install_one_center_skill_to_project(
+                &row,
+                agent_id,
+                &skill_id,
+                &skills_dir,
+                &requested_mode,
+            )?;
+        }
+        self.scan_registered_project(&row)
     }
 
     pub fn install_skill_pack_to_project(
         &self,
         project_id: &str,
+        expected_root_path: &str,
         agent_id: &str,
         pack_id: &str,
         requested_mode: String,
@@ -1612,14 +1769,20 @@ impl Service {
             .filter(|member| !member.missing)
             .map(|member| member.skill_id)
             .collect();
-        self.install_center_skills_to_project(project_id, agent_id, skill_ids, requested_mode)
+        self.install_center_skills_to_project(
+            project_id,
+            expected_root_path,
+            agent_id,
+            skill_ids,
+            requested_mode,
+        )
     }
 
     fn project_rows(&self) -> Result<Vec<ProjectRow>, String> {
         self.db.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, name, root_path, created_at, updated_at, last_scanned_at
+                    "SELECT id, name, root_path, created_at, updated_at, last_scanned_at, pinned
                      FROM projects ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1632,6 +1795,7 @@ impl Service {
                         created_at: r.get(3)?,
                         updated_at: r.get(4)?,
                         last_scanned_at: r.get(5)?,
+                        pinned: r.get(6)?,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -1646,7 +1810,7 @@ impl Service {
     fn project_row(&self, project_id: &str) -> Result<Option<ProjectRow>, String> {
         self.db.with_conn(|c| {
             c.query_row(
-                "SELECT id, name, root_path, created_at, updated_at, last_scanned_at
+                "SELECT id, name, root_path, created_at, updated_at, last_scanned_at, pinned
                  FROM projects WHERE id = ?1",
                 params![project_id],
                 |r| {
@@ -1657,6 +1821,7 @@ impl Service {
                         created_at: r.get(3)?,
                         updated_at: r.get(4)?,
                         last_scanned_at: r.get(5)?,
+                        pinned: r.get(6)?,
                     })
                 },
             )
@@ -1700,6 +1865,11 @@ impl Service {
             created_at: row.created_at.clone(),
             updated_at: row.updated_at.clone(),
             last_scanned_at: row.last_scanned_at.clone(),
+            pinned: row.pinned,
+            detected_agents: agents
+                .iter()
+                .map(|agent| (agent.agent_id.clone(), agent.display_name.clone()))
+                .collect(),
             detected_agent_count: agents.len(),
             skill_count,
             mcp_count,
@@ -1785,6 +1955,8 @@ impl Service {
 
     fn install_one_center_skill_to_project(
         &self,
+        project: &ProjectRow,
+        agent_id: &str,
         skill_id: &str,
         skills_dir: &Path,
         requested_mode: &str,
@@ -1794,7 +1966,14 @@ impl Service {
             .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
         let center = Path::new(&row.center_path);
         let target = skills_dir.join(skill_id);
-        let source_hash = fsutil::hash_dir(center);
+        let check_destination = || {
+            let current = project_agent_skills_dir(Path::new(&project.root_path), agent_id, false)?;
+            if current != skills_dir {
+                return Err("The project Skills directory changed during installation. Reload the project and try again.".to_string());
+            }
+            Ok(())
+        };
+        check_destination()?;
         if target.exists() || target.is_symlink() {
             let target_hash = if let Some(resolved) = fsutil::resolved_symlink_target(&target) {
                 fsutil::hash_dir(&resolved)
@@ -1803,7 +1982,7 @@ impl Service {
             } else {
                 String::new()
             };
-            if target_hash == source_hash {
+            if target_hash == fsutil::hash_dir(center) {
                 return Ok(());
             }
             return Err(format!(
@@ -1811,13 +1990,15 @@ impl Service {
                 target.display()
             ));
         }
+        let staging = TempInstallDir::create_hidden_in(skills_dir)?;
+        let staged = staging.path().join("skill");
         match requested_mode {
             "link" => {
-                let linked = fsutil::try_symlink(center, &target)?;
+                let linked = fsutil::try_symlink(center, &staged)?;
                 if !linked {
                     let policy = self.effective_link_fail_policy()?;
                     if policy == "copy" {
-                        fsutil::copy_dir_recursive(center, &target)?;
+                        fsutil::copy_dir_recursive(center, &staged)?;
                     } else {
                         return Err(format!(
                             "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
@@ -1826,10 +2007,33 @@ impl Service {
                     }
                 }
             }
-            "copy" => fsutil::copy_dir_recursive(center, &target)?,
+            "copy" => fsutil::copy_dir_recursive(center, &staged)?,
             other => return Err(format!("Unknown mode: {other}")),
         }
-        Ok(())
+        if !fsutil::is_skill_dir(&staged) {
+            return Err(format!(
+                "The center Skill is missing SKILL.md: {}",
+                center.display()
+            ));
+        }
+        self.db.with_conn(|conn| {
+            let registered: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND root_path = ?2)",
+                    params![project.id, project.root_path],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !registered {
+                return Err(
+                    "The project changed during installation. Reload the project and try again."
+                        .to_string(),
+                );
+            }
+            check_destination()?;
+            crate::data_dir::rename_path_if_absent(&staged, &target)
+                .map_err(|error| format!("Install project Skill at {}: {error}", target.display()))
+        })
     }
 
     fn scan_claude_project(
@@ -1843,33 +2047,24 @@ impl Service {
         let local_settings = root.join(".claude").join("settings.local.json");
         let mcp_json = root.join(".mcp.json");
         let skills = scan_project_skills(agent_id, &skills_dir, center_hashes)?;
-        let mut config_paths = existing_paths(&[settings.clone(), local_settings.clone()]);
-        let mcp_config_paths = existing_paths(&[mcp_json.clone(), settings.clone()]);
-        let plugin_config_paths = existing_paths(&[settings.clone(), local_settings.clone()]);
-        let mut mcp_servers = read_json_mcp_servers_path(&mcp_json);
-        mcp_servers.extend(read_json_mcp_servers_path(&settings));
-        let mut plugins = read_claude_project_plugins_path(&settings);
-        plugins.extend(read_claude_project_plugins_path(&local_settings));
-        let mut health = Vec::new();
+        let config_paths = existing_config_paths(&[settings.clone(), local_settings.clone()]);
+        let mcp_config_paths = existing_config_paths(&[mcp_json.clone(), settings.clone()]);
+        let plugin_config_paths = config_paths.clone();
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&mcp_json, ProjectConfigSections::Mcp);
+        inventory.scan(&settings, ProjectConfigSections::McpAndPlugins);
+        inventory.scan(&local_settings, ProjectConfigSections::Plugins);
         if skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &skills_dir,
             ));
         }
-        if settings.exists() && !settings.is_file() {
-            health.push(project_agent_issue(
-                agent_id,
-                "invalid_settings_path",
-                &settings,
-            ));
-            config_paths.retain(|path| path != &settings.display().to_string());
-        }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
-            || !plugins.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
+            || !mcp_config_paths.is_empty()
             || root.join(".claude").join("CLAUDE.md").is_file()
             || root.join("CLAUDE.md").is_file();
         if !detected {
@@ -1884,9 +2079,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths,
             skills,
-            mcp_servers,
-            plugins,
-            health,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
+            plugins: inventory.plugins.into_values().collect(),
+            health: inventory.health,
         }))
     }
 
@@ -1900,22 +2095,20 @@ impl Service {
         let config = root.join(".codex").join("config.toml");
         let hooks = root.join(".codex").join("hooks.json");
         let skills = scan_project_skills(agent_id, &skills_dir, center_hashes)?;
-        let config_paths = existing_paths(&[config.clone(), hooks]);
-        let mcp_config_paths = existing_paths(std::slice::from_ref(&config));
-        let plugin_config_paths = existing_paths(std::slice::from_ref(&config));
-        let mcp_servers = read_toml_mcp_servers_path(&config);
-        let plugins = read_codex_project_plugins_path(&config);
-        let mut health = Vec::new();
+        let config_paths = existing_config_paths(&[config.clone(), hooks]);
+        let mcp_config_paths = existing_config_paths(std::slice::from_ref(&config));
+        let plugin_config_paths = mcp_config_paths.clone();
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&config, ProjectConfigSections::McpAndPlugins);
         if skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &skills_dir,
             ));
         }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
-            || !plugins.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
             || root.join("AGENTS.md").is_file()
             || root.join("AGENTS.override.md").is_file();
@@ -1931,9 +2124,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths,
             skills,
-            mcp_servers,
-            plugins,
-            health,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
+            plugins: inventory.plugins.into_values().collect(),
+            health: inventory.health,
         }))
     }
 
@@ -1950,27 +2143,20 @@ impl Service {
 
         let skills = scan_project_skills(agent_id, &kimi_skills_dir, center_hashes)?;
         let config_paths = existing_paths(&[kimi_agents_dir.clone(), shared_agents_dir.clone()]);
-        let mcp_config_paths = existing_paths(std::slice::from_ref(&mcp_json));
-        let mcp_servers = read_json_mcp_servers_path(&mcp_json);
-        let mut health = Vec::new();
+        let mcp_config_paths = existing_config_paths(std::slice::from_ref(&mcp_json));
+        let mut inventory = ProjectConfigInventory::new(agent_id);
+        inventory.scan(&mcp_json, ProjectConfigSections::Mcp);
         if kimi_skills_dir.exists() && skills.is_empty() {
-            health.push(project_agent_issue(
+            inventory.health.push(project_agent_issue(
                 agent_id,
                 "empty_skills_dir",
                 &kimi_skills_dir,
             ));
         }
-        if mcp_json.exists() && !mcp_json.is_file() {
-            health.push(project_agent_issue(
-                agent_id,
-                "invalid_mcp_config_path",
-                &mcp_json,
-            ));
-        }
         let detected = !skills.is_empty()
-            || !mcp_servers.is_empty()
+            || !inventory.health.is_empty()
             || !config_paths.is_empty()
-            || mcp_json.exists()
+            || !mcp_config_paths.is_empty()
             || kimi_skills_dir.exists();
         if !detected {
             return Ok(None);
@@ -1984,9 +2170,9 @@ impl Service {
             mcp_config_paths,
             plugin_config_paths: Vec::new(),
             skills,
-            mcp_servers,
+            mcp_servers: inventory.mcp_servers.into_values().collect(),
             plugins: Vec::new(),
-            health,
+            health: inventory.health,
         }))
     }
 
@@ -2470,35 +2656,44 @@ impl Service {
         input: &AddCenterSkillInput,
         source_ref: Option<&str>,
     ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            Self::record_center_source(tx, skill_id, dest, source_dir, input, source_ref)
+        })
+    }
+
+    fn record_center_source(
+        tx: &rusqlite::Transaction<'_>,
+        skill_id: &str,
+        dest: &Path,
+        source_dir: &Path,
+        input: &AddCenterSkillInput,
+        source_ref: Option<&str>,
+    ) -> Result<(), String> {
         let fm = fsutil::read_frontmatter(dest);
         let hash = fsutil::hash_dir(dest);
         let now = db::now_iso();
         let source_uri = source_uri_for_candidate(input, source_dir);
-        self.db.transaction(|tx| {
-            upsert_skill_full(
-                tx,
-                skill_id,
-                fm.name().unwrap_or(skill_id),
-                fm.description(),
-                "skill",
-                &dest.display().to_string(),
-                &hash,
-                &serde_json::to_value(&fm.map).map_err(|e| e.to_string())?,
-                &now,
-            )?;
-            upsert_source(
-                tx,
-                skill_id,
-                &input.source_type,
-                source_uri.as_deref(),
-                source_ref,
-                input.imported_from_agent.as_deref(),
-                input.imported_from_path.as_deref(),
-                "agentbro",
-            )?;
-            Ok(())
-        })?;
-        Ok(())
+        upsert_skill_full(
+            tx,
+            skill_id,
+            fm.name().unwrap_or(skill_id),
+            fm.description(),
+            "skill",
+            &dest.display().to_string(),
+            &hash,
+            &serde_json::to_value(&fm.map).map_err(|e| e.to_string())?,
+            &now,
+        )?;
+        upsert_source(
+            tx,
+            skill_id,
+            &input.source_type,
+            source_uri.as_deref(),
+            source_ref,
+            input.imported_from_agent.as_deref(),
+            input.imported_from_path.as_deref(),
+            "agentbro",
+        )
     }
 
     fn skill_row(&self, skill_id: &str) -> Result<Option<SkillRow>, String> {
@@ -2662,31 +2857,6 @@ impl Service {
         })
     }
 
-    fn ensure_direct_claim_for_target(&self, target_id: &str) -> Result<(), String> {
-        let now = db::now_iso();
-        self.db.with_conn(|c| {
-            let exists = c
-                .query_row(
-                    "SELECT 1 FROM skill_target_claims WHERE target_id = ?1 AND claim_type = 'direct'",
-                    params![target_id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .is_some();
-            if exists {
-                return Ok(());
-            }
-            c.execute(
-                "INSERT INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
-                 VALUES (?1, ?2, 'direct', NULL, ?3)",
-                params![format!("clm-{}", uuid_short()), target_id, now],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })
-    }
-
     pub fn delete_skill_target_distribution(&self, target_id: &str) -> Result<(), String> {
         let exists = self.db.with_conn(|c| {
             c.query_row(
@@ -2743,48 +2913,87 @@ impl Service {
         Ok(DeleteSkillTargetDistributionsResult { deleted, failures })
     }
 
+    pub(super) fn verify_managed_skill_cleanup(
+        &self,
+        review: &agent_meta::AgentSkillCleanupReview,
+        target_ids: &[String],
+    ) -> Result<(), String> {
+        agent_meta::verify_skill_cleanup_review(&self.home, review)?;
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT agent_id, target_path FROM skill_targets WHERE id = ?1")
+                .map_err(|error| error.to_string())?;
+            for target_id in target_ids {
+                let target = stmt
+                    .query_row([target_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                if let Some((agent_id, path)) = target {
+                    if agent_id != agent_meta::skill_target_owner(&review.agent_id)
+                        || !review
+                            .directories
+                            .iter()
+                            .any(|root| root.contains_entry(Path::new(&path)))
+                    {
+                        return Err(agent_meta::SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Remove a target's file/link AND all its DB rows (claims cascade).
     fn remove_target_completely(&self, target_id: &str) -> Result<(), String> {
-        let target = self.db.with_conn(|c| {
-            c.query_row(
-                "SELECT agent_id, target_path FROM skill_targets WHERE id = ?1",
-                params![target_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())
-        })?;
-        if let Some((agent_id, target_path)) = target.as_ref() {
-            let target_path = Path::new(target_path);
-            if agent_id == SHARED_SKILLS_AGENT_ID
-                && !shared_skill_mutation_path_allowed(
-                    &self.home.join(".agents").join("skills"),
-                    target_path,
-                )
-            {
-                return Err(format!(
-                    "Refusing to delete shared managed skill outside the trusted .agents skill root: {}",
-                    target_path.display()
-                ));
-            }
-            fsutil::remove_path(target_path)?;
-        }
-        if let Some((agent_id, target_path)) = target.as_ref() {
-            self.db.transaction(|tx| {
-                tx.execute(
-                    "DELETE FROM unmanaged_items WHERE agent_id = ?1 AND path = ?2",
-                    params![agent_id, target_path],
-                )
-                .map_err(|e| e.to_string())?;
-                tx.execute(
-                    "DELETE FROM skill_targets WHERE id = ?1",
+        self.db.transaction(|tx| {
+            let target = tx
+                .query_row(
+                    "SELECT agent_id, target_path FROM skill_targets WHERE id = ?1",
                     params![target_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
+                .optional()
                 .map_err(|e| e.to_string())?;
-                Ok(())
-            })?;
+            if let Some((agent_id, target_path)) = target {
+                self.remove_target_with_claims(
+                    tx,
+                    target_id,
+                    &agent_id,
+                    &target_path,
+                    fsutil::remove_path,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_target_with_claims(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        target_id: &str,
+        agent_id: &str,
+        target_path: &str,
+        remove_files: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let path = Path::new(target_path);
+        if agent_id == SHARED_SKILLS_AGENT_ID
+            && !shared_skill_mutation_path_allowed(&self.home.join(".agents").join("skills"), path)
+        {
+            return Err(format!(
+                "Refusing to delete shared managed skill outside the trusted .agents skill root: {}",
+                path.display()
+            ));
         }
-        Ok(())
+        tx.execute(
+            "DELETE FROM unmanaged_items WHERE agent_id = ?1 AND path = ?2",
+            params![agent_id, target_path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM skill_targets WHERE id = ?1", [target_id])
+            .map_err(|e| e.to_string())?;
+        remove_files(path)
     }
 
     // ── Distribution (link/copy) ──────────────────────────────────
@@ -3041,48 +3250,36 @@ impl Service {
                             &blocker.agent_id,
                             path,
                         )?;
-                        ensure_reviewed_distribution_target(
-                            path,
-                            blocker.target_fingerprint.as_deref(),
-                        )?;
-                        let actual =
+                        let actual_mode =
                             self.resolve_actual_mode(&preview.requested_mode, &blocker.agent_id)?;
-                        if let Some((target_id, existing_skill_id, _)) =
-                            self.find_target_by_path(&blocker.agent_id, path)?
-                        {
-                            if existing_skill_id != blocker.skill_id {
+                        let existing = self.find_target_by_path(&blocker.agent_id, path)?;
+                        if let Some((target_id, existing_skill_id, _)) = &existing {
+                            if existing_skill_id != &blocker.skill_id {
                                 return Err(format!(
                                     "Target {} belongs to skill '{}', not '{}'.",
                                     existing_path, existing_skill_id, blocker.skill_id
                                 ));
                             }
                             if action == "agent_over_center" {
-                                self.execute_sync_copy_target(&target_id, "agent_over_center")?;
+                                ensure_reviewed_distribution_target(
+                                    path,
+                                    blocker.target_fingerprint.as_deref(),
+                                )?;
+                                self.execute_sync_copy_target(target_id, "agent_over_center")?;
                             }
-                            self.convert_target(
-                                &target_id,
-                                &blocker.skill_id,
-                                &blocker.agent_id,
-                                existing_path,
-                                &preview.requested_mode,
-                                &actual,
-                            )?;
-                            self.append_claim(
-                                existing_path,
-                                &blocker.agent_id,
-                                claim_origin.clone(),
-                            )?;
-                        } else {
-                            fsutil::remove_path(path)?;
-                            self.create_target(
-                                &blocker.skill_id,
-                                &blocker.agent_id,
-                                existing_path,
-                                &preview.requested_mode,
-                                &actual,
-                                claim_origin.clone(),
-                            )?;
                         }
+                        let actual = self.install_distribution_target(
+                            &blocker.skill_id,
+                            &blocker.agent_id,
+                            existing_path,
+                            &preview.requested_mode,
+                            &actual_mode,
+                            &claim_origin,
+                            Some(DistributionReplacement {
+                                fingerprint: blocker.target_fingerprint.as_deref(),
+                                managed_target_id: existing.as_ref().map(|(id, _, _)| id.as_str()),
+                            }),
+                        )?;
                         result.changes.push(DistributionChange {
                             skill_id: blocker.skill_id.clone(),
                             agent_id: blocker.agent_id.clone(),
@@ -3091,7 +3288,7 @@ impl Service {
                             } else {
                                 "overwrite".to_string()
                             },
-                            actual_mode: Some(actual),
+                            actual_mode: Some(actual.into()),
                             reason: Some(if action == "agent_over_center" {
                                 "Used the agent copy as source, then converted by user decision."
                                     .to_string()
@@ -3118,30 +3315,14 @@ impl Service {
             }
             result.blockers.clear();
         }
-        for change in &preview.changes {
-            match change.action.as_str() {
-                "create" => {
-                    let actual = change
-                        .actual_mode
-                        .clone()
-                        .unwrap_or_else(|| preview.requested_mode.clone());
-                    self.create_target(
-                        &change.skill_id,
-                        &change.agent_id,
-                        &change.target_path,
-                        &preview.requested_mode,
-                        &actual,
-                        claim_origin.clone(),
-                    )?;
-                }
+        for change in &mut result.changes[..preview.changes.len()] {
+            let replacement = match change.action.as_str() {
+                "create" => None,
                 "reuse" => {
                     self.append_claim(&change.target_path, &change.agent_id, claim_origin.clone())?;
+                    continue;
                 }
                 "convert" | "reinstall" => {
-                    let actual = change
-                        .actual_mode
-                        .clone()
-                        .unwrap_or_else(|| preview.requested_mode.clone());
                     let target = Path::new(&change.target_path);
                     self.ensure_distribution_target_path(
                         &change.skill_id,
@@ -3157,22 +3338,28 @@ impl Service {
                             change.target_path, existing_skill_id, change.skill_id
                         ));
                     }
-                    ensure_reviewed_distribution_target(
-                        target,
-                        change.target_fingerprint.as_deref(),
-                    )?;
-                    self.convert_target(
-                        &target_id,
-                        &change.skill_id,
-                        &change.agent_id,
-                        &change.target_path,
-                        &preview.requested_mode,
-                        &actual,
-                    )?;
-                    self.append_claim(&change.target_path, &change.agent_id, claim_origin.clone())?;
+                    Some(target_id)
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let actual = self.install_distribution_target(
+                &change.skill_id,
+                &change.agent_id,
+                &change.target_path,
+                &preview.requested_mode,
+                change
+                    .actual_mode
+                    .as_deref()
+                    .unwrap_or(&preview.requested_mode),
+                &claim_origin,
+                replacement
+                    .as_deref()
+                    .map(|target_id| DistributionReplacement {
+                        fingerprint: change.target_fingerprint.as_deref(),
+                        managed_target_id: Some(target_id),
+                    }),
+            )?;
+            change.actual_mode = Some(actual.into());
         }
         if refresh_after {
             self.scan_all_agents_into_db()?;
@@ -3181,15 +3368,16 @@ impl Service {
         Ok(result)
     }
 
-    fn create_target(
+    fn install_distribution_target(
         &self,
         skill_id: &str,
         agent_id: &str,
         target_path: &str,
         requested_mode: &str,
         actual_mode: &str,
-        origin: ClaimOrigin,
-    ) -> Result<(), String> {
+        origin: &ClaimOrigin,
+        replacement: Option<DistributionReplacement<'_>>,
+    ) -> Result<&'static str, String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
         let row = self
             .skill_row(skill_id)?
@@ -3197,159 +3385,91 @@ impl Service {
         let center = Path::new(&row.center_path);
         let target = Path::new(target_path);
         self.ensure_distribution_target_path(skill_id, agent_id, target)?;
-        match target.symlink_metadata() {
-            Ok(_) => {
-                return Err(format!(
-                    "Skill target '{}' already exists. Preview distribution again.",
-                    target.display()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "Inspect Skill target '{}': {error}",
-                    target.display()
-                ))
-            }
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-        }
-        let actual = match actual_mode {
-            "link" if fsutil::try_symlink(center, target)? => "link",
-            "link" if self.effective_link_fail_policy()? == "copy" => "copy",
-            "link" => {
-                return Err(format!(
-                    "Could not create symlink at {}. Preview distribution again or choose copy.",
-                    target.display()
-                ))
-            }
-            "copy" => "copy",
-            other => return Err(format!("Unknown mode: {other}")),
-        };
-        if actual == "copy" {
-            std::fs::create_dir(target).map_err(|error| {
-                format!(
-                    "Create Skill target '{}': {error}. Preview distribution again.",
-                    target.display()
-                )
-            })?;
-        }
-        let install = (|| {
-            let current_hash = if actual == "copy" {
-                fsutil::copy_dir_recursive(center, target)?;
-                Some(fsutil::hash_dir(target))
-            } else {
-                None
-            };
-            let source_hash = fsutil::hash_dir(center);
-            let now = db::now_iso();
-            let target_id = format!("tgt-{}", uuid_short());
-            let (claim_type, pack_id) = match origin {
-                ClaimOrigin::Direct => ("direct", None),
-                ClaimOrigin::Pack(id) => ("pack", Some(id)),
-            };
-            self.db.transaction(|tx| {
-                tx.execute(
-                    "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode,
-                     actual_mode, source_hash, current_hash, status, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)",
-                    params![
-                        target_id,
-                        skill_id,
-                        agent_id,
-                        target_path,
-                        requested_mode,
-                        actual,
-                        source_hash,
-                        current_hash,
-                        now
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO skill_target_claims
-                     (id, target_id, claim_type, pack_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        format!("clm-{}", uuid_short()),
-                        target_id,
-                        claim_type,
-                        pack_id,
-                        now
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-        })();
-        if let Err(error) = &install {
-            if let Err(cleanup_error) = fsutil::remove_path(target) {
-                return Err(format!(
-                    "{error}. Could not remove incomplete Skill target: {cleanup_error}"
-                ));
-            }
-        }
-        install
-    }
 
-    fn convert_target(
-        &self,
-        target_id: &str,
-        skill_id: &str,
-        agent_id: &str,
-        target_path: &str,
-        requested_mode: &str,
-        actual_mode: &str,
-    ) -> Result<(), String> {
-        let row = self
-            .skill_row(skill_id)?
-            .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
-        let center = Path::new(&row.center_path);
-        let target = Path::new(target_path);
-        self.ensure_distribution_target_path(skill_id, agent_id, target)?;
-        fsutil::remove_path(target)?;
-        let actual = match actual_mode {
-            "link" => {
-                let linked = fsutil::try_symlink(center, target)?;
-                if linked {
-                    "link".to_string()
+        fsutil::replace_skill_directory_checked(
+            target,
+            |pending| {
+                if !fsutil::is_skill_dir(center) {
+                    return Err(format!(
+                        "Center Skill '{}' is unavailable.",
+                        center.display()
+                    ));
+                }
+                let source_hash = fsutil::hash_dir(center);
+                let actual = match actual_mode {
+                    "link" if fsutil::try_symlink(center, pending)? => "link",
+                    "link" if self.effective_link_fail_policy()? == "copy" => "copy",
+                    "link" => return Err(format!(
+                        "Could not create symlink at {}. Preview distribution again or choose copy.",
+                        target.display()
+                    )),
+                    "copy" => "copy",
+                    other => return Err(format!("Unknown mode: {other}")),
+                };
+                if actual == "copy" {
+                    fsutil::copy_dir_recursive(center, pending)?;
+                }
+                Ok((actual, source_hash))
+            },
+            |previous| {
+                if let Some(replacement) = &replacement {
+                    check_distribution_target(previous, target, replacement.fingerprint)
                 } else {
-                    let policy = self.effective_link_fail_policy()?;
-                    if policy == "copy" {
-                        fsutil::copy_dir_recursive(center, target)?;
-                        "copy".to_string()
-                    } else {
-                        return Err(format!(
-                            "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
+                    match previous.symlink_metadata() {
+                        Ok(_) => Err(format!(
+                            "Skill target '{}' already exists. Preview distribution again.",
                             target.display()
-                        ));
+                        )),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(format!(
+                            "Inspect Skill target '{}': {error}",
+                            target.display()
+                        )),
                     }
                 }
-            }
-            "copy" => {
-                fsutil::copy_dir_recursive(center, target)?;
-                "copy".to_string()
-            }
-            other => return Err(format!("Unknown mode: {other}")),
-        };
-        let source_hash = fsutil::hash_dir(center);
-        let current_hash = if actual == "copy" {
-            Some(fsutil::hash_dir(target))
-        } else {
-            None
-        };
-        let now = db::now_iso();
-        self.db.with_conn(|c| {
-            c.execute(
-                "UPDATE skill_targets
-                 SET install_mode = ?1, actual_mode = ?2, source_hash = ?3, current_hash = ?4, status = 'ok', updated_at = ?5
-                 WHERE id = ?6",
-                params![requested_mode, actual, source_hash, current_hash, now, target_id],
-            )
-            .map_err(|e| e.to_string())
-        })?;
-        Ok(())
+            },
+            |(actual, source_hash)| {
+                if !fsutil::is_skill_dir(target) {
+                    return Err(format!(
+                        "Replacement Skill '{}' is unavailable.",
+                        target.display()
+                    ));
+                }
+                let current_hash = (actual == "copy").then(|| fsutil::hash_dir(target));
+                let now = db::now_iso();
+                self.db.transaction(|tx| {
+                    let target_id = if let Some(target_id) = replacement.as_ref()
+                        .and_then(|replacement| replacement.managed_target_id)
+                    {
+                        let updated = tx.execute(
+                            "UPDATE skill_targets
+                             SET install_mode = ?1, actual_mode = ?2, source_hash = ?3,
+                                 current_hash = ?4, status = 'ok', updated_at = ?5
+                             WHERE id = ?6 AND skill_id = ?7 AND agent_id = ?8 AND target_path = ?9",
+                            params![requested_mode, actual, source_hash, current_hash, now, target_id, skill_id, agent_id, target_path],
+                        ).map_err(|error| error.to_string())?;
+                        if updated != 1 {
+                            return Err(format!(
+                                "Managed Skill target '{}' changed. Preview distribution again.",
+                                target.display()
+                            ));
+                        }
+                        target_id.to_string()
+                    } else {
+                        let target_id = format!("tgt-{}", uuid_short());
+                        tx.execute(
+                            "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode,
+                             actual_mode, source_hash, current_hash, status, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)",
+                            params![target_id, skill_id, agent_id, target_path, requested_mode, actual, source_hash, current_hash, now],
+                        ).map_err(|error| error.to_string())?;
+                        target_id
+                    };
+                    insert_target_claim(tx, &target_id, origin, &now)
+                })?;
+                Ok(actual)
+            },
+        )
     }
 
     fn ensure_distribution_target_path(
@@ -3391,50 +3511,18 @@ impl Service {
         origin: ClaimOrigin,
     ) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        let (target_id, skill_id) = self
-            .db
-            .with_conn(|c| {
-                c.query_row(
-                "SELECT id, skill_id FROM skill_targets WHERE target_path = ?1 AND agent_id = ?2",
-                params![target_path, agent_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())
-            })?
-            .ok_or_else(|| format!("Target not found: {target_path}"))?;
-        let now = db::now_iso();
-        let (claim_type, pack_id) = match &origin {
-            ClaimOrigin::Direct => ("direct".to_string(), None),
-            ClaimOrigin::Pack(id) => ("pack".to_string(), Some(id.clone())),
-        };
-        self.db.with_conn(|c| {
-            // Direct claims are unique per target: SQLite treats NULL pack_id as
-            // distinct in the UNIQUE index, so guard explicitly to avoid dupes.
-            if claim_type == "direct" {
-                let exists: bool = c
-                    .query_row(
-                        "SELECT 1 FROM skill_target_claims WHERE target_id = ?1 AND claim_type = 'direct'",
-                        params![target_id],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?
-                    .is_some();
-                if exists {
-                    return Ok(());
-                }
-            }
-            c.execute(
-                "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![format!("clm-{}", uuid_short()), target_id, claim_type, pack_id, now],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })?;
-        let _ = skill_id;
-        Ok(())
+        self.db.with_conn(|conn| {
+            let target_id = conn
+                .query_row(
+                    "SELECT id FROM skill_targets WHERE target_path = ?1 AND agent_id = ?2",
+                    params![target_path, agent_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Target not found: {target_path}"))?;
+            insert_target_claim(conn, &target_id, &origin, &db::now_iso())
+        })
     }
 
     // ── Adopt unmanaged agent skill ───────────────────────────────
@@ -3769,217 +3857,255 @@ impl Service {
         option: &str,
         renamed_id: Option<String>,
     ) -> Result<String, String> {
+        let _import_guard = self
+            .center_import_lock
+            .lock()
+            .map_err(|_| "Could not lock the Skill library for import.".to_string())?;
         let preview = self.preview_adopt_agent_skill(agent_id, unmanaged_id)?;
         if !preview.options.iter().any(|o| o.value == option) {
             return Err(format!(
                 "Adopt option '{}' is not allowed for '{}'. Re-run preview and choose one of the suggested actions.",
-                option,
-                preview.inferred_skill_id
+                option, preview.inferred_skill_id
             ));
         }
         if option == "skip" {
-            return Ok(preview.inferred_skill_id.clone());
+            return Ok(preview.inferred_skill_id);
         }
+
         let src = Path::new(&preview.skill_path);
-        let shared_root = self.home.join(".agents").join("skills");
-        if agent_id == SHARED_SKILLS_AGENT_ID {
-            ensure_shared_adopt_source_unchanged(&shared_root, src, &preview.hash)?;
-        }
-        let center = self.center_path()?;
-        std::fs::create_dir_all(&center).map_err(|e| format!("center mkdir: {}", e))?;
-        let target_skill_id = match option {
-            "rename" => renamed_id
+        let target_skill_id = if option == "rename" {
+            renamed_id
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("{}-import", preview.inferred_skill_id)),
-            _ => preview.inferred_skill_id.clone(),
+                .unwrap_or_else(|| format!("{}-import", preview.inferred_skill_id))
+        } else {
+            preview.inferred_skill_id.clone()
         };
         let target_skill_id = fsutil::sanitize_id(&target_skill_id);
         if target_skill_id.is_empty() {
             return Err("Renamed skill id cannot be empty.".to_string());
         }
+        let dest = self.center_path()?.join(&target_skill_id);
+        let input = AddCenterSkillInput {
+            source_path: preview.skill_path.clone(),
+            source_type: "agent_import".into(),
+            source_uri: None,
+            imported_from_agent: Some(agent_id.to_string()),
+            imported_from_path: Some(preview.skill_path.clone()),
+            multi: None,
+            import_mode: Some("copy".into()),
+        };
+        if agent_id != SHARED_SKILLS_AGENT_ID {
+            self.adopt_owned_skill(&preview, &dest, &target_skill_id, option, &input)?;
+            return Ok(target_skill_id);
+        }
 
-        // 1. import into center (copy), recording agent_import source
-        let dest = center.join(&target_skill_id);
-        if agent_id == SHARED_SKILLS_AGENT_ID
-            && preview.center_has_same_id
-            && option != "overwrite_center"
-            && option != "rename"
-        {
+        let shared_root = self.home.join(".agents").join("skills");
+        ensure_shared_adopt_source_unchanged(&shared_root, src, &preview.hash)?;
+        if preview.center_has_same_id && option != "overwrite_center" && option != "rename" {
             let expected = preview.center_live_state.as_ref().ok_or_else(|| {
                 "Center skill state is unavailable; the shared source was preserved. Preview the adoption again."
                     .to_string()
             })?;
             ensure_shared_center_unchanged(&dest, expected)?;
         }
-        let mut wrote_center = if agent_id == SHARED_SKILLS_AGENT_ID {
-            prepare_shared_cleanup_destination(
-                &shared_root,
-                src,
-                &dest,
-                &preview.hash,
-                option == "import_cleanup",
-            )?
-        } else {
-            false
-        };
-        if dest.exists() {
-            if option == "overwrite_center" {
-                fsutil::remove_path(&dest)?;
-            } else if option == "rename" {
+        let detached_center = prepare_shared_cleanup_destination(
+            &shared_root,
+            src,
+            &dest,
+            &preview.hash,
+            option == "import_cleanup",
+        )?;
+        if dest.exists() && option != "overwrite_center" && option != "center_over_agent" {
+            if option == "rename" {
                 return Err(format!(
                     "A center skill already exists at '{}'.",
                     dest.display()
                 ));
-            } else if option == "center_over_agent" {
-                // Keep the center copy intact; the target replacement below will
-                // make the agent use this existing directory.
-            } else if !(preview.center_has_same_id && preview.can_quick_adopt) {
+            }
+            if !(preview.center_has_same_id && preview.can_quick_adopt) {
                 return Err(format!(
                     "A different center skill already exists at '{}'. Re-run preview and choose overwrite or rename.",
                     dest.display()
                 ));
-            } else {
-                // Same id + same hash: reuse the existing center copy instead of
-                // deleting and re-importing it.
             }
         }
         if !dest.exists() || option == "overwrite_center" {
-            fsutil::copy_dir_recursive(src, &dest)?;
-            wrote_center = true;
-        }
-        let expected_shared_center_state = if agent_id == SHARED_SKILLS_AGENT_ID {
-            Some(shared_center_live_state(&dest)?)
-        } else {
-            None
-        };
-        let record_center_import =
-            wrote_center || (agent_id == SHARED_SKILLS_AGENT_ID && option == "import_cleanup");
-        if record_center_import {
-            let now = db::now_iso();
-            let fm = fsutil::read_frontmatter(&dest);
-            let hash = fsutil::hash_dir(&dest);
-            let src_path_str = src.display().to_string();
-            let dest_path_str = dest.display().to_string();
-            self.db.transaction(|tx| {
-                upsert_skill_full(
-                    tx,
-                    &target_skill_id,
-                    fm.name().unwrap_or(&target_skill_id),
-                    fm.description(),
-                    "skill",
-                    &dest_path_str,
-                    &hash,
-                    &serde_json::to_value(&fm.map).map_err(|e| e.to_string())?,
-                    &now,
-                )?;
-                upsert_source(
-                    tx,
-                    &target_skill_id,
-                    "agent_import",
-                    None,
-                    None,
-                    Some(agent_id),
-                    Some(src_path_str.as_str()),
-                    "agentbro",
-                )?;
-                Ok(())
-            })?;
+            let fingerprint = distribution_target_fingerprint(&dest)?;
+            fsutil::replace_skill_directory_checked(
+                &dest,
+                |pending| fsutil::copy_dir_recursive(src, pending),
+                |previous| {
+                    ensure_shared_adopt_source_unchanged(&shared_root, src, &preview.hash)?;
+                    check_distribution_target(previous, &dest, Some(&fingerprint))
+                },
+                |()| self.record_source_after_write(&target_skill_id, &dest, src, &input, None),
+            )?;
+        } else if detached_center || option == "import_cleanup" {
+            self.record_source_after_write(&target_skill_id, &dest, src, &input, None)?;
         }
 
-        // 2. optionally replace agent file
-        match option {
-            "overwrite_center" | "rename" if agent_id == SHARED_SKILLS_AGENT_ID => {
-                ensure_shared_cleanup_ready(
-                    &shared_root,
-                    src,
-                    &preview.hash,
-                    &dest,
-                    expected_shared_center_state.as_ref(),
-                )?;
-                fsutil::remove_path(src)?;
-            }
-            "center_over_agent" if agent_id == SHARED_SKILLS_AGENT_ID => {
-                ensure_shared_cleanup_ready(
-                    &shared_root,
-                    src,
-                    &preview.hash,
-                    &dest,
-                    expected_shared_center_state.as_ref(),
-                )?;
-                fsutil::remove_path(src)?;
-            }
-            "import_keep" | "overwrite_center" | "rename" => {
-                let actual_mode = existing_target_mode(src);
-                self.upsert_target_managed(
-                    agent_id,
-                    &target_skill_id,
-                    src,
-                    actual_mode,
-                    actual_mode,
-                )?;
-            }
-            "import_link" => {
-                fsutil::remove_path(src)?;
-                let actual_mode = if fsutil::try_symlink(&dest, src)? {
-                    "link"
-                } else if self.effective_link_fail_policy()? == "copy" {
-                    fsutil::copy_dir_recursive(&dest, src)?;
-                    "copy"
-                } else {
-                    return Err(format!(
-                        "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
-                        src.display()
-                    ));
-                };
-                self.upsert_target_managed(agent_id, &target_skill_id, src, "link", actual_mode)?;
-            }
-            "center_over_agent" => {
-                fsutil::remove_path(src)?;
-                let actual_mode = if fsutil::try_symlink(&dest, src)? {
-                    "link"
-                } else if self.effective_link_fail_policy()? == "copy" {
-                    fsutil::copy_dir_recursive(&dest, src)?;
-                    "copy"
-                } else {
-                    return Err(format!(
-                        "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
-                        src.display()
-                    ));
-                };
-                self.upsert_target_managed(agent_id, &target_skill_id, src, "link", actual_mode)?;
-            }
-            "import_copy" => {
-                fsutil::remove_path(src)?;
-                fsutil::copy_dir_recursive(&dest, src)?;
-                self.upsert_target_managed(agent_id, &target_skill_id, src, "copy", "copy")?;
-            }
-            "import_cleanup" => {
-                if agent_id != SHARED_SKILLS_AGENT_ID {
-                    return Err(
-                        "Cleanup import is only available for shared .agents skills.".into(),
-                    );
-                }
-                ensure_shared_cleanup_ready(
-                    &shared_root,
-                    src,
-                    &preview.hash,
-                    &dest,
-                    expected_shared_center_state.as_ref(),
-                )?;
-                fsutil::remove_path(src)?;
-            }
-            _ => {}
-        }
-
-        // 3. clear the unmanaged record
+        let expected_center = shared_center_live_state(&dest)?;
+        ensure_shared_cleanup_ready(
+            &shared_root,
+            src,
+            &preview.hash,
+            &dest,
+            Some(&expected_center),
+        )?;
+        fsutil::remove_path(src)?;
         self.db.with_conn(|c| {
             c.execute(
                 "DELETE FROM unmanaged_items WHERE id = ?1",
-                params![unmanaged_id],
+                [&preview.unmanaged_id],
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            Ok(())
         })?;
         Ok(target_skill_id)
+    }
+
+    fn adopt_owned_skill(
+        &self,
+        preview: &AdoptPreview,
+        center: &Path,
+        skill_id: &str,
+        option: &str,
+        input: &AddCenterSkillInput,
+    ) -> Result<(), String> {
+        let agent_path = Path::new(&preview.skill_path);
+        let center_fingerprint = distribution_target_fingerprint(center)?;
+        let center_exists = center_fingerprint != "missing";
+        let write_center = option == "overwrite_center" || !center_exists;
+        if option == "center_over_agent" {
+            if !fsutil::is_skill_dir(center) {
+                return Err(format!(
+                    "Center skill '{}' is unavailable.",
+                    center.display()
+                ));
+            }
+        } else if center_exists && option != "overwrite_center" {
+            if option == "rename" {
+                return Err(format!(
+                    "A center skill already exists at '{}'.",
+                    center.display()
+                ));
+            }
+            if !(preview.center_has_same_id && preview.can_quick_adopt) {
+                return Err(format!(
+                    "A different center skill already exists at '{}'. Re-run preview and choose overwrite or rename.",
+                    center.display()
+                ));
+            }
+        }
+
+        let agent_fingerprint = distribution_target_fingerprint(agent_path)?;
+        let record = |install_mode, actual_mode| {
+            self.db.transaction(|tx| {
+                if write_center {
+                    Self::record_center_source(tx, skill_id, center, agent_path, input, None)?;
+                }
+                Self::record_managed_target(
+                    tx,
+                    &preview.agent_id,
+                    skill_id,
+                    agent_path,
+                    install_mode,
+                    actual_mode,
+                )?;
+                tx.execute(
+                    "DELETE FROM unmanaged_items WHERE id = ?1",
+                    [&preview.unmanaged_id],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+        };
+
+        let adopt_target = || {
+            if fsutil::hash_dir(agent_path) != preview.hash {
+                return Err(
+                    "Agent skill changed during adoption. Preview the adoption again.".into(),
+                );
+            }
+            let requested_mode = match option {
+                "import_link" | "center_over_agent" => "link",
+                "import_copy" => "copy",
+                _ => {
+                    let mode = existing_target_mode(agent_path);
+                    return record(mode, mode);
+                }
+            };
+            let already_linked =
+                agent_path.is_symlink() && !center.is_symlink() && paths_equal(agent_path, center);
+            if already_linked && requested_mode == "link" {
+                return record("link", "link");
+            }
+            if fsutil::is_path_within(agent_path, center) && !already_linked {
+                return Err(format!(
+                    "Center skill '{}' overlaps the Agent path '{}'.",
+                    center.display(),
+                    agent_path.display()
+                ));
+            }
+            let center_content = fsutil::hash_dir_contents(center);
+            fsutil::replace_skill_directory_checked(
+                agent_path,
+                |pending| {
+                    if requested_mode == "link" && fsutil::try_symlink(center, pending)? {
+                        return Ok("link");
+                    }
+                    if requested_mode == "link" && self.effective_link_fail_policy()? != "copy" {
+                        return Err(format!(
+                            "Could not create symlink at {}. Set link-fail policy to copy, or choose copy.",
+                            agent_path.display()
+                        ));
+                    }
+                    fsutil::copy_dir_recursive(center, pending)?;
+                    if fsutil::hash_dir_contents(pending) != center_content {
+                        return Err(
+                            "Center skill changed during adoption. Preview the adoption again."
+                                .to_string(),
+                        );
+                    }
+                    Ok("copy")
+                },
+                |previous| {
+                    if fsutil::hash_dir_contents(center) != center_content {
+                        return Err(
+                            "Center skill changed during adoption. Preview the adoption again."
+                                .into(),
+                        );
+                    }
+                    check_distribution_target(previous, agent_path, Some(&agent_fingerprint))
+                },
+                |actual_mode| record(requested_mode, actual_mode),
+            )
+        };
+
+        if write_center {
+            let agent_content = fsutil::hash_dir_contents(agent_path);
+            fsutil::replace_skill_directory_checked(
+                center,
+                |pending| {
+                    fsutil::copy_dir_recursive(agent_path, pending)?;
+                    if fsutil::hash_dir_contents(pending) != agent_content {
+                        return Err(
+                            "Agent skill changed during adoption. Preview the adoption again."
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                },
+                |previous| {
+                    check_distribution_target(agent_path, agent_path, Some(&agent_fingerprint))?;
+                    check_distribution_target(previous, center, Some(&center_fingerprint))
+                },
+                |()| adopt_target(),
+            )
+        } else {
+            check_distribution_target(center, center, Some(&center_fingerprint))?;
+            adopt_target()
+        }
     }
 
     pub fn delete_unmanaged_agent_skill(
@@ -4068,48 +4194,67 @@ impl Service {
         install_mode: &str,
         actual_mode: &str,
     ) -> Result<(), String> {
+        self.db.transaction(|tx| {
+            Self::record_managed_target(
+                tx,
+                agent_id,
+                skill_id,
+                target_path,
+                install_mode,
+                actual_mode,
+            )
+        })
+    }
+
+    fn record_managed_target(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        skill_id: &str,
+        target_path: &Path,
+        install_mode: &str,
+        actual_mode: &str,
+    ) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        let center_hash = self
-            .skill_row(skill_id)?
-            .map(|r| r.current_hash)
+        let center_hash = tx
+            .query_row(
+                "SELECT current_hash FROM skills WHERE id = ?1",
+                [skill_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
             .unwrap_or_default();
         let now = db::now_iso();
-        let current_hash = if actual_mode == "copy" {
-            Some(fsutil::hash_dir(target_path))
-        } else {
-            None
-        };
-        self.db.transaction(|tx| {
-            tx.execute(
-                "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode, actual_mode, source_hash, current_hash, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)
-                 ON CONFLICT(skill_id, agent_id, target_path) DO UPDATE SET install_mode = excluded.install_mode, actual_mode = excluded.actual_mode, source_hash = excluded.source_hash, current_hash = excluded.current_hash, updated_at = excluded.updated_at",
-                params![
-                    format!("tgt-{}", uuid_short()),
-                    skill_id,
-                    agent_id,
-                    target_path.display().to_string(),
-                    install_mode,
-                    actual_mode,
-                    center_hash,
-                    current_hash,
-                    now
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
-                 SELECT 'clm-' || ?1, id, 'direct', NULL, ?2 FROM skill_targets
-                 WHERE skill_id = ?3 AND agent_id = ?4 AND target_path = ?5
-                   AND NOT EXISTS (
-                     SELECT 1 FROM skill_target_claims c
-                     WHERE c.target_id = skill_targets.id AND c.claim_type = 'direct'
-                   )",
-                params![uuid_short(), now, skill_id, agent_id, target_path.display().to_string()],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })?;
+        let current_hash = (actual_mode == "copy").then(|| fsutil::hash_dir(target_path));
+
+        tx.execute(
+            "INSERT INTO skill_targets(id, skill_id, agent_id, target_path, install_mode, actual_mode, source_hash, current_hash, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', ?9, ?9)
+             ON CONFLICT(skill_id, agent_id, target_path) DO UPDATE SET install_mode = excluded.install_mode, actual_mode = excluded.actual_mode, source_hash = excluded.source_hash, current_hash = excluded.current_hash, updated_at = excluded.updated_at",
+            params![
+                format!("tgt-{}", uuid_short()),
+                skill_id,
+                agent_id,
+                target_path.display().to_string(),
+                install_mode,
+                actual_mode,
+                center_hash,
+                current_hash,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
+             SELECT 'clm-' || ?1, id, 'direct', NULL, ?2 FROM skill_targets
+             WHERE skill_id = ?3 AND agent_id = ?4 AND target_path = ?5
+               AND NOT EXISTS (
+                 SELECT 1 FROM skill_target_claims c
+                 WHERE c.target_id = skill_targets.id AND c.claim_type = 'direct'
+               )",
+            params![uuid_short(), now, skill_id, agent_id, target_path.display().to_string()],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -5174,13 +5319,7 @@ impl Service {
                 .center_import_lock
                 .lock()
                 .map_err(|error| error.to_string())?;
-            let current = self.read_skill_pack_fingerprints(skill_ids, include_sources, false)?;
-            if current.iter().any(|member| member.missing) {
-                self.scan_center_into_db()?;
-                self.read_skill_pack_fingerprints(skill_ids, include_sources, false)?
-            } else {
-                current
-            }
+            self.read_current_pack_fingerprints(skill_ids, include_sources, false)?
         };
         if include_sources {
             super::pack_manifest::verify_export_sources(&mut current, fetch);
@@ -5270,23 +5409,33 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        self.read_archive_skill_pack_fingerprints(skill_ids)
+        self.read_current_pack_fingerprints(skill_ids, false, true)
     }
 
-    fn read_archive_skill_pack_fingerprints(
+    fn read_current_pack_fingerprints(
         &self,
         skill_ids: &[String],
+        include_sources: bool,
+        archive_review: bool,
     ) -> Result<Vec<SkillPackFingerprint>, String> {
-        let mut current = self.read_skill_pack_fingerprints(skill_ids, false, true)?;
+        let mut current =
+            self.read_skill_pack_fingerprints(skill_ids, include_sources, archive_review)?;
         let mut live_ids = BTreeMap::new();
         if current.iter().any(|member| member.missing) {
             for id in self.scan_center_into_db()? {
                 live_ids.insert(id.to_lowercase(), id);
             }
-            current = self.read_skill_pack_fingerprints(skill_ids, false, true)?;
+            current =
+                self.read_skill_pack_fingerprints(skill_ids, include_sources, archive_review)?;
         }
-        let names = archive_destination_names(&self.center_path()?)?;
-        for member in &mut current {
+        if !archive_review && !current.iter().any(|member| member.missing) {
+            return Ok(current);
+        }
+        let names = pack_destination_names(&self.center_path()?)?;
+        for member in current
+            .iter_mut()
+            .filter(|member| archive_review || member.missing)
+        {
             let id = &member.skill_id;
             let key = id.to_lowercase();
             let occupied = names
@@ -5320,11 +5469,8 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        let current = if archive_review {
-            self.read_archive_skill_pack_fingerprints(&manifest.skill_ids)?
-        } else {
-            self.read_skill_pack_fingerprints(&manifest.skill_ids, false, false)?
-        };
+        let current =
+            self.read_current_pack_fingerprints(&manifest.skill_ids, false, archive_review)?;
         super::pack_manifest::validate_review(
             &manifest,
             reviewed,
@@ -5404,7 +5550,7 @@ impl Service {
             .collect::<BTreeMap<_, _>>();
         let center = self.center_path()?;
         std::fs::create_dir_all(&center).map_err(|error| error.to_string())?;
-        let names = archive_destination_names(&center)?;
+        let names = pack_destination_names(&center)?;
         let mut errors = BTreeMap::new();
         for member in members {
             let result = (|| {
@@ -5471,10 +5617,7 @@ impl Service {
             .ok_or("The Skill has no pinned GitHub source.")?;
         let expected = &manifest.skill_fingerprints[skill_id];
         let skill_ids = [skill_id.to_string()];
-        let missing = |members: &[SkillPackFingerprint]| members.iter().all(|item| item.missing);
-        if !missing(&self.skill_pack_fingerprints(&skill_ids, false)?) {
-            return Err("The Skill already exists in the selected library.".to_string());
-        }
+        ensure_pack_restore_destinations(&self.skill_pack_fingerprints(&skill_ids, false)?)?;
 
         let (checkout, _checkout_directory) = fetch(&source.git_url(), &source.commit)?;
         let repository = super::pack_manifest::verified_checkout(&checkout, &source.commit)?;
@@ -5483,10 +5626,9 @@ impl Service {
             .center_import_lock
             .lock()
             .map_err(|error| error.to_string())?;
-        self.scan_center_into_db()?;
-        if !missing(&self.read_skill_pack_fingerprints(&skill_ids, false, false)?) {
-            return Err("The Skill already exists in the selected library.".to_string());
-        }
+        ensure_pack_restore_destinations(
+            &self.read_current_pack_fingerprints(&skill_ids, false, false)?,
+        )?;
         let center = self.center_path()?;
         std::fs::create_dir_all(&center).map_err(|error| error.to_string())?;
         let staging = TempInstallDir::create_hidden_in(&center)?;
@@ -5677,10 +5819,12 @@ impl Service {
         deduplicate_skill_target_agents(&mut agents);
         let mut results = Vec::new();
         for agent_id in agents {
-            self.mark_pack_agent_status(pack_id, &agent_id, revision, "syncing", None)?;
-            match self.sync_skill_pack_to_agent(pack_id, &agent_id) {
+            self.mark_pack_agent_status(pack_id, &agent_id, 0, "syncing", None)?;
+            match self
+                .install_missing_pack_members(pack_id, &agent_id)
+                .and_then(|()| self.finish_pack_agent_sync(pack_id, &agent_id, revision))
+            {
                 Ok(()) => {
-                    self.mark_pack_agent_status(pack_id, &agent_id, revision, "synced", None)?;
                     results.push(SkillPackSyncAgentResult {
                         agent_id: agent_id.clone(),
                         display_name: agent_meta::display_name(&agent_id),
@@ -5689,13 +5833,7 @@ impl Service {
                     });
                 }
                 Err(error) => {
-                    self.mark_pack_agent_status(
-                        pack_id,
-                        &agent_id,
-                        revision.saturating_sub(1),
-                        "failed",
-                        Some(&error),
-                    )?;
+                    self.mark_pack_agent_status(pack_id, &agent_id, 0, "failed", Some(&error))?;
                     results.push(SkillPackSyncAgentResult {
                         agent_id: agent_id.clone(),
                         display_name: agent_meta::display_name(&agent_id),
@@ -5705,7 +5843,7 @@ impl Service {
                 }
             }
         }
-        let status = self.update_pack_rollup_status(pack_id, revision)?;
+        let status = self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)?;
         self.refresh_snapshot_best_effort();
         Ok(SkillPackSyncResult {
             pack_id: pack_id.to_string(),
@@ -5716,61 +5854,35 @@ impl Service {
         })
     }
 
-    fn sync_skill_pack_to_agent(&self, pack_id: &str, agent_id: &str) -> Result<(), String> {
+    fn install_missing_pack_members(&self, pack_id: &str, agent_id: &str) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
         let member_ids = self.pack_member_skill_ids(pack_id)?;
-        let member_set: BTreeSet<String> = member_ids.iter().cloned().collect();
-        let claimed_targets: Vec<(String, String, String, String)> = self.db.with_conn(|c| {
+        let satisfied_member_ids = self.db.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT DISTINCT t.id, t.skill_id, t.target_path, t.status
+                    "SELECT t.skill_id, t.target_path
                      FROM skill_target_claims c
                      JOIN skill_targets t ON t.id = c.target_id
-                     WHERE c.pack_id = ?1 AND t.agent_id = ?2",
+                     WHERE c.pack_id = ?1 AND t.agent_id = ?2 AND t.status = 'ok'",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![pack_id, agent_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
+            let mut satisfied = BTreeSet::new();
             for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
-            Ok(out)
-        })?;
-
-        let mut satisfied_member_ids = BTreeSet::new();
-        for (target_id, skill_id, target_path, status) in claimed_targets {
-            if member_set.contains(&skill_id) {
-                if status == "ok"
-                    && !matches!(
-                        inspect_path(Path::new(&target_path)),
-                        PathKind::Missing | PathKind::BrokenSymlink
-                    )
-                {
-                    satisfied_member_ids.insert(skill_id);
+                let (skill_id, target_path) = row.map_err(|e| e.to_string())?;
+                if !matches!(
+                    inspect_path(Path::new(&target_path)),
+                    PathKind::Missing | PathKind::BrokenSymlink
+                ) {
+                    satisfied.insert(skill_id);
                 }
-                continue;
             }
-
-            self.db.with_conn(|c| {
-                c.execute(
-                    "DELETE FROM skill_target_claims WHERE target_id = ?1 AND pack_id = ?2",
-                    params![target_id, pack_id],
-                )
-                .map_err(|e| e.to_string())
-            })?;
-            if self.count_claims(&target_id)? == 0 {
-                self.remove_target_completely(&target_id)?;
-            }
-        }
+            Ok(satisfied)
+        })?;
 
         let changed_member_ids = member_ids
             .into_iter()
@@ -5799,6 +5911,38 @@ impl Service {
         Ok(())
     }
 
+    fn finish_pack_agent_sync(
+        &self,
+        pack_id: &str,
+        agent_id: &str,
+        revision: i64,
+    ) -> Result<(), String> {
+        if pack_id == DEFAULT_SKILL_PACK_ID {
+            return self.mark_pack_agent_status(pack_id, agent_id, revision, "synced", None);
+        }
+        let agent_id = agent_meta::skill_target_owner(agent_id);
+        self.pack_removal_transaction(|tx, stage| {
+            let current_revision: i64 = tx
+                .query_row(
+                    "SELECT revision FROM skill_packs WHERE id = ?1",
+                    [pack_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if current_revision != revision {
+                return Err(
+                    "Skill Pack membership changed. Sync the current revision again.".into(),
+                );
+            }
+            for claim in
+                pack_removal_claims(tx, pack_id, PackClaimScope::ObsoleteForAgent(agent_id))?
+            {
+                self.remove_pack_claim(tx, &claim, false, stage)?;
+            }
+            Self::write_pack_agent_status(tx, pack_id, agent_id, revision, "synced", None)
+        })
+    }
+
     fn mark_pack_agents_pending(
         &self,
         pack_id: &str,
@@ -5807,18 +5951,6 @@ impl Service {
     ) -> Result<(), String> {
         for agent_id in agent_ids {
             self.mark_pack_agent_status(pack_id, agent_id, synced_revision, "pending", None)?;
-        }
-        Ok(())
-    }
-
-    fn mark_pack_agents_synced(
-        &self,
-        pack_id: &str,
-        agent_ids: &[String],
-        synced_revision: i64,
-    ) -> Result<(), String> {
-        for agent_id in agent_ids {
-            self.mark_pack_agent_status(pack_id, agent_id, synced_revision, "synced", None)?;
         }
         Ok(())
     }
@@ -5832,21 +5964,32 @@ impl Service {
         error: Option<&str>,
     ) -> Result<(), String> {
         let agent_id = agent_meta::skill_target_owner(agent_id);
-        let now = db::now_iso();
         self.db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO skill_pack_agent_syncs(pack_id, agent_id, synced_revision, status, error, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(pack_id, agent_id) DO UPDATE SET
-                   synced_revision = excluded.synced_revision,
-                   status = excluded.status,
-                   error = excluded.error,
-                   updated_at = excluded.updated_at",
-                params![pack_id, agent_id, synced_revision, status, error, now],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
+            Self::write_pack_agent_status(c, pack_id, agent_id, synced_revision, status, error)
         })
+    }
+
+    fn write_pack_agent_status(
+        conn: &rusqlite::Connection,
+        pack_id: &str,
+        agent_id: &str,
+        synced_revision: i64,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO skill_pack_agent_syncs(pack_id, agent_id, synced_revision, status, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pack_id, agent_id) DO UPDATE SET
+               synced_revision = CASE WHEN excluded.status = 'synced' THEN excluded.synced_revision
+                                      ELSE skill_pack_agent_syncs.synced_revision END,
+               status = excluded.status,
+               error = excluded.error,
+               updated_at = excluded.updated_at",
+            params![pack_id, agent_id, synced_revision, status, error, db::now_iso()],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     fn update_pack_rollup_status(&self, pack_id: &str, revision: i64) -> Result<String, String> {
@@ -5932,83 +6075,108 @@ impl Service {
         if !preview.blockers.is_empty() && preview.blocker_decisions.is_empty() {
             return Ok(preview);
         }
-        let result = self.execute_distribute_skill_internal(
-            preview,
-            ClaimOrigin::Pack(pack_id.to_string()),
-            false,
-        )?;
-        self.scan_all_agents_into_db()?;
-        let sync = if pack_id != DEFAULT_SKILL_PACK_ID && result.blockers.is_empty() {
-            self.mark_pack_agents_synced(pack_id, &result.target_agents, revision)
-                .and_then(|()| {
-                    self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)
-                        .map(|_| ())
-                })
-        } else {
-            Ok(())
-        };
+        let result = (|| {
+            if pack_id != DEFAULT_SKILL_PACK_ID {
+                self.mark_pack_agents_pending(pack_id, &preview.target_agents, 0)?;
+            }
+            let result = self.execute_distribute_skill_internal(
+                preview,
+                ClaimOrigin::Pack(pack_id.to_string()),
+                false,
+            )?;
+            self.scan_all_agents_into_db()?;
+            if pack_id != DEFAULT_SKILL_PACK_ID {
+                for agent_id in &result.target_agents {
+                    if !result
+                        .changes
+                        .iter()
+                        .any(|change| change.agent_id == *agent_id && change.action == "skip")
+                    {
+                        self.finish_pack_agent_sync(pack_id, agent_id, revision)?;
+                    }
+                }
+                self.update_pack_rollup_status(pack_id, self.pack_revision(pack_id)?)?;
+            }
+            Ok(result)
+        })();
         self.refresh_snapshot_best_effort();
-        sync?;
-        Ok(result)
+        result
     }
 
-    /// Revoke a pack from an agent: remove only the pack's claims; delete the
-    /// target file only if no claims remain.
+    fn pack_removal_transaction<T>(
+        &self,
+        operation: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &mut fsutil::StageSkillRemoval<'_>,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.db.with_conn(|conn| {
+            fsutil::with_staged_skill_removals(|stage| {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|error| error.to_string())?;
+                let result = operation(&tx, stage)?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(result)
+            })
+        })
+    }
+
+    fn remove_pack_claim(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        claim: &PackRemovalClaim,
+        keep_standalone: bool,
+        stage: &mut fsutil::StageSkillRemoval<'_>,
+    ) -> Result<bool, String> {
+        if !keep_standalone && !claim.has_other_claims {
+            self.remove_target_with_claims(
+                tx,
+                &claim.target_id,
+                &claim.agent_id,
+                &claim.target_path,
+                stage,
+            )?;
+            return Ok(true);
+        }
+        if keep_standalone {
+            insert_target_claim(tx, &claim.target_id, &ClaimOrigin::Direct, &db::now_iso())?;
+        }
+        tx.execute("DELETE FROM skill_target_claims WHERE id = ?1", [&claim.id])
+            .map_err(|error| error.to_string())?;
+        Ok(false)
+    }
+
     pub fn remove_skill_pack_from_agent(
         &self,
         pack_id: &str,
         agent_id: &str,
     ) -> Result<RevokeResult, String> {
-        let claims = self.db.with_conn(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT c.id, c.target_id FROM skill_target_claims c
-                     JOIN skill_targets t ON t.id = c.target_id
-                     WHERE c.pack_id = ?1 AND t.agent_id = ?2",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(
-                    params![pack_id, agent_meta::skill_target_owner(agent_id)],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .map_err(|e| e.to_string())?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r.map_err(|e| e.to_string())?);
+        let owner = agent_meta::skill_target_owner(agent_id);
+        let result = self.pack_removal_transaction(|tx, stage| {
+            let claims = pack_removal_claims(tx, pack_id, PackClaimScope::Agent(owner))?;
+            let mut removed_targets = 0;
+            for claim in &claims {
+                removed_targets += usize::from(self.remove_pack_claim(tx, claim, false, stage)?);
             }
-            Ok(v)
+            tx.execute(
+                "DELETE FROM skill_pack_agent_syncs WHERE pack_id = ?1 AND agent_id = ?2",
+                params![pack_id, owner],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(RevokeResult {
+                pack_id: pack_id.to_string(),
+                agent_id: agent_id.to_string(),
+                removed_claims: claims.len(),
+                removed_targets,
+                preserved_targets: claims.len() - removed_targets,
+            })
         })?;
-
-        let mut removed_claims = 0usize;
-        let mut removed_targets = 0usize;
-        let mut preserved_targets = 0usize;
-        for (claim_id, target_id) in &claims {
-            self.db.with_conn(|c| {
-                c.execute(
-                    "DELETE FROM skill_target_claims WHERE id = ?1",
-                    params![claim_id],
-                )
-                .map_err(|e| e.to_string())
-            })?;
-            removed_claims += 1;
-            let remaining = self.count_claims(target_id)?;
-            if remaining == 0 {
-                self.remove_target_completely(target_id)?;
-                removed_targets += 1;
-            } else {
-                preserved_targets += 1;
-            }
+        if let Err(error) = self.scan_one_agent_into_db(agent_id) {
+            log::warn!("Could not refresh Agent '{agent_id}' after Skill Pack revocation: {error}");
         }
-        self.scan_one_agent_into_db(agent_id)?;
         self.refresh_snapshot_best_effort();
-        Ok(RevokeResult {
-            pack_id: pack_id.to_string(),
-            agent_id: agent_id.to_string(),
-            removed_claims,
-            removed_targets,
-            preserved_targets,
-        })
+        Ok(result)
     }
 
     pub fn remove_skill_from_pack(
@@ -6020,53 +6188,26 @@ impl Service {
         if pack_id == DEFAULT_SKILL_PACK_ID {
             return Err("全量技能包始终包含中心库全部 Skills，不能编辑成员。".to_string());
         }
-        // Are there pack claims for this skill under this pack?
-        let applied = self.pack_applied_agent_count(pack_id)?;
-        if applied > 0 {
-            // revoke this skill's pack claims across all agents
-            let targets = self.db.with_conn(|c| {
-                let mut stmt = c
-                    .prepare(
-                        "SELECT t.id, t.agent_id FROM skill_target_claims c
-                         JOIN skill_targets t ON t.id = c.target_id
-                         WHERE c.pack_id = ?1 AND t.skill_id = ?2",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![pack_id, skill_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| e.to_string())?;
-                let mut v = Vec::new();
-                for r in rows {
-                    v.push(r.map_err(|e| e.to_string())?);
-                }
-                Ok(v)
-            })?;
-            for (target_id, agent_id) in targets {
-                if !also_remove_targets {
-                    self.ensure_direct_claim_for_target(&target_id)?;
-                }
-                self.db.with_conn(|c| {
-                    c.execute(
-                        "DELETE FROM skill_target_claims WHERE target_id = ?1 AND pack_id = ?2",
-                        params![target_id, pack_id],
-                    )
-                    .map_err(|e| e.to_string())
-                })?;
-                if also_remove_targets && self.count_claims(&target_id)? == 0 {
-                    self.remove_target_completely(&target_id)?;
-                }
-                self.scan_one_agent_into_db(&agent_id)?;
+        let agents = self.pack_removal_transaction(|tx, stage| {
+            let mut agents = BTreeSet::new();
+            for claim in pack_removal_claims(tx, pack_id, PackClaimScope::Member(skill_id))? {
+                self.remove_pack_claim(tx, &claim, !also_remove_targets, stage)?;
+                agents.insert(claim.agent_id);
             }
-        }
-        self.db.with_conn(|c| {
-            c.execute(
+            tx.execute(
                 "DELETE FROM skill_pack_members WHERE pack_id = ?1 AND skill_id = ?2",
                 params![pack_id, skill_id],
             )
-            .map_err(|e| e.to_string())
+            .map_err(|error| error.to_string())?;
+            Ok(agents)
         })?;
+        for agent_id in agents {
+            if let Err(error) = self.scan_one_agent_into_db(&agent_id) {
+                log::warn!(
+                    "Could not refresh Agent '{agent_id}' after Skill Pack member removal: {error}"
+                );
+            }
+        }
         self.refresh_snapshot_best_effort();
         Ok(())
     }
@@ -6505,6 +6646,7 @@ struct ProjectRow {
     created_at: String,
     updated_at: String,
     last_scanned_at: Option<String>,
+    pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6971,7 +7113,22 @@ fn read_relative_file(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>, String
         .map_err(|e| format!("read {}: {}", path.display(), e))
 }
 
-fn archive_destination_names(center: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+fn ensure_pack_restore_destinations(members: &[SkillPackFingerprint]) -> Result<(), String> {
+    for member in members {
+        if let Some(occupied) = &member.occupied_by {
+            return Err(format!(
+                "The destination for '{}' is occupied by '{occupied}'.",
+                member.skill_id
+            ));
+        }
+        if !member.missing {
+            return Err("The Skill already exists in the selected library.".into());
+        }
+    }
+    Ok(())
+}
+
+fn pack_destination_names(center: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let entries = match std::fs::read_dir(center) {
         Ok(entries) => entries,
@@ -7039,6 +7196,69 @@ fn migrate_center_skills_best_effort(source: &Path, target: &Path) {
     }
 }
 
+fn pack_removal_claims(
+    conn: &rusqlite::Connection,
+    pack_id: &str,
+    scope: PackClaimScope<'_>,
+) -> Result<Vec<PackRemovalClaim>, String> {
+    let (condition, value) = match scope {
+        PackClaimScope::Agent(agent) => ("t.agent_id = ?2", agent),
+        PackClaimScope::Member(skill) => ("t.skill_id = ?2", skill),
+        PackClaimScope::ObsoleteForAgent(agent) => (
+            "t.agent_id = ?2 AND NOT EXISTS (
+                SELECT 1 FROM skill_pack_members m WHERE m.pack_id = ?1 AND m.skill_id = t.skill_id
+             )",
+            agent,
+        ),
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT c.id, t.id, t.agent_id, t.target_path, EXISTS (
+                SELECT 1 FROM skill_target_claims other
+                WHERE other.target_id = t.id AND other.id <> c.id
+             )
+             FROM skill_target_claims c JOIN skill_targets t ON t.id = c.target_id
+             WHERE c.pack_id = ?1 AND {condition}
+             ORDER BY t.agent_id, t.target_path",
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![pack_id, value], |row| {
+            Ok(PackRemovalClaim {
+                id: row.get(0)?,
+                target_id: row.get(1)?,
+                agent_id: row.get(2)?,
+                target_path: row.get(3)?,
+                has_other_claims: row.get(4)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())
+}
+
+fn insert_target_claim(
+    connection: &rusqlite::Connection,
+    target_id: &str,
+    origin: &ClaimOrigin,
+    now: &str,
+) -> Result<(), String> {
+    let (claim_type, pack_id) = match origin {
+        ClaimOrigin::Direct => ("direct", None),
+        ClaimOrigin::Pack(id) => ("pack", Some(id)),
+    };
+    connection.execute(
+        "INSERT OR IGNORE INTO skill_target_claims(id, target_id, claim_type, pack_id, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM skill_target_claims
+             WHERE target_id = ?2 AND claim_type = ?3 AND pack_id IS ?4
+         )",
+        params![format!("clm-{}", uuid_short()), target_id, claim_type, pack_id, now],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn distribution_target_fingerprint(path: &Path) -> Result<String, String> {
     let inspect_error = |error| format!("Inspect Skill target '{}': {error}", path.display());
     let file_type = match path.symlink_metadata() {
@@ -7068,12 +7288,20 @@ fn distribution_target_fingerprint(path: &Path) -> Result<String, String> {
 }
 
 fn ensure_reviewed_distribution_target(path: &Path, expected: Option<&str>) -> Result<(), String> {
-    if expected == Some(distribution_target_fingerprint(path)?.as_str()) {
+    check_distribution_target(path, path, expected)
+}
+
+fn check_distribution_target(
+    current: &Path,
+    target: &Path,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    if expected == Some(distribution_target_fingerprint(current)?.as_str()) {
         return Ok(());
     }
     Err(format!(
         "Skill target '{}' changed. Preview distribution again.",
-        path.display()
+        target.display()
     ))
 }
 
@@ -7168,14 +7396,6 @@ fn unique_skill_ids(skill_ids: Vec<String>) -> Vec<String> {
         }
     }
     unique
-}
-
-fn project_id_for_path(path: &Path) -> String {
-    let normalized = fsutil::normalized_path(path);
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.to_string_lossy().as_bytes());
-    let digest = fsutil::hex_encode(&hasher.finalize());
-    format!("project-{}", &digest[..16])
 }
 
 fn project_name_for_path(path: &Path) -> String {
@@ -7274,124 +7494,326 @@ fn project_agent_issue(agent_id: &str, kind: &str, path: &Path) -> ProjectHealth
     }
 }
 
-fn project_agent_skills_dir(root: &Path, agent_id: &str) -> Result<PathBuf, String> {
-    match agent_id {
-        "claude-code" => Ok(root.join(".claude").join("skills")),
-        "codex" => Ok(root.join(".agents").join("skills")),
-        "kimi" => Ok(root.join(".kimi-code").join("skills")),
-        other => Err(format!(
-            "Project-level skills are not supported for {other} yet."
-        )),
+fn project_agent_skills_dir(root: &Path, agent_id: &str, create: bool) -> Result<PathBuf, String> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    let config_dir = match agent_id {
+        "claude-code" => ".claude",
+        "codex" => ".agents",
+        "kimi" => ".kimi-code",
+        other => {
+            return Err(format!(
+                "Project-level skills are not supported for {other} yet."
+            ))
+        }
+    };
+    if root.canonicalize().ok().as_deref() != Some(root) || !root.is_dir() {
+        return Err(
+            "The registered project directory is unavailable or points to a different location."
+                .to_string(),
+        );
+    }
+
+    let mut path = root.to_path_buf();
+    for segment in [config_dir, "skills"] {
+        let candidate = path.join(segment);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(error) if create && error.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(&candidate) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(format!("Create {}: {error}", candidate.display())),
+                }
+            }
+            Err(error) => return Err(format!("Inspect {}: {error}", candidate.display())),
+        }
+        path = candidate
+            .canonicalize()
+            .map_err(|error| format!("Resolve {}: {error}", candidate.display()))?;
+        if !path.starts_with(root) || (segment == "skills" && path == root) {
+            return Err(format!(
+                "The project Skills path points outside the project directory: {}",
+                candidate.display()
+            ));
+        }
+        if !path.is_dir() {
+            return Err(format!(
+                "Project Skills path is not a directory: {}",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn existing_config_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ProjectConfigSections {
+    Mcp,
+    Plugins,
+    McpAndPlugins,
+}
+
+struct ProjectConfigInventory<'a> {
+    agent_id: &'a str,
+    mcp_servers: BTreeMap<String, McpServerStatus>,
+    plugins: BTreeMap<String, PluginStatus>,
+    health: Vec<ProjectHealthIssue>,
+}
+
+impl<'a> ProjectConfigInventory<'a> {
+    fn new(agent_id: &'a str) -> Self {
+        Self {
+            agent_id,
+            mcp_servers: BTreeMap::new(),
+            plugins: BTreeMap::new(),
+            health: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, kind: &str, path: &Path, reason: &str) {
+        self.health.push(ProjectHealthIssue {
+            agent_id: Some(self.agent_id.to_string()),
+            kind: kind.to_string(),
+            severity: "warning".to_string(),
+            message: format!(
+                "{} · {} ({})",
+                agent_meta::display_name(self.agent_id),
+                reason,
+                path.display()
+            ),
+        });
+    }
+
+    fn read_document(&mut self, path: &Path, is_toml: bool) -> Option<serde_json::Value> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                self.warn(
+                    "invalid_project_resource",
+                    path,
+                    "Expected a regular configuration file",
+                );
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                self.warn(
+                    "unreadable_project_resource",
+                    path,
+                    "Cannot access project configuration",
+                );
+                return None;
+            }
+        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(_) => {
+                self.warn(
+                    "unreadable_project_resource",
+                    path,
+                    "Cannot read project configuration",
+                );
+                return None;
+            }
+        };
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let document: Option<serde_json::Value> = if content.trim().is_empty() {
+            Some(serde_json::json!({}))
+        } else if is_toml {
+            toml::from_str(content).ok()
+        } else {
+            serde_json::from_str(content).ok()
+        };
+        if document.as_ref().is_some_and(serde_json::Value::is_object) {
+            return document;
+        }
+        let format = if is_toml { "TOML" } else { "JSON" };
+        self.warn(
+            "invalid_project_config",
+            path,
+            &format!("Invalid project {format} configuration"),
+        );
+        None
+    }
+
+    fn scan(&mut self, path: &Path, sections: ProjectConfigSections) {
+        let is_toml = path
+            .extension()
+            .is_some_and(|extension| extension == "toml");
+        let Some(document) = self.read_document(path, is_toml) else {
+            return;
+        };
+        if matches!(
+            sections,
+            ProjectConfigSections::Mcp | ProjectConfigSections::McpAndPlugins
+        ) {
+            let servers = if is_toml {
+                document.get("mcp_servers")
+            } else {
+                document
+                    .get("mcpServers")
+                    .or_else(|| document.get("mcp_servers"))
+            };
+            if let Some(servers) = servers {
+                self.scan_mcp(path, servers);
+            }
+        }
+        if matches!(
+            sections,
+            ProjectConfigSections::Plugins | ProjectConfigSections::McpAndPlugins
+        ) {
+            let key = if is_toml { "plugins" } else { "enabledPlugins" };
+            if let Some(plugins) = document.get(key) {
+                self.scan_plugins(path, plugins, is_toml);
+            }
+        }
+    }
+
+    fn scan_mcp(&mut self, path: &Path, servers: &serde_json::Value) {
+        let Some(entries) = servers.as_object() else {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project MCP configuration",
+            );
+            return;
+        };
+        let mut malformed = false;
+        for (name, config) in entries {
+            if !config.is_object() {
+                malformed = true;
+                continue;
+            }
+            let setting = |key| config.get(key).map_or(Some(""), serde_json::Value::as_str);
+            let connection = match (setting("command"), setting("url")) {
+                (Some(command), Some(url))
+                    if !command.trim().is_empty() && url.trim().is_empty() =>
+                {
+                    Some(command.to_string())
+                }
+                (Some(command), Some(url))
+                    if command.trim().is_empty() && !url.trim().is_empty() =>
+                {
+                    project_mcp_url(url)
+                }
+                _ => None,
+            };
+            let args = match config.get("args") {
+                Some(args) => args.as_array().and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                }),
+                None => Some(Vec::new()),
+            };
+            let valid = args.is_some() && connection.is_some();
+            malformed |= !valid;
+            self.mcp_servers.insert(
+                name.clone(),
+                McpServerStatus {
+                    name: name.clone(),
+                    command: if valid {
+                        connection.unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    args: if valid {
+                        args.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    valid,
+                    message: if valid {
+                        "configured"
+                    } else {
+                        "Expected a command with string arguments or an HTTP URL"
+                    }
+                    .to_string(),
+                },
+            );
+        }
+        if malformed {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project MCP configuration",
+            );
+        }
+    }
+
+    fn scan_plugins(&mut self, path: &Path, plugins: &serde_json::Value, is_toml: bool) {
+        let Some(entries) = plugins.as_object() else {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project plugin configuration",
+            );
+            return;
+        };
+        let mut malformed = false;
+        for (id, config) in entries {
+            let enabled = if is_toml {
+                config.as_object().and_then(|settings| {
+                    settings
+                        .get("enabled")
+                        .map_or(Some(true), serde_json::Value::as_bool)
+                })
+            } else {
+                config.as_bool()
+            };
+            let Some(enabled) = enabled else {
+                malformed = true;
+                continue;
+            };
+            self.plugins.insert(
+                id.clone(),
+                PluginStatus {
+                    id: id.clone(),
+                    name: id.clone(),
+                    version: None,
+                    enabled,
+                    source: Some(
+                        if is_toml {
+                            "project-config"
+                        } else {
+                            "project-settings"
+                        }
+                        .to_string(),
+                    ),
+                },
+            );
+        }
+        if malformed {
+            self.warn(
+                "invalid_project_config",
+                path,
+                "Invalid project plugin configuration",
+            );
+        }
     }
 }
 
-fn read_json_mcp_servers_path(path: &Path) -> Vec<McpServerStatus> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(servers) = json
-        .get("mcpServers")
-        .or_else(|| json.get("mcp_servers"))
-        .and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    servers
-        .iter()
-        .map(|(name, cfg)| {
-            let command = cfg
-                .get("command")
-                .and_then(|value| value.as_str())
-                .or_else(|| cfg.get("url").and_then(|value| value.as_str()))
-                .unwrap_or("")
-                .to_string();
-            let args = cfg
-                .get("args")
-                .and_then(|value| value.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let valid = !command.is_empty();
-            McpServerStatus {
-                name: name.clone(),
-                command,
-                args,
-                valid,
-                message: if valid {
-                    "configured".to_string()
-                } else {
-                    "missing command".to_string()
-                },
-            }
-        })
-        .collect()
-}
-
-fn read_toml_mcp_servers_path(path: &Path) -> Vec<McpServerStatus> {
-    crate::skills::codex_config::read_mcp_servers_path(path)
-        .into_iter()
-        .map(|server| {
-            let valid = !server.command.is_empty();
-            McpServerStatus {
-                name: server.name,
-                command: server.command,
-                args: server.args,
-                valid,
-                message: if valid {
-                    "configured".to_string()
-                } else {
-                    "missing command".to_string()
-                },
-            }
-        })
-        .collect()
-}
-
-fn read_claude_project_plugins_path(path: &Path) -> Vec<PluginStatus> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(plugins) = json
-        .get("enabledPlugins")
-        .and_then(|value| value.as_object())
-    else {
-        return Vec::new();
-    };
-    plugins
-        .iter()
-        .filter_map(|(id, enabled)| {
-            enabled.as_bool().map(|enabled| PluginStatus {
-                id: id.clone(),
-                name: id.clone(),
-                version: None,
-                enabled,
-                source: Some("project-settings".to_string()),
-            })
-        })
-        .collect()
-}
-
-fn read_codex_project_plugins_path(path: &Path) -> Vec<PluginStatus> {
-    crate::skills::codex_config::read_project_plugins_path(path)
-        .into_iter()
-        .map(|plugin| PluginStatus {
-            id: plugin.id.clone(),
-            name: plugin.id,
-            version: None,
-            enabled: plugin.enabled,
-            source: Some("project-config".to_string()),
-        })
-        .collect()
+fn project_mcp_url(value: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 fn sources_match_for_candidate(

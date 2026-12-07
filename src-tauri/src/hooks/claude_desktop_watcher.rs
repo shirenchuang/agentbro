@@ -125,11 +125,9 @@ fn register_session(
     metadata: ClaudeDesktopSessionMetadata,
 ) {
     let mut parser = ConversationParser::new(audit_path.clone());
-    let initial = parser.parse_incremental().ok();
-    let file_size = initial
-        .as_ref()
-        .map(|result| result.byte_offset)
-        .unwrap_or_else(|| file_size(&audit_path));
+    let file_size = file_size(&audit_path);
+    let _ = parser.parse_incremental();
+    let result_scan_offset = parser.last_byte_offset();
     let project = project_name(&metadata.cwd);
 
     session_store.get_or_create_session(
@@ -160,7 +158,7 @@ fn register_session(
             audit_path,
             cli_session_id: metadata.cli_session_id,
             file_size,
-            result_scan_offset: file_size,
+            result_scan_offset,
         },
     );
 }
@@ -188,35 +186,27 @@ fn poll_sessions(state: &mut WatchState, session_store: &SessionStore, app_handl
             continue;
         }
 
-        if current_size < session.file_size {
-            if let Some(parser) = state.parsers.get_mut(&local_session_id) {
-                parser.reset();
-            }
-            session.result_scan_offset = 0;
-        }
-
-        let completed = scan_for_result_entry(
-            &session.audit_path,
-            session.result_scan_offset,
-            current_size,
-        );
-        session.result_scan_offset = current_size;
-
         let parsed = state
             .parsers
             .entry(local_session_id.clone())
             .or_insert_with(|| ConversationParser::new(session.audit_path.clone()))
-            .parse_incremental()
-            .ok();
-        session.file_size = current_size;
+            .parse_incremental();
 
-        if let Some(result) = parsed {
+        if let Ok(result) = parsed {
+            let completed = session.scan_new_result(current_size, result.byte_offset);
+            if completed.is_ok() {
+                session.file_size = current_size;
+            }
             apply_parse_result(session_store, &session.cli_session_id, &result);
-            emit_conversation_update(app_handle, &session.cli_session_id, result);
-        }
-
-        if let Some(result) = completed {
-            apply_result_entry(session_store, &session.cli_session_id, result);
+            emit_conversation_update(
+                app_handle,
+                &session.cli_session_id,
+                &session.audit_path,
+                result,
+            );
+            if let Ok(Some(result)) = completed {
+                apply_result_entry(session_store, &session.cli_session_id, result);
+            }
         }
     }
 
@@ -254,6 +244,7 @@ fn apply_parse_result(
 fn emit_conversation_update(
     app_handle: &AppHandle,
     session_id: &str,
+    transcript_path: &Path,
     result: IncrementalParseResult,
 ) {
     if result.new_messages.is_empty() && !result.clear_detected {
@@ -262,7 +253,7 @@ fn emit_conversation_update(
 
     let payload = ConversationUpdatePayload {
         session_id: session_id.to_string(),
-        result,
+        history: result.into_island_history(transcript_path),
     };
     if let Err(err) = app_handle.emit(CONVERSATION_UPDATE_EVENT, &payload) {
         log::debug!(
@@ -278,6 +269,23 @@ struct ResultEntry {
     is_error: bool,
     num_turns: i64,
     result: Option<String>,
+}
+
+impl WatchedDesktopSession {
+    fn scan_new_result(
+        &mut self,
+        file_size: u64,
+        confirmed_offset: u64,
+    ) -> std::io::Result<Option<ResultEntry>> {
+        let previous_offset = if file_size < self.result_scan_offset {
+            0
+        } else {
+            self.result_scan_offset
+        };
+        let result = scan_for_result_entry(&self.audit_path, previous_offset, confirmed_offset)?;
+        self.result_scan_offset = confirmed_offset;
+        Ok(result)
+    }
 }
 
 fn apply_result_entry(session_store: &SessionStore, session_id: &str, result: ResultEntry) {
@@ -314,15 +322,15 @@ fn latest_text_for_role(messages: &[ParsedMessage], role: ChatRole) -> Option<St
     })
 }
 
-fn scan_for_result_entry(path: &Path, from: u64, to: u64) -> Option<ResultEntry> {
+fn scan_for_result_entry(path: &Path, from: u64, to: u64) -> std::io::Result<Option<ResultEntry>> {
     if to <= from {
-        return None;
+        return Ok(None);
     }
 
-    let mut file = File::open(path).ok()?;
-    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
     let mut data = vec![0; (to - from) as usize];
-    file.read_exact(&mut data).ok()?;
+    file.read_exact(&mut data)?;
     let text = String::from_utf8_lossy(&data);
 
     for line in text.lines() {
@@ -332,7 +340,7 @@ fn scan_for_result_entry(path: &Path, from: u64, to: u64) -> Option<ResultEntry>
         if value.get("type").and_then(|value| value.as_str()) != Some("result") {
             continue;
         }
-        return Some(ResultEntry {
+        return Ok(Some(ResultEntry {
             is_error: value
                 .get("is_error")
                 .or_else(|| value.get("isError"))
@@ -348,10 +356,10 @@ fn scan_for_result_entry(path: &Path, from: u64, to: u64) -> Option<ResultEntry>
                 .or_else(|| value.get("message"))
                 .and_then(|value| value.as_str())
                 .map(ToString::to_string),
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
 fn sessions_root() -> Option<PathBuf> {
@@ -515,12 +523,61 @@ mod tests {
         .expect("write fixture");
 
         let size = file_size(&path);
-        let result = scan_for_result_entry(&path, 0, size).expect("result entry");
+        let result = scan_for_result_entry(&path, 0, size)
+            .unwrap()
+            .expect("result entry");
         let _ = fs::remove_file(&path);
 
         assert!(!result.is_error);
         assert_eq!(result.num_turns, 3);
         assert_eq!(result.result.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn completion_scans_retry_the_unfinished_result_from_the_confirmed_cursor() {
+        use std::io::Write;
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = fixture.path().join("audit.jsonl");
+        let previous = concat!(r#"{"type":"result","result":"Earlier turn"}"#, "\n");
+        let first_half = r#"{"type":"result","is_error":false,"num_turns":2,"result":"Split"#;
+        fs::write(&path, [previous, first_half].concat()).unwrap();
+        let mut parser = ConversationParser::new(path.clone());
+        let first = parser.parse_incremental().unwrap();
+        let observed = file_size(&path);
+        let mut session = WatchedDesktopSession {
+            metadata_path: PathBuf::new(),
+            audit_path: path.clone(),
+            cli_session_id: "session".to_string(),
+            file_size: observed,
+            result_scan_offset: first.byte_offset,
+        };
+        assert_eq!(first.byte_offset, previous.len() as u64);
+        assert!(session
+            .scan_new_result(observed, first.byte_offset)
+            .unwrap()
+            .is_none());
+
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(writer, " result\"}}").unwrap();
+        drop(writer);
+        let complete = parser.parse_incremental().unwrap();
+        let observed = file_size(&path);
+        assert!(session
+            .scan_new_result(observed, complete.byte_offset + 1)
+            .is_err());
+        assert_eq!(session.result_scan_offset, previous.len() as u64);
+        let result = session
+            .scan_new_result(observed, complete.byte_offset)
+            .unwrap()
+            .expect("completed result");
+        assert_eq!(result.result.as_deref(), Some("Split result"));
+        assert_eq!(result.num_turns, 2);
+        assert!(session
+            .scan_new_result(observed, complete.byte_offset)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

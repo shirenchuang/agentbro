@@ -4,7 +4,7 @@ export type SwitchAppType = 'claude' | 'codex' | 'gemini' | 'opencode' | 'hermes
 
 export interface SwitchProvider {
   id: string
-  app_type: string
+  app_type: SwitchAppType
   name: string
   settings_config: Record<string, unknown>
   website_url?: string | null
@@ -21,7 +21,7 @@ export interface SwitchProvider {
 
 export interface SwitchPrompt {
   id: string
-  app_type: string
+  app_type: SwitchAppType
   name: string
   content: string
   description?: string | null
@@ -47,7 +47,7 @@ export interface UsageSummary {
   total_requests: number
   total_input_tokens: number
   total_output_tokens: number
-  total_cost_usd: number
+  total_cost_usd: number | null
 }
 
 export interface ProviderUsage {
@@ -55,7 +55,7 @@ export interface ProviderUsage {
   request_count: number
   input_tokens: number
   output_tokens: number
-  cost_usd: number
+  cost_usd: number | null
 }
 
 export interface ModelUsage {
@@ -63,13 +63,20 @@ export interface ModelUsage {
   request_count: number
   input_tokens: number
   output_tokens: number
-  cost_usd: number
+  cost_usd: number | null
 }
 
 export interface DailyCost {
   date: string
-  cost_usd: number
+  cost_usd: number | null
   request_count: number
+}
+
+export interface UsageReport {
+  summary: UsageSummary
+  byProvider: ProviderUsage[]
+  byModel: ModelUsage[]
+  daily: DailyCost[]
 }
 
 export interface ModelPricing {
@@ -86,6 +93,7 @@ export interface SpeedTestResult {
   provider_id: string
   latency_ms: number
   success: boolean
+  reachable: boolean | null
   error?: string | null
   status_code?: number | null
 }
@@ -96,6 +104,7 @@ export interface ProviderHealthInfo {
   is_current: boolean
   has_api_key: boolean
   base_url: string
+  check_availability: 'ready' | 'native_account' | 'missing_endpoint' | 'invalid_configuration'
   last_test?: SpeedTestResult | null
 }
 
@@ -115,7 +124,30 @@ export interface ImportResult {
   skills_imported: number
 }
 
+export type ProviderLinkPreview = { id: string } & (
+  | {
+      status: 'ready'
+      appType: SwitchAppType
+      name: string
+      endpoints: string[]
+      hasApiKey: boolean
+      model: string | null
+    }
+  | {
+      status: 'invalid'
+      error: 'invalidLink' | 'unsupportedResource' | 'unsupportedAgent' | 'unsupportedOptions' | 'missingName' | 'invalidEndpoint'
+    }
+)
+
 export const switchApi = {
+  getPendingProviderLink(): Promise<ProviderLinkPreview | null> {
+    return invoke('switch_pending_provider_link')
+  },
+
+  resolveProviderLink(id: string, importProvider: boolean): Promise<SwitchAppType | null> {
+    return invoke('switch_resolve_provider_link', { id, import: importProvider })
+  },
+
   // --- Providers ---
   listProviders(appType: SwitchAppType): Promise<SwitchProvider[]> {
     return invoke('switch_list_providers', { appType })
@@ -194,20 +226,8 @@ export const switchApi = {
   },
 
   // --- Usage ---
-  getUsageSummary(appType: SwitchAppType, days: number): Promise<UsageSummary> {
-    return invoke('switch_get_usage_summary', { appType, days })
-  },
-
-  getUsageByProvider(appType: SwitchAppType, days: number): Promise<ProviderUsage[]> {
-    return invoke('switch_get_usage_by_provider', { appType, days })
-  },
-
-  getUsageByModel(appType: SwitchAppType, days: number): Promise<ModelUsage[]> {
-    return invoke('switch_get_usage_by_model', { appType, days })
-  },
-
-  getDailyCost(appType: SwitchAppType, days: number): Promise<DailyCost[]> {
-    return invoke('switch_get_daily_cost', { appType, days })
+  getUsageReport(appType: SwitchAppType, days: number): Promise<UsageReport> {
+    return invoke('switch_get_usage_report', { appType, days })
   },
 
   // --- Pricing ---

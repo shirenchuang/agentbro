@@ -510,12 +510,18 @@ function Test-InstalledAgentPackageConsole([Windows.Automation.AutomationElement
         Invoke-PackControl $retry
     }
 
+    $posixShim = Join-Path (Split-Path $fixtureLauncher) 'claude'
+    Set-Content -LiteralPath $posixShim -Value '#!/bin/sh' -Encoding ascii
     $confirm = Wait-IslandValue 'the successful uninstall confirmation' { Find-PackControl $settings '确认卸载' }
     Invoke-PackControl $confirm
     $null = Wait-IslandValue 'the confirmed uninstall of the fixture launcher' {
         -not (Test-Path -LiteralPath $fixtureLauncher -PathType Leaf) -and
             (Test-PackVisibleText $settings 'Agent「Claude Code」已卸载')
     }
+    if (-not (Test-Path -LiteralPath $posixShim -PathType Leaf)) {
+        throw 'The POSIX shim must still exist when Agent Management confirms the Windows uninstall'
+    }
+    Write-Output 'Agent Management confirmed the Windows uninstall with only the extensionless POSIX shim left on PATH.'
     $cleanedSettings = Get-Content -LiteralPath $fixtureSettings -Raw
     if (-not (Test-Path -LiteralPath (Join-Path $env:npm_config_prefix 'claude.cmd') -PathType Leaf) -or
         (Get-Content -LiteralPath $defaultManifest -Raw | ConvertFrom-Json).version -ne '9.0.0') {
@@ -579,6 +585,83 @@ function Test-InstalledQoderSharedSkillsCleanup([Windows.Automation.AutomationEl
     }
 }
 
+function Test-InstalledDesktopLaunchAfterPathChange([string]$Executable) {
+    $appDir = Split-Path -Parent $Executable
+    $source = Join-Path $appDir 'LaunchPath.cs'
+    @'
+using System;
+using System.IO;
+
+static class LaunchPath
+{
+    static void Main()
+    {
+        var helper = "agentbro-fresh-path-helper.exe";
+        var hit = Array.Find(Array.ConvertAll(
+            (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'),
+            dir => Path.Combine(dir.Trim('"'), helper)), File.Exists);
+        var result = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launch-path.txt");
+        File.WriteAllText(result + ".tmp", hit ?? "");
+        File.Move(result + ".tmp", result);
+    }
+}
+'@ | Set-Content -LiteralPath $source -Encoding utf8
+    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $compiler /nologo /target:winexe "/out:$Executable" $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the desktop Agent launch fixture' }
+
+    $folderName = "AgentBro 工具 $([Guid]::NewGuid().ToString('N'))"
+    $directory = Join-Path $env:USERPROFILE $folderName
+    $helperPath = Join-Path $directory 'agentbro-fresh-path-helper.exe'
+    $resultPath = Join-Path $appDir 'launch-path.txt'
+    $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $environment) { throw 'The runner has no user Environment registry key' }
+    $original = $environment.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $originalKind = if ($null -ne $original) { $environment.GetValueKind('Path') }
+    try {
+        $null = New-Item -ItemType Directory -Path $directory
+        $null = New-Item -ItemType File -Path $helperPath
+        $entry = '%USERPROFILE%\' + $folderName
+        $updatedPath = if ($original) { "$original;$entry" } else { $entry }
+        $environment.SetValue('Path', $updatedPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        $project = Split-Path -Leaf $appDir
+        $hook = Open-HookFixture @{
+            agent = 'qoder-desktop'
+            event = 'UserPromptSubmit'
+            session_id = "desktop-launch-$([Guid]::NewGuid())"
+            cwd = $appDir
+            prompt = 'Resolve a helper from the newly saved Windows PATH'
+        }
+        try {
+            if (-not $hook.Reply.Wait(5000)) { throw 'The Qoder launch fixture Hook did not finish' }
+            $null = $hook.Reply.GetAwaiter().GetResult()
+        } finally {
+            $hook.Connection.Dispose()
+        }
+        $island = Wait-IslandValue 'the Island for the Qoder launch fixture' { Find-VisibleIsland }
+        Move-ToIslandHoverPoint $island.Handle $island.Element
+        $back = Find-IslandButton $island.Element { param($Name) $Name -eq 'Back to sessions' }
+        if ($back) { Invoke-PackControl $back }
+        Click-IslandElement $null 'open Qoder Desktop from its Island session' -FindElement {
+            $group = Find-IslandSessionGroup $island.Element { param($Name) $Name.Contains($project) }
+            if ($group) { Find-IslandButton $group { param($Name) $Name -eq 'Open app' } }
+        }
+        $null = Wait-IslandValue 'the launched Agent reporting its PATH lookup' {
+            Test-Path -LiteralPath $resultPath -PathType Leaf
+        }
+        $result = Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8
+        if ($result -ne $helperPath) {
+            throw "The launched Agent could not find the helper in the newly saved PATH: '$result'"
+        }
+        Write-Output 'Qoder Desktop opened from the Island and resolved a helper added to the saved PATH after AgentBro started.'
+    } finally {
+        if ($null -eq $original) { $environment.DeleteValue('Path', $false) }
+        else { $environment.SetValue('Path', $original, $originalKind) }
+        $environment.Dispose()
+        Remove-Item -LiteralPath $directory -Recurse -ErrorAction SilentlyContinue
+    }
+}
+
 function Test-InstalledRegisteredAgentApp(
     [Windows.Automation.AutomationElement]$Island,
     [string]$AgentName = 'Cursor',
@@ -631,6 +714,7 @@ function Test-InstalledRegisteredAgentApp(
             }
             Write-Output 'Agent Management kept Qoder IDE and CLI separate from the registered Qoder Desktop app.'
             Test-InstalledQoderSharedSkillsCleanup $settings
+            Test-InstalledDesktopLaunchAfterPathChange $executable
         }
 
         Remove-Item -LiteralPath $executable

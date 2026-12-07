@@ -33,6 +33,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Test the installed DeepSeek Harness endpoint and approval withdrawal
+        run: node --test scripts/test-deepseek-harness-bridge.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -49,12 +54,19 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Test migration, Hooks and provider switching with native OpenCode 1.x and 2.x
+        run: node scripts/test-opencode-conversation-migration.mjs
 
   windows-check:
     name: Windows (Rust check)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Test the installed DeepSeek Harness endpoint and approval withdrawal
+        run: node --test scripts/test-deepseek-harness-bridge.mjs
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -92,6 +104,11 @@ jobs:
           "AGENTBRO_WINDOWS_AGENT_TEST_EXE=$testExecutable" >> $env:GITHUB_ENV
       - name: Test Agent program management
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::programs'
+      - name: Test Agent Monitor usage capture and database compatibility
+        run: |
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE network_monitor::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::usage::tests
       - name: Test Agent launcher discovery
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::executable::tests'
       - name: Test pinned GitHub Skill resolution
@@ -100,11 +117,19 @@ jobs:
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::hook_manager::tests'
       - name: Test shared Antigravity Hook recovery
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE shared_antigravity_hook_'
-      - name: Test Antigravity turn completion
+      - name: Test Antigravity conversation previews and history
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::antigravity::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::antigravity_completion_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::conversation_parser::tests::antigravity_
+      - name: Test saved ZCode conversation history
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::zcode_history::tests'
+      - name: Test project conversation migration
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::session_migration::'
+      - name: Test migration, Hooks and provider switching with native OpenCode 1.x and 2.x
+        run: node scripts/test-opencode-conversation-migration.mjs
       - name: Test concurrent Island preference saves
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE config::tests::island_preferences_
@@ -117,8 +142,17 @@ jobs:
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::qoder_cli::tests
       - name: Test Qoder sessions and permission responses
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::qoder_'
+      - name: Test DeepSeek Harness Hook health and server cleanup
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE harness_'
+      - name: Test QwenWork Desk and Flash activity
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::qwenwork_watcher::tests::'
       - name: Test Hook question and plan responses
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::hook_reply_'
+      - name: Test Windows provider link handoff and import review
+        run: |
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE platform::windows_startup::provider_link::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::deeplink::tests
       - name: Test the native startup recovery dialog
         timeout-minutes: 2
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE platform::windows_startup::tests'
@@ -130,16 +164,40 @@ jobs:
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact commands::tests::windows_codex_jump_falls_back_when_the_protocol_and_package_are_unavailable
       - name: Test native JSON Hook settings edits
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::profiles::tests::json_hook_'
-      - name: Test session snapshot ordering
-        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact hooks::session_store::tests::pushed_and_polled_session_snapshots_share_revisions_across_store_clones'
+      - name: Test Claude provider activation and settings preservation
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::live_writer::claude::tests'
+      - name: Test Codex provider activation and settings preservation
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::live_writer::codex::tests'
+      - name: Test provider health over loopback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::health::tests'
+      - name: Test OpenCode Hook registration and settings preservation
+        run: |
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE agents::profiles::tests::opencode_registration_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE hooks::server::tests::opencode_task_start_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE switch::live_writer::tests::opencode_
+      - name: Test session snapshot ordering and pending requests
+        run: |
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact hooks::session_store::tests::pushed_and_polled_session_snapshots_share_revisions_across_store_clones
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact hooks::session_store::tests::clearing_a_permission_keeps_the_separate_question_waiting
       - name: Test Agent and Skill metadata writes
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::registry::tests'
+      - name: Test Skill adoption rollback and link fallback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact skills::v2::tests::windows_skill_paths_adoption_restores_existing_skills_after_registration_fails'
+      - name: Test Skill Pack revocation rollback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE --exact skills::v2::tests::windows_skill_paths_pack_revocation_restores_files_and_claims_on_commit_failure'
+      - name: Test Skill Pack membership cleanup rollback
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::windows_skill_paths_pack_cleanup_'
       - name: Test Skill Manager recovery snapshots
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::snapshot_'
       - name: Test Skill Manager diagnosis repairs
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE diagnosis_'
       - name: Test verification and restore of locked project Skills
         run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::project_lock::'
+      - name: Test project Skill installation with directory junctions and copy failures
+        run: '& $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::tests::project_skill_install_'
       - name: Test offline Skill Pack ZIP migration
         run: |
           & $env:AGENTBRO_WINDOWS_AGENT_TEST_EXE skills::v2::pack_archive::tests

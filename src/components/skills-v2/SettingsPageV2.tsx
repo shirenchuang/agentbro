@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { skillApiV2 } from '../../services/skillApiV2'
+import { SkillPathButton } from './SkillPathButton'
 import { skillModeLabel } from './skillLabels'
 
 export function SettingsPageV2() {
@@ -49,20 +50,6 @@ export function SettingsPageV2() {
     try {
       const path = await skillApiV2.exportSnapshot()
       setNotice(path ? `JSON 快照已刷新：${path}` : 'JSON 快照已刷新')
-    } catch (e) {
-      state.setError(String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const revealSqlite = async () => {
-    setBusy(true)
-    setNotice(null)
-    state.setError(null)
-    try {
-      await skillApiV2.revealPath(settings.sqlitePath)
-      setNotice(t('skills.sqliteRevealed'))
     } catch (e) {
       state.setError(String(e))
     } finally {
@@ -146,7 +133,9 @@ export function SettingsPageV2() {
           </div>
           <div className="sm2__btn-row">
             <button className="sm2__btn" onClick={exportSnapshot} disabled={busy}>导出/刷新 JSON 快照</button>
-            <button className="sm2__btn" onClick={revealSqlite} disabled={busy}>{t('skills.revealSqlite')}</button>
+            <SkillPathButton path={settings.sqlitePath} action="reveal" disabled={busy} successMessage={t('skills.sqliteRevealed')}>
+              {t('skills.revealSqlite')}
+            </SkillPathButton>
           </div>
           <p className="sm2__settings-help">
             SQLite 是主存储；JSON 仅作为备份、快照与人工排查用途。

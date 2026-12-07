@@ -11,6 +11,8 @@ import { IslandSection } from './sections/IslandSection'
 import { AgentMonitorSection } from './sections/AgentMonitorSection'
 import { AboutSection } from './sections/AboutSection'
 import { SwitchSection } from './sections/SwitchSection'
+import { ProviderLinkImportDialog } from './sections/switch/ProviderLinkImportDialog'
+import { useSwitchStore } from '../../stores/switchStore'
 import { RemoteServersSection } from './sections/RemoteServersSection'
 import { SkillManagerSection } from '../skills-v2/SkillManagerSection'
 import { MarketplaceInstallTaskDock } from '../skills-v2/MarketplaceInstallTaskDock'
@@ -37,6 +39,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
   const autoInstallUpdate = useConfigStore((s) => s.autoInstallUpdate)
   const analyticsConsentPromptCompleted = useConfigStore((s) => s.analyticsConsentPromptCompleted)
   const [activeSection, setActiveSection] = useState('general')
+  const [providerImportRevision, setProviderImportRevision] = useState(0)
   const [activeIslandView, setActiveIslandView] = useState<IslandSettingsView>('overview')
   const [activeMonitorView, setActiveMonitorView] = useState<MonitorSettingsView>('overview')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -68,6 +71,15 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
     if (await confirmCloseWhileDownloading()) onClose()
   }
 
+  // The close listener below is registered once for the window's lifetime, so it
+  // must read the latest handlers instead of the ones captured on first render:
+  // `t` is rebuilt on every language change and a captured `t` keeps rendering
+  // the previous language.
+  const latestCloseRef = useRef({ confirmCloseWhileDownloading, onClose })
+  useEffect(() => {
+    latestCloseRef.current = { confirmCloseWhileDownloading, onClose }
+  })
+
   const openMarketplaceInstallTask = () => {
     const skillStore = useSkillStoreV2.getState()
     skillStore.setTab('install')
@@ -82,14 +94,15 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
       return getCurrentWindow().onCloseRequested(async (event) => {
         if (!downloadingRef.current) return
         event.preventDefault()
-        if (await confirmCloseWhileDownloading()) onClose()
+        const { confirmCloseWhileDownloading: confirm, onClose: close } = latestCloseRef.current
+        if (await confirm()) close()
       })
     })()
     return () => {
       unlistenPromise.then((unlisten) => unlisten())
     }
-    // onClose is stable for the window's lifetime; t is read at call time.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Registered once for the window's lifetime; the handler reads the current
+    // confirm/onClose through latestCloseRef so a language change is picked up.
   }, [])
 
   return (
@@ -147,7 +160,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
             ) : activeSection === 'monitor' ? (
               <AgentMonitorSection activeView={activeMonitorView} />
             ) : activeSection === 'switch' ? (
-              <SwitchSection />
+              <SwitchSection key={providerImportRevision} />
             ) : activeSection === 'about' ? (
               <AboutSection
                 updateStatus={updater.status}
@@ -188,6 +201,11 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
           }}
         />
       )}
+      <ProviderLinkImportDialog onImported={(appType) => {
+        useSwitchStore.getState().setActiveAppType(appType)
+        setProviderImportRevision((revision) => revision + 1)
+        setActiveSection('switch')
+      }} />
       {!analyticsConsentPromptCompleted && <FirstRunWelcome />}
       <MarketplaceInstallTaskDock
         hidden={activeSection === 'skill-manager-v2' && skillActiveTab === 'install' && skillInstallTab === 'official'}

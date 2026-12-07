@@ -864,25 +864,18 @@
   justify-content: flex-end;
 }
 
-.switch-health-latency-bar {
-  width: 80px;
-  height: 6px;
-  border-radius: 3px;
-  background: var(--settings-card-border);
-  overflow: hidden;
-}
-
-.switch-health-latency-bar__fill {
-  height: 100%;
-  border-radius: 3px;
-  transition: width 0.3s;
-}
-
-.switch-health-latency-label {
+.switch-health-card__details {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: 12px;
-  font-weight: 700;
-  min-width: 50px;
-  text-align: right;
+  color: var(--settings-text-secondary);
+}
+
+.switch-health-card__result .switch-btn {
+  flex-shrink: 0;
 }
 
 .switch-health-badge {
@@ -892,9 +885,9 @@
   font-weight: 600;
 }
 
-.switch-health-badge--warn {
-  background: #FF950012;
-  color: #FF9500;
+.switch-health-badge--pass {
+  background: #34C75918;
+  color: #248A3D;
 }
 
 .switch-health-badge--fail {
@@ -1183,4 +1176,27 @@
 
 .switch-advanced-toggle:hover {
   color: var(--settings-text-primary);
+}
+
+
+.switch-provider-link-preview {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.switch-provider-link-preview dt {
+  font-weight: 600;
+}
+
+.switch-provider-link-preview dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.switch-provider-link-preview ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }

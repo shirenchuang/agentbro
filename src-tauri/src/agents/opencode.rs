@@ -34,50 +34,17 @@ impl OpenCodeAdapter {
         super::executable::command_exists("opencode")
     }
 
-    fn plugin_path(&self) -> PathBuf {
-        profiles::configuration_url(&profiles::opencode_profile())
-    }
-
-    /// Verify that the opencode plugin hooks are correctly installed.
-    /// Checks:
-    ///  1. The plugin file exists at ~/.config/opencode/plugins/agentbro.js
-    ///  2. opencode.json contains "agentbro" in its plugin array
+    /// Verify the Hook file and its registration in the active OpenCode config.
     pub fn verify_hooks(&self) -> OpenCodeHookVerificationResult {
-        let plugin_path = self.plugin_path();
-        if !plugin_path.exists() {
+        let profile = profiles::opencode_profile();
+        let plugin_path = profiles::configuration_url(&profile);
+        if profiles::install_health(&profile, &plugin_path)
+            == profiles::HookInstallHealth::NotInstalled
+        {
             return OpenCodeHookVerificationResult::MissingPluginFile;
         }
 
-        let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-        let config_path = home.join(".config").join("opencode").join("opencode.json");
-
-        let config_content = match std::fs::read_to_string(&config_path) {
-            Ok(c) => c,
-            Err(_) => return OpenCodeHookVerificationResult::NotRegistered,
-        };
-
-        let config: serde_json::Value = match serde_json::from_str(&config_content) {
-            Ok(v) => v,
-            Err(_) => return OpenCodeHookVerificationResult::NotRegistered,
-        };
-
-        let plugins = match config.get("plugin").and_then(|p| p.as_array()) {
-            Some(arr) => arr,
-            None => return OpenCodeHookVerificationResult::NotRegistered,
-        };
-
-        let has_agentbro = plugins.iter().any(|p| {
-            p.as_str().map(|s| s.contains("agentbro")).unwrap_or(false)
-                || p.as_array()
-                    .and_then(|arr| {
-                        arr.first()
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.contains("agentbro"))
-                    })
-                    .unwrap_or(false)
-        });
-
-        if has_agentbro {
+        if profiles::is_installed_at(&profile, &plugin_path) {
             OpenCodeHookVerificationResult::Ok
         } else {
             OpenCodeHookVerificationResult::NotRegistered
@@ -225,6 +192,11 @@ impl AgentAdapter for OpenCodeAdapter {
                 agent_type: "opencode".to_string(),
             }),
             "SessionEnd" => Ok(AgentEvent::SessionEnd { session_id }),
+            "Interrupt" => Ok(AgentEvent::Interrupt { session_id }),
+            "TaskStart" => Ok(AgentEvent::Processing {
+                session_id,
+                description: "OpenCode is working".to_string(),
+            }),
             "Stop" => {
                 let summary = raw
                     .get("summary")
@@ -415,6 +387,7 @@ impl AgentAdapter for OpenCodeAdapter {
                 session_id,
                 message: raw
                     .get("message")
+                    .or_else(|| raw.get("error"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("OpenCode error")
                     .to_string(),
@@ -532,7 +505,7 @@ impl AgentAdapter for OpenCodeAdapter {
     }
 
     fn hook_config_paths(&self) -> Vec<PathBuf> {
-        vec![self.plugin_path()]
+        vec![profiles::configuration_url(&profiles::opencode_profile())]
     }
 
     fn hooks_installed(&self) -> bool {

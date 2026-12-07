@@ -182,21 +182,8 @@ function Open-InstalledAgentSkills([Windows.Automation.AutomationElement]$Island
         }
         $settings = Wait-IslandValue 'the native Settings window' $findSettings
     }
-    $welcome = Find-PackControl $settings 'Start AgentBro'
-    if ($welcome) {
-        Click-IslandElement $null 'Start AgentBro' -FindElement {
-            Find-PackControl $settings 'Start AgentBro' ([Windows.Automation.ControlType]::Button)
-        } | Out-Host
-        $null = Wait-IslandValue 'the completed first-run dialog to close' {
-            -not (Find-PackControl $settings 'Set up your island')
-        }
-        $configPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'agentbro\config.json'
-        $persisted = Get-Content -LiteralPath $configPath -Encoding UTF8 -Raw | ConvertFrom-Json
-        if (-not $persisted.analyticsConsentPromptCompleted -or -not $persisted.analyticsEnabled -or
-            $persisted.islandSurfaceMode -cne 'island') {
-            throw 'First-run setup closed before the selected surface and completion were saved.'
-        }
-        Write-Host 'First-run setup saved the selected surface and completion before opening Agent Skills.'
+    if (Find-PackControl $settings 'Start AgentBro') {
+        Complete-InstalledFirstRun $settings
     }
     Click-IslandElement $null 'Agent Skills section' -FindElement {
         if (-not (Find-PackControl $settings 'Start AgentBro')) {
@@ -204,6 +191,71 @@ function Open-InstalledAgentSkills([Windows.Automation.AutomationElement]$Island
         }
     } | Out-Host
     $settings
+}
+
+function Complete-InstalledFirstRun([Windows.Automation.AutomationElement]$Settings, [switch]$Keyboard) {
+    $handle = [IntPtr]$Settings.Current.NativeWindowHandle
+    Write-FirstRunHitTargets $Settings -RequireSettings:$Keyboard
+    if ($Keyboard) {
+        Click-IslandElement $null 'the Island option in first-run Settings' -CenterAfterLayout -FindElement {
+            Find-PackControl $Settings 'Island' ([Windows.Automation.ControlType]::RadioButton)
+        } | Out-Host
+        $focusTargets = @('Pet', 'Start AgentBro', 'Island', 'Pet', 'Start AgentBro')
+        foreach ($name in $focusTargets) {
+            [AgentBroSmokeInput]::PressKeyInWindow($handle, 0x09)
+            $null = Wait-IslandValue "first-run keyboard focus on $name" {
+                $focused = [Windows.Automation.AutomationElement]::FocusedElement
+                $focused -and $focused.Current.Name -eq $name -and $focused.Current.HasKeyboardFocus
+            }
+        }
+        [AgentBroSmokeInput]::PressKeyInWindow($handle, 0x20)
+        Write-Host 'First-run Settings accepted a native mode click and kept native Tab navigation inside the dialog.'
+    } else {
+        Click-IslandElement $null 'Start AgentBro' -FindElement {
+            Find-PackControl $Settings 'Start AgentBro' ([Windows.Automation.ControlType]::Button)
+        } | Out-Host
+    }
+    $null = Wait-IslandValue 'the completed first-run dialog to close and Settings to stop being topmost' {
+        -not (Find-PackControl $Settings 'Set up your island') -and -not [AgentBroSmokeInput]::IsTopmost($handle)
+    }
+    $configPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'agentbro\config.json'
+    $persisted = Get-Content -LiteralPath $configPath -Encoding UTF8 -Raw | ConvertFrom-Json
+    if (-not $persisted.analyticsConsentPromptCompleted -or -not $persisted.analyticsEnabled -or
+        $persisted.islandSurfaceMode -cne 'island') {
+        throw 'First-run setup closed before the selected surface and completion were saved.'
+    }
+    Write-Host 'First-run setup saved the selected surface and returned Settings to normal window order.'
+}
+
+function Write-FirstRunHitTargets([Windows.Automation.AutomationElement]$Settings, [switch]$RequireSettings) {
+    $handle = [IntPtr]$Settings.Current.NativeWindowHandle
+    $titleId = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'first-run-title')
+    foreach ($element in @(
+        $Settings.FindFirst([Windows.Automation.TreeScope]::Descendants, $titleId),
+        (Find-PackControl $Settings 'Island' ([Windows.Automation.ControlType]::RadioButton)),
+        (Find-PackControl $Settings 'Start AgentBro' ([Windows.Automation.ControlType]::Button))
+    )) {
+        if (-not $element) {
+            if ($RequireSettings) { throw 'A first-run setting is missing from Windows UI Automation' }
+            continue
+        }
+        $bounds = $element.Current.BoundingRectangle
+        if ($bounds.IsEmpty) {
+            if ($RequireSettings) { throw "The first-run control '$($element.Current.Name)' has empty bounds" }
+            continue
+        }
+        $x = [int]($bounds.Left + $bounds.Width / 2)
+        $y = [int]($bounds.Top + $bounds.Height / 2)
+        $owner = [AgentBroSmokeInput]::WindowAtPoint($x, $y)
+        $hit = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($x, $y))
+        $clickable = [Windows.Point]::new(0, 0)
+        $hasClickable = $element.TryGetClickablePoint([ref]$clickable)
+        Write-Host "First-run hit at $([DateTimeOffset]::UtcNow.ToString('O')) for '$($element.Current.Name)' at ($x, $y). Settings HWND: $handle. Native root: $owner. UI Automation: '$($hit.Current.Name)' ($($hit.Current.ClassName)). Clickable: $hasClickable ($($clickable.X), $($clickable.Y))."
+        if ($RequireSettings -and $owner -ne $handle) {
+            throw "The first-run control '$($element.Current.Name)' is covered by another window"
+        }
+    }
 }
 
 function Test-InstalledPackManifest(

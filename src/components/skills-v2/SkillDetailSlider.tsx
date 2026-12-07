@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { skillApiV2 } from '../../services/skillApiV2'
 import type { CopyTargetDiffPreview, SkillDetail, SkillSummary, FileTreeNode, SkillSourceUpdateCheck } from '../../services/skillApiV2'
 import { useSkillStoreV2 } from '../../stores/skillStoreV2'
-import { useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
+import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
 import { SlideOver } from './SlideOver'
 import { AgentIconBadge } from './AgentIconBadge'
 import { skillModeLabel, skillSourceTypeLabel, targetClaimLabel } from './skillLabels'
@@ -13,6 +13,8 @@ import { PreviewDialog } from './PreviewDialog'
 import { isMarkdownPath } from './filePreview'
 import { extractSkillDescription as extractFrontmatterDescription, stripSkillFrontmatter as stripFrontmatter } from './frontmatter'
 import { MarkdownContent } from './MarkdownContent'
+import { writeClipboardText } from './clipboard'
+import { SkillPathButton } from './SkillPathButton'
 
 type DetailTab = 'overview' | 'files' | 'agents' | 'source'
 type FileViewMode = 'preview' | 'source'
@@ -361,9 +363,9 @@ export function SkillDetailSlider({
                 分发
               </button>
             )}
-            <button className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(summary.centerPath)}>
+            <SkillPathButton path={summary.centerPath} className="sm2__btn sm2__btn--ghost">
               打开目录
-            </button>
+            </SkillPathButton>
             {!readOnly && onDelete && (
               <button className="sm2__btn sm2__btn--danger" onClick={() => onDelete(summary.id)}>
                 删除
@@ -445,7 +447,7 @@ export function SkillDetailSlider({
               onConfirmBatchDelete={() => setBatchDeleteTargetIds(selectedBatchDeleteTargets.map((target) => target.id))}
             />
           )}
-          {tab === 'source' && <SourceTab key={detail.id} detail={detail} updateAllowed={!readOnly} onUpdated={refreshUpdatedSource} />}
+          {tab === 'source' && <SourceTab key={detail.id} detail={detail} updateAllowed={!readOnly && environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID} onUpdated={refreshUpdatedSource} />}
         </div>
       )}
     </SlideOver>
@@ -518,26 +520,6 @@ export function SkillDetailSlider({
     )}
     </>
   )
-}
-
-async function writeClipboardText(text: string): Promise<void> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return
-    }
-  } catch {
-    // Fall through to the WebView-compatible copy command.
-  }
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  const copied = document.execCommand('copy')
-  textarea.remove()
-  if (!copied) throw new Error('剪贴板不可用')
 }
 
 function OverviewTab({
@@ -888,9 +870,9 @@ function AgentsTab({
                   )}
                 </div>
                 <div className="sm2__agent-target-actions-tail">
-                  <button className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(target.targetPath)}>
+                  <SkillPathButton path={target.targetPath} className="sm2__btn sm2__btn--ghost">
                     {t('skills.actions.open', { defaultValue: 'Open' })}
-                  </button>
+                  </SkillPathButton>
                   <button className="sm2__btn sm2__btn--danger-ghost" disabled={batchDeleteMode} onClick={() => onDeleteTarget(target.id)}>
                     删除分发
                   </button>

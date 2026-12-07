@@ -76,3 +76,13 @@ export function getToolActivityLabel(t: Translate, toolName: string): string {
   const tool = mcpKey ? t(mcpKey) : parsed.displayTool
   return `${parsed.displayServer} — ${tool}`
 }
+
+export function getToolDisplayName(toolName?: string): string {
+  const tool = parseMcpTool(toolName?.trim() ?? '')
+  return tool.isMcp ? `${tool.displayServer} — ${tool.displayTool}` : tool.displayTool
+}
+
+export function getPendingPermissionLabel(t: Translate, toolName?: string): string {
+  const tool = getToolDisplayName(toolName)
+  return tool ? t('notch.needsApprovalTool', { tool }) : t('notch.needsApproval')
+}

@@ -179,10 +179,14 @@
 }
 
 .perm-card__tool-name {
+  min-width: 0;
+  overflow: hidden;
   color: var(--perm-accent);
   font-size: var(--approval-title-font-size);
   font-weight: 800;
   line-height: var(--approval-title-line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Detail box */

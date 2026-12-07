@@ -143,7 +143,7 @@ def update_remote_hooks(home, path, request):
                 write_hook_settings(path, settings)
             return "hooks removed: {}".format(removed)
 
-        command = " ".join([
+        base_command = " ".join([
             "AGENTBRO_SOCKET=" + shlex.quote(request["socketPath"]),
             "AGENTBRO_HOST_ID=" + shlex.quote(request["hostId"]),
             "AGENTBRO_HOST_NAME=" + shlex.quote(request["hostName"]),
@@ -151,6 +151,7 @@ def update_remote_hooks(home, path, request):
             "python3 ~/.agentbro/remote/hook.py",
         ])
         for event in request["events"]:
+            command = base_command + " --event " + shlex.quote(event["name"])
             handler = {"type": "command", "command": command}
             if event["timeout"] is not None:
                 handler["timeout"] = event["timeout"]

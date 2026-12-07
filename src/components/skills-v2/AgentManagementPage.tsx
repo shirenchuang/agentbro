@@ -22,6 +22,7 @@ import { PluginManagementTab } from './PluginManagementTab'
 import { RemoteAgentHooksTab } from './RemoteAgentHooksTab'
 import { RemoteSourcePicker } from './RemoteSourcePicker'
 import { SkillDetailSlider, type SkillDetailFallback } from './SkillDetailSlider'
+import { SkillPathButton, type SkillPathAction } from './SkillPathButton'
 import { distributionBlockerReason, isAdoptOptionUnavailableError, skillErrorMessage, skillModeLabel, skillSourceTypeLabel, skillStatusLabel, targetClaimLabel, unmanagedReasonLabel } from './skillLabels'
 import { buildAgentUsageScores, readStoredAgentOrder, sortAgentSummaries } from '../../utils/agentOrdering'
 import { isAgentProgramInstalled } from '../../utils/agentPrograms'
@@ -45,6 +46,10 @@ type PackApplyProgress = {
 type AgentRuntimeSelection = {
   environmentId: string
   selectionRevision: number
+}
+type AgentProgramRequests = {
+  hooks?: number
+  inventory?: number
 }
 type RunHookMutation = (agentId: string, mutate: () => Promise<void>) => Promise<void>
 type AgentSkillDetailTarget = AgentRuntimeSelection & {
@@ -98,7 +103,11 @@ const PAGE_SIZE = 28
 const SHARED_SKILLS_AGENT_ID = 'agents'
 const NOTICE_DISMISS_MS = 3200
 const PACK_PROGRESS_DONE_DISMISS_MS = 2400
-let latestAgentProgramRequest = 0
+const SKILL_CLEANUP_DIRECTORY_CHANGED = 'SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED'
+let agentProgramRequestSequence = 0
+let latestAgentHookRequest = 0
+let latestAgentInventoryRequest = 0
+let publishedAgentHookRequest = 0
 
 function isRuntimeEnvironment(expectedId: string, expectedRevision?: number) {
   const current = useRuntimeEnvironmentStore.getState()
@@ -143,6 +152,7 @@ function matchesReviewedUninstallProgram(reviewed: AgentProgramInfo, current: Ag
     && reviewed.binaryPath === current.binaryPath
     && reviewed.appPath === current.appPath
     && reviewed.appUninstall?.identity === current.appUninstall?.identity
+    && reviewed.aiderUninstall?.identity === current.aiderUninstall?.identity
     && reviewed.installedVersion === current.installedVersion
     && reviewed.packageManager === current.packageManager
     && reviewed.packageName === current.packageName
@@ -150,17 +160,34 @@ function matchesReviewedUninstallProgram(reviewed: AgentProgramInfo, current: Ag
     && reviewed.hooksInstalled === current.hooksInstalled
     && reviewed.configDir === current.configDir
     && reviewed.skillsDir === current.skillsDir
+    && matchesReviewedSkillDirectories(reviewed, current)
+}
+
+function skillDirectories(program: AgentProgramInfo) {
+  return program.skillDirectories ?? (program.skillsDir ? [{ path: program.skillsDir, resolvedPath: null }] : [])
+}
+
+function matchesReviewedSkillDirectories(reviewed: AgentProgramInfo, current: AgentProgramInfo) {
+  const expected = skillDirectories(reviewed)
+  const actual = skillDirectories(current)
+  return expected.length === actual.length && expected.every(({ path, resolvedPath }, index) => (
+    path === actual[index].path && resolvedPath === actual[index].resolvedPath
+  ))
 }
 
 function hasSharedSkillsDirectory(program: AgentProgramInfo, programs: AgentProgramInfo[], environmentId: string) {
-  if (!program.skillsDir) return false
   const windows = environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID && isWindowsPlatform()
   const normalize = (path: string) => {
     const normalized = windows ? path.replaceAll('\\', '/').toLowerCase() : path
     return normalized.replace(/\/+$/, '') || normalized
   }
-  const root = normalize(program.skillsDir)
-  return programs.some((other) => other.id !== program.id && other.skillsDir && normalize(other.skillsDir) === root)
+  const directories = skillDirectories(program)
+  return programs.some((other) => other.id !== program.id && skillDirectories(other).some((candidate) => (
+    directories.some(({ path, resolvedPath }) => {
+      if (resolvedPath && candidate.resolvedPath) return resolvedPath === candidate.resolvedPath
+      return normalize(path) === normalize(candidate.path)
+    })
+  )))
 }
 
 export function AgentManagementPage() {
@@ -207,7 +234,7 @@ export function AgentManagementPage() {
   const [uninstallTarget, setUninstallTarget] = useState<AgentUninstallTarget | null>(null)
   const [deleteAgentTarget, setDeleteAgentTarget] = useState<AgentActionTarget | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
-  const programRequestRef = useRef(0)
+  const programRequestRef = useRef<AgentProgramRequests | null>(null)
   const packApplyResolverRef = useRef<((applied: boolean) => void) | null>(null)
   const currentPackApplyConflict = packApplyConflict && isAgentRuntimeSelection(packApplyConflict.runtime)
     ? packApplyConflict
@@ -221,29 +248,46 @@ export function AgentManagementPage() {
 
   const loadPrograms = useCallback(async (runtime: AgentRuntimeSelection, hooksOnly = false) => {
     if (!isAgentRuntimeSelection(runtime)) return
-    const request = ++latestAgentProgramRequest
-    programRequestRef.current = request
-    const isLatest = () => request === latestAgentProgramRequest
-      && request === programRequestRef.current
-      && isAgentRuntimeSelection(runtime)
+    const request = ++agentProgramRequestSequence
+    const kind = hooksOnly ? 'hooks' : 'inventory'
+    const requests = programRequestRef.current ??= {}
+    requests[kind] = request
+    if (hooksOnly) latestAgentHookRequest = request
+    else latestAgentInventoryRequest = request
+    const isActive = () => programRequestRef.current === requests && isAgentRuntimeSelection(runtime)
+    const canPublish = () => isActive()
+      && (hooksOnly
+        ? request === latestAgentHookRequest && request > publishedAgentHookRequest
+        : request === latestAgentInventoryRequest)
     setSettledProgramRuntime(null)
     try {
       const next = await (hooksOnly ? agentApi.list(runtime.environmentId) : agentApi.refresh(runtime.environmentId))
       if (!isAgentRuntimeSelection(runtime)) return
       const snapshot = useSkillStoreV2.getState().agentProgramSnapshot
-      const previous = hooksOnly && snapshot?.environmentId === runtime.environmentId
+      const previous = snapshot?.environmentId === runtime.environmentId
         && snapshot.selectionRevision === runtime.selectionRevision ? snapshot.programs : undefined
-      const programs = { ...previous }
+      const keepHooks = !hooksOnly && previous !== undefined && publishedAgentHookRequest > request
+      const programs: Record<string, AgentProgramInfo> = hooksOnly ? { ...previous } : {}
       for (const agent of next) {
         const existing = previous?.[agent.id]
-        programs[agent.id] = existing ? { ...existing, hooksInstalled: agent.hooksInstalled } : agent
+        if (hooksOnly && existing) {
+          programs[agent.id] = { ...existing, hooksInstalled: agent.hooksInstalled }
+        } else {
+          programs[agent.id] = keepHooks && existing ? { ...agent, hooksInstalled: existing.hooksInstalled } : agent
+        }
       }
-      if (isLatest()) useSkillStoreV2.setState({ agentProgramSnapshot: { ...runtime, programs } })
+      if (canPublish()) {
+        if (!keepHooks) publishedAgentHookRequest = request
+        useSkillStoreV2.setState({ agentProgramSnapshot: { ...runtime, programs } })
+      }
       return programs
     } catch (e) {
-      if (isLatest()) setError(skillErrorMessage(t, e))
+      if (canPublish()) setError(skillErrorMessage(t, e))
     } finally {
-      if (request === programRequestRef.current && isAgentRuntimeSelection(runtime)) setSettledProgramRuntime(runtime)
+      if (requests[kind] === request) {
+        delete requests[kind]
+        if (!requests.hooks && !requests.inventory && isActive()) setSettledProgramRuntime(runtime)
+      }
     }
   }, [setError, t])
 
@@ -268,7 +312,7 @@ export function AgentManagementPage() {
     const runtime = { environmentId: runtimeEnvironmentId, selectionRevision: runtimeSelectionRevision }
     if (!isLocal) {
       void loadPrograms(runtime)
-      return () => { programRequestRef.current = 0 }
+      return () => { programRequestRef.current = null }
     }
 
     let closed = false
@@ -300,7 +344,7 @@ export function AgentManagementPage() {
     return () => {
       closed = true
       unlisten?.()
-      programRequestRef.current = 0
+      programRequestRef.current = null
     }
   }, [isLocal, loadAgentDetail, loadOverview, loadPrograms, runtimeEnvironmentId, runtimeSelectionRevision, setError, t])
 
@@ -662,11 +706,12 @@ export function AgentManagementPage() {
       let cleanupBlocked: string | null = null
       let preserveSkills = preservesSharedSkills
       if (uninstallProgram) {
+        const target = program.appUninstall ?? program.aiderUninstall
         try {
           if (isNpmProgram(program) && program.binaryPath) {
             await agentApi.uninstall(agent.id, environmentId, program.binaryPath)
-          } else if (program.appUninstall) {
-            await agentApi.uninstall(agent.id, environmentId, undefined, program.appUninstall)
+          } else if (target) {
+            await agentApi.uninstall(agent.id, environmentId, undefined, target)
           } else {
             await agentApi.uninstall(agent.id, environmentId)
           }
@@ -687,7 +732,8 @@ export function AgentManagementPage() {
             cleanupBlocked = t('skills.agentManagement.uninstallUnverified', { agent: agent.displayName })
           } else if (isUninstallProgramPresent(detected, environmentId)) {
             cleanupBlocked = t('skills.agentManagement.programStillInstalled', { agent: agent.displayName })
-          } else if (detected.configDir !== program.configDir || detected.skillsDir !== program.skillsDir) {
+          } else if (detected.configDir !== program.configDir || detected.skillsDir !== program.skillsDir
+            || !matchesReviewedSkillDirectories(program, detected)) {
             cleanupBlocked = t('skills.agentManagement.uninstallProfileChanged', { agent: agent.displayName })
           } else {
             preserveSkills ||= hasSharedSkillsDirectory(detected, detectedPrograms, environmentId)
@@ -696,23 +742,33 @@ export function AgentManagementPage() {
       }
 
       if (cleanupBlocked === null && !preserveSkills) {
+        const cleanupReview = { agentId: agent.id, directories: skillDirectories(program) }
         const targetIds = agent.skills.map((skill) => skill.id)
         if (targetIds.length > 0) {
           try {
-            const result = await skillApiV2.deleteSkillTargetDistributions(targetIds, environmentId)
+            const result = await skillApiV2.deleteSkillTargetDistributions(targetIds, environmentId, cleanupReview)
             removedSkills += result.deleted
             failures.push(...result.failures.map((failure) => `Skill：${failure.error}`))
           } catch (error) {
-            failures.push(`已管理 Skills：${skillErrorMessage(t, error)}`)
+            if (String(error).includes(SKILL_CLEANUP_DIRECTORY_CHANGED)) {
+              cleanupBlocked = t('skills.agentManagement.uninstallProfileChanged', { agent: agent.displayName })
+            } else {
+              failures.push(`已管理 Skills：${skillErrorMessage(t, error)}`)
+            }
           }
         }
 
         for (const item of unmanagedItems) {
+          if (cleanupBlocked !== null) break
           try {
-            await skillApiV2.deleteUnmanagedAgentSkill(agent.id, item.id, environmentId)
+            await skillApiV2.deleteUnmanagedAgentSkill(agent.id, item.id, environmentId, cleanupReview)
             removedSkills += 1
           } catch (error) {
-            failures.push(`${item.inferredSkillId || item.path}：${skillErrorMessage(t, error)}`)
+            if (String(error).includes(SKILL_CLEANUP_DIRECTORY_CHANGED)) {
+              cleanupBlocked = t('skills.agentManagement.uninstallProfileChanged', { agent: agent.displayName })
+            } else {
+              failures.push(`${item.inferredSkillId || item.path}：${skillErrorMessage(t, error)}`)
+            }
           }
         }
       }
@@ -744,10 +800,10 @@ export function AgentManagementPage() {
         await state.loadAgentDetail(agent.id, true)
       }
       if (!isCurrent()) return
-      if (cleanupBlocked !== null) {
+      if (cleanupBlocked !== null && removedSkills === 0) {
         state.setError(t('skills.agentManagement.uninstallCleanupPreserved', { reason: cleanupBlocked }))
-      } else if (failures.length > 0) {
-        const errors = failures.slice(0, 3).join(' ')
+      } else if (failures.length > 0 || cleanupBlocked !== null) {
+        const errors = [cleanupBlocked, ...failures].filter(Boolean).slice(0, 3).join(' ')
         state.setError(uninstallProgram
           ? `部分卸载失败，${errors}`
           : t('skills.agentManagement.cleanupPartial', { errors }))
@@ -1085,6 +1141,7 @@ export function AgentManagementPage() {
                 ? `移到废纸篓：${uninstallProgram.appPath}`
                 : uninstallProgram.uninstallCommand}
               {isNpmProgram(uninstallProgram) && uninstallProgram.binaryPath && <><br /><span>{uninstallProgram.binaryPath}</span></>}
+              {uninstallProgram.aiderUninstall && <><br /><span>{uninstallProgram.aiderUninstall.path}</span></>}
             </code>
           )}
         </PreviewDialog>
@@ -2088,7 +2145,10 @@ function SkillsTab({
     return isCurrent()
   }
 
-  const reconcileDeletedAgentSkills = (scope: AgentSkillScope) => {
+  const reconcileAgentSkills = (
+    scope: AgentSkillScope,
+    refreshError: 'deleteRefreshFailed' | 'installRefreshFailed',
+  ) => {
     const { agentId, environmentId } = scope
     const generation = reconciliationGenerationRef.current + 1
     reconciliationGenerationRef.current = generation
@@ -2107,7 +2167,7 @@ function SkillsTab({
         }
       }
       if (isCurrent()) {
-        state.setError(t('skills.agentManagement.deleteRefreshFailed', {
+        state.setError(t(`skills.agentManagement.${refreshError}`, {
           error: skillErrorMessage(t, lastError),
         }))
       }
@@ -2174,7 +2234,7 @@ function SkillsTab({
       setLocalNotice(`已删除 ${result.deleted} 个 Skill 分发${failed.length ? `，${failed.length} 个失败` : ''}`)
       if (failed.length === 0) state.setError(null)
       if (failed.length > 0) state.setError(failed.slice(0, 3).join('\n'))
-      if (deletedIds.length > 0) reconcileDeletedAgentSkills(review)
+      if (deletedIds.length > 0) reconcileAgentSkills(review, 'deleteRefreshFailed')
     } catch (e) {
       if (isCurrentAgentSkillScope(review)) {
         state.setError(String(e))
@@ -2350,7 +2410,7 @@ function SkillsTab({
         ? t('skills.agentManagement.unmanagedDelete.deleted', { name: itemNames.get(items[0].id) })
         : `已删除 ${deletedIds.size} 个未管理 Skill${failed.length ? `，${failed.length} 个失败` : ''}`)
       state.setError(failed.length > 0 ? failed.slice(0, 3).join('\n') : null)
-      if (deletedIds.size > 0) reconcileDeletedAgentSkills(review)
+      if (deletedIds.size > 0) reconcileAgentSkills(review, 'deleteRefreshFailed')
     } finally {
       setDeletingUnmanagedIds((current) => {
         const next = new Set(current)
@@ -2407,12 +2467,27 @@ function SkillsTab({
       setConfirmingPackApply(false)
     }
   }
-  const finishInstallFromLibrary = async () => {
-    if (!(await refreshAgentSkills())) return
+  const finishInstallFromLibrary = (result: DistributionPreview) => {
+    const scope = {
+      agentId: detail.id,
+      environmentId: state.runtimeEnvironmentId,
+      runtimeSelectionRevision,
+      agentSelectionRevision: state.agentSelectionRevision,
+    }
+    if (!isCurrentAgentSkillScope(scope)) return
     setInstallDialogOpen(false)
     setSource('agent')
     setStatus('managed')
-    setLocalNotice('Skill 已安装到当前 Agent')
+    reconcileAgentSkills(scope, 'installRefreshFailed')
+    const skipped = result.changes.filter((change) => change.action === 'skip').length
+    if (skipped === 0) {
+      setLocalNotice('Skill 已安装到当前 Agent')
+      return
+    }
+    const applied = result.changes.length - skipped
+    setLocalNotice(applied > 0
+      ? t('skills.agentManagement.installWithSkipped', { applied, skipped })
+      : t('skills.agentManagement.installAllSkipped'))
   }
 
   return (
@@ -3297,9 +3372,9 @@ function PackApplyConflictDialog({
                   {blocker.existingPath && (
                     <div className="sm2-distribute__path-row" style={{ marginTop: 8 }}>
                       <code>{blocker.existingPath}</code>
-                      <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(blocker.existingPath!)}>
+                      <SkillPathButton path={blocker.existingPath} className="sm2__btn sm2__btn--ghost">
                         打开
-                      </button>
+                      </SkillPathButton>
                     </div>
                   )}
                   <div className="sm2-agent-install__decision-row">
@@ -3447,7 +3522,7 @@ function AgentSkillInstallDialog({
   skills: SkillSummary[]
   defaultMode: 'link' | 'copy'
   onClose: () => void
-  onDone: () => void | Promise<void>
+  onDone: (result: DistributionPreview) => void
 }) {
   const { t } = useTranslation()
   const [scope, setScope] = useState<AgentLibraryScope>('uninstalled')
@@ -3570,8 +3645,8 @@ function AgentSkillInstallDialog({
           return action ? { skillId: blocker.skillId, agentId: blocker.agentId, action } : null
         })
         .filter((item): item is { skillId: string; agentId: string; action: InstallBlockerDecision } => Boolean(item))
-      await skillApiV2.executeDistribute({ ...preview, blockerDecisions: blockerDecisionsPayload })
-      if (isRuntimeEnvironment(runtimeId, runtimeRevision)) await onDone()
+      const result = await skillApiV2.executeDistribute({ ...preview, blockerDecisions: blockerDecisionsPayload })
+      if (isRuntimeEnvironment(runtimeId, runtimeRevision)) onDone(result)
     } catch (e) {
       if (isRuntimeEnvironment(runtimeId, runtimeRevision)) setError(String(e))
     } finally {
@@ -4519,14 +4594,14 @@ function LocalHooksTab({ detail, scope, disabled, runHookMutation }: {
         </div>
         <div className="sm2__btn-row sm2__hook-actions">
           {hook.configPath && (
-            <button className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled} onClick={() => skillApiV2.openPath(hook.configPath!)}>
+            <SkillPathButton path={hook.configPath} className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled}>
               打开配置
-            </button>
+            </SkillPathButton>
           )}
           {hook.configDir && (
-            <button className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled} onClick={() => skillApiV2.openPath(hook.configDir!)}>
+            <SkillPathButton path={hook.configDir} className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled}>
               打开目录
-            </button>
+            </SkillPathButton>
           )}
           {hook.installed && (
             <ActionButton className="sm2__btn sm2__btn--danger" disabled={actionsDisabled} busy={busy === 'uninstall'} busyLabel="正在卸载" onClick={uninstall}>卸载 Hook</ActionButton>
@@ -4543,9 +4618,9 @@ function LocalHooksTab({ detail, scope, disabled, runHookMutation }: {
           <div className="sm2__panel-head">
             <h3>桥接命令</h3>
             {hook.bridgePath && (
-              <button className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled} onClick={() => skillApiV2.openPath(hook.bridgePath!)}>
+              <SkillPathButton path={hook.bridgePath} className="sm2__btn sm2__btn--ghost" disabled={actionsDisabled}>
                 打开脚本
-              </button>
+              </SkillPathButton>
             )}
           </div>
           {hook.bridgeCommand && <code>{hook.bridgeCommand}</code>}
@@ -4692,7 +4767,6 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
   const skillsDir = detail.skillsDir ?? program?.skillsDir ?? null
   const [editorTarget, setEditorTarget] = useState<{ resource: ConfigResource; scope: AgentSkillScope } | null>(null)
   const activeEditor = editorTarget && isCurrentAgentSkillScope(editorTarget.scope) ? editorTarget : null
-  const [actionError, setActionError] = useState<string | null>(null)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
   const resources = useMemo(() => {
     const candidates: Array<Omit<ConfigResource, 'value' | 'editable'> & { value: string | null; editable?: boolean }> = [
@@ -4758,27 +4832,6 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
     t,
   ])
 
-  const runResourceAction = async (action: () => Promise<void>, notice: string) => {
-    if (!isCurrentAgentSkillScope(scope)) return
-    setActionError(null)
-    setActionNotice(null)
-    try {
-      await action()
-      if (isCurrentAgentSkillScope(scope)) setActionNotice(notice)
-    } catch (error) {
-      if (isCurrentAgentSkillScope(scope)) setActionError(skillErrorMessage(t, error))
-    }
-  }
-
-  const openResource = (resource: ConfigResource) => runResourceAction(
-    () => resource.kind === 'directory' || resource.kind === 'link'
-      ? skillApiV2.openPath(resource.value)
-      : skillApiV2.revealPath(resource.value),
-    resource.kind === 'directory'
-      ? t('skills.agentManagement.pathSettings.notices.directoryOpened', { name: resource.label })
-      : t('skills.agentManagement.pathSettings.notices.resourceLocated', { name: resource.label }),
-  )
-
   return (
     <>
       <section className="sm2__panel sm2__config-panel">
@@ -4803,7 +4856,7 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
           </div>
         </div>
         <div className="sm2__config-resource-heading">
-          <strong>{t('skills.agentManagement.pathSettings.localResources')}</strong>
+          <strong>{t(environmentId === LOCAL_RUNTIME_ENVIRONMENT_ID ? 'skills.agentManagement.pathSettings.localResources' : 'skills.agentManagement.pathSettings.remoteResources')}</strong>
           <span>{t('skills.agentManagement.pathSettings.resourceCount', { count: resources.length })}</span>
         </div>
         <div className="sm2__config-resource-list">
@@ -4813,60 +4866,60 @@ function ConfigTab({ detail, program }: { detail: AgentDetail; program: AgentPro
               <span>{t('skills.agentManagement.pathSettings.emptyDescription')}</span>
             </div>
           )}
-          {resources.map((resource) => (
-            <div key={resource.id} className="sm2__config-resource">
-              <span className="sm2__config-resource-type">{configResourceBadge(resource)}</span>
-              <div className="sm2__config-resource-main">
-                <strong>{resource.label}</strong>
-                <code title={resource.value}>{resource.value}</code>
-              </div>
-              <div className="sm2__config-resource-actions">
-                {resource.editable && (
-                  <button
-                    type="button"
-                    className="sm2__btn sm2__btn--primary sm2__config-resource-primary"
-                    onClick={() => {
-                      if (!isCurrentAgentSkillScope(scope)) return
-                      setActionError(null)
-                      setEditorTarget({ resource, scope })
-                    }}
+          {resources.map((resource) => {
+            const action: SkillPathAction = resource.kind === 'link' ? 'link' : resource.kind === 'directory' ? 'open' : 'reveal'
+            const actionLabel = action === 'open'
+              ? 'skills.agentManagement.pathSettings.actions.openDirectory'
+              : action === 'link'
+                ? 'skills.agentManagement.pathSettings.actions.openLink'
+                : 'skills.agentManagement.pathSettings.actions.reveal'
+            const successMessage = t(action === 'reveal'
+              ? 'skills.agentManagement.pathSettings.notices.resourceLocated'
+              : 'skills.agentManagement.pathSettings.notices.directoryOpened', { name: resource.label })
+            return (
+              <div key={resource.id} className="sm2__config-resource">
+                <span className="sm2__config-resource-type">{configResourceBadge(resource)}</span>
+                <div className="sm2__config-resource-main">
+                  <strong>{resource.label}</strong>
+                  <code title={resource.value}>{resource.value}</code>
+                </div>
+                <div className="sm2__config-resource-actions">
+                  {resource.editable && (
+                    <button
+                      type="button"
+                      className="sm2__btn sm2__btn--primary sm2__config-resource-primary"
+                      onClick={() => {
+                        if (!isCurrentAgentSkillScope(scope)) return
+                        setActionNotice(null)
+                        setEditorTarget({ resource, scope })
+                      }}
+                    >
+                      {t('skills.agentManagement.pathSettings.actions.edit')}
+                    </button>
+                  )}
+                  <SkillPathButton
+                    key={`${detail.id}:${agentSelectionRevision}:${resource.id}`}
+                    path={resource.value}
+                    action={action}
+                    className="sm2__btn sm2__btn--ghost"
+                    disabled={!isCurrentAgentSkillScope(scope)}
+                    successMessage={successMessage}
                   >
-                    {t('skills.agentManagement.pathSettings.actions.edit')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="sm2__btn sm2__btn--ghost"
-                  onClick={() => void openResource(resource)}
-                >
-                  {resource.kind === 'directory'
-                    ? t('skills.agentManagement.pathSettings.actions.openDirectory')
-                    : resource.kind === 'link'
-                      ? t('skills.agentManagement.pathSettings.actions.openLink')
-                      : t('skills.agentManagement.pathSettings.actions.reveal')}
-                </button>
+                    {t(actionLabel)}
+                  </SkillPathButton>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
-        {(actionError || actionNotice) && (
-          <div
-            className={`sm2__config-action-status${actionError ? ' sm2__config-action-status--error' : ''}`}
-            role={actionError ? 'alert' : 'status'}
-          >
-            {actionError || actionNotice}
-          </div>
-        )}
+        {actionNotice && <div className="sm2__config-action-status" role="status">{actionNotice}</div>}
       </section>
       {activeEditor && (
         <ConfigFileEditorDialog
           scope={activeEditor.scope}
           resource={activeEditor.resource}
           onClose={() => setEditorTarget(null)}
-          onSaved={() => {
-            setActionError(null)
-            setActionNotice(t('skills.agentManagement.pathSettings.editor.saved'))
-          }}
+          onSaved={() => setActionNotice(t('skills.agentManagement.pathSettings.editor.saved'))}
         />
       )}
     </>

@@ -2,12 +2,12 @@
 import { useEffect, useRef, useCallback, useState, type FocusEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SessionState } from '../../types/agent'
-import { getPermissionReply, planKey, questionKey, useSessionStore } from '../../stores/sessionStore'
+import { getPermissionReply, planKey, questionKey, setFollowUpDraft, useSessionStore } from '../../stores/sessionStore'
 import { restoreNotchWebviewFocus, setNotchFocusable } from '../../services/tauriApi'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { isWindowsPlatform } from '../../utils/platform'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getToolDisplayName } from '../../utils/toolLabels'
 import { composerHints, getComposerCapability, supportsPersistentPermissionActions, type ComposerLockReason } from '../../utils/sessionCapabilities'
 import './ApprovalBar.css'
 
@@ -29,6 +29,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   const { t } = useTranslation()
   const codexAppServerLive = useSessionStore((state) => state.codexAppServerLive)
   const permissionReply = useSessionStore((state) => getPermissionReply(state, session.id, session.pendingPermission))
+  const followUp = useSessionStore((state) => state.followUpDrafts.get(session.id))
   const sendingPermission = permissionReply !== undefined && permissionReply.error === undefined
   const inputRef = useRef<HTMLInputElement>(null)
   const permissionButtonsRef = useCallback((buttons: HTMLDivElement | null) => {
@@ -76,6 +77,11 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
     }
   }, [restorePermissionFocus])
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearComposerBlur = useCallback(() => {
+    clearTimeout(blurTimerRef.current ?? undefined)
+    blurTimerRef.current = null
+  }, [])
+  useEffect(() => clearComposerBlur, [clearComposerBlur])
   const hasPlan = Boolean(session.planTitle || session.planContent)
   const pendingQuestionKey = session.pendingQuestion ? questionKey(session.pendingQuestion) : ''
   const questionScope = `${session.id}:${pendingQuestionKey}`
@@ -86,7 +92,9 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
     selected: number[]
     answers: Record<number, number | number[]>
   }>({ key: '', selected: [], answers: {} })
-  const draft = draftState.scope === draftScope ? draftState.value : ''
+  const isFollowUp = !hasPlan && !pendingQuestionKey
+  const draft = isFollowUp ? followUp?.draft?.text ?? '' : draftState.scope === draftScope ? draftState.value : ''
+  const sendingFollowUp = isFollowUp && Boolean(followUp?.sending)
   const hasDraft = draft.trim().length > 0
   const selected = questionState.key === questionScope ? questionState.selected : []
   const answers = questionState.key === questionScope ? questionState.answers : {}
@@ -102,37 +110,35 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
 
   const handleComposerFocus = useCallback((event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget)) return
-    if (blurTimerRef.current) {
-      clearTimeout(blurTimerRef.current)
-      blurTimerRef.current = null
-    }
+    clearComposerBlur()
     setNotchFocusable(true).catch(() => {})
-  }, [])
+  }, [clearComposerBlur])
 
   const handleComposerBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget)) return
+    const composer = event.currentTarget
+    clearComposerBlur()
     blurTimerRef.current = setTimeout(() => {
       blurTimerRef.current = null
+      if (!composer.isConnected || composer.closest('[inert]')) return
+      const doc = composer.ownerDocument
+      const active = doc.activeElement
+      if (doc.hasFocus() && active && active !== doc.body && active !== doc.documentElement) return
       setNotchFocusable(false).catch(() => {})
     }, 200)
-  }, [])
+  }, [clearComposerBlur])
 
   const sendDraft = useCallback(() => {
-    const val = draft.trim()
-    if (!val) return
+    if (!draft.trim() || sendingFollowUp) return
     onSendMessage(draft)
-    if (!hasPlan && !pendingQuestionKey) setDraftState({ scope: draftScope, value: '' })
-  }, [draft, draftScope, hasPlan, onSendMessage, pendingQuestionKey])
+  }, [draft, onSendMessage, sendingFollowUp])
 
   const handleSendButton = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     runIslandAction(event, () => {
-      if (blurTimerRef.current) {
-        clearTimeout(blurTimerRef.current)
-        blurTimerRef.current = null
-      }
+      clearComposerBlur()
       sendDraft()
     })
-  }, [sendDraft])
+  }, [clearComposerBlur, sendDraft])
 
   const handleDraftKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter' && !isComposingKey(event.nativeEvent)) sendDraft()
@@ -171,28 +177,29 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   }
 
   if (session.phase === 'waiting_approval') {
-    const toolName = session.pendingPermission?.toolName || ''
-    const toolLabel = toolName ? getToolActivityLabel(t, toolName) : ''
+    const toolName = getToolDisplayName(session.pendingPermission?.toolName)
     const toolInput = session.pendingPermission?.toolInput || ''
 
     return (
       <div className="approval-bar">
-        {/* Warning header */}
         <div className="approval-bar__warning">
-          <span className="approval-bar__warning-icon">{'\u26A0'}</span>
-          <span className="approval-bar__warning-text">{toolLabel}</span>
+          <span className="approval-bar__warning-icon" aria-hidden="true">{'\u26A0'}</span>
+          <span className="approval-bar__warning-text">{t('notch.needsApproval')}</span>
         </div>
 
-        {/* Tool detail card */}
-        <div className="approval-bar__tool-card">
-          <div className="approval-bar__tool-header">
-            <span className="approval-bar__tool-icon">{'\uD83D\uDD0D'}</span>
-            <span className="approval-bar__tool-name">{toolLabel}</span>
+        {(toolName || toolInput) && (
+          <div className="approval-bar__tool-card">
+            {toolName && (
+              <div className="approval-bar__tool-header">
+                <span className="approval-bar__tool-icon" aria-hidden="true">{'\uD83D\uDD0D'}</span>
+                <span className="approval-bar__tool-name" title={toolName}>{toolName}</span>
+              </div>
+            )}
+            {toolInput && (
+              <div className="approval-bar__tool-input">{toolInput}</div>
+            )}
           </div>
-          {toolInput && (
-            <div className="approval-bar__tool-input">{toolInput}</div>
-          )}
-        </div>
+        )}
 
         {/* 4 action buttons */}
         <div className="approval-bar__buttons" ref={permissionButtonsRef}>
@@ -368,11 +375,13 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
           data-has-draft={hasDraft ? 'true' : 'false'}
           placeholder={t('notch.typeMessage')}
           value={draft}
-          onChange={(e) => setDraftState({ scope: draftScope, value: e.target.value })}
+          onChange={(e) => setFollowUpDraft(session.id, e.target.value)}
           onKeyDown={handleDraftKeyDown}
         />
         <button
           className="approval-bar__send"
+          disabled={sendingFollowUp}
+          aria-busy={sendingFollowUp}
           onMouseDown={handleSendButton}
           onClick={handleSendButton}
           aria-label={t('notch.send')}

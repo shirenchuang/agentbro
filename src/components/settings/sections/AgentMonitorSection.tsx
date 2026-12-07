@@ -588,7 +588,7 @@ export function AgentMonitorSection({ activeView = 'sessions' }: AgentMonitorSec
       <div className={`agent-monitor__network-control ${networkStatus.enabled ? 'agent-monitor__network-control--on' : ''}`}>
         <div className="agent-monitor__network-copy">
           <strong>原生网络请求监控</strong>
-          <span>开启后启动本地 inspector 代理，记录 request body、system prompt、messages、tools、response、usage 和 KV cache 数据。</span>
+          <span>开启后，本地代理捕获 Claude Code 请求详情，并将已完成请求的 token 用量保存到用量历史。</span>
           <label>
             上游地址
             <input
@@ -759,7 +759,7 @@ export function AgentMonitorSection({ activeView = 'sessions' }: AgentMonitorSec
         <header className="agent-monitor__header">
           <div>
             <h2>用量统计</h2>
-            <p>按 Provider 和模型查看 API 用量与费用估算。</p>
+            <p>查看通过 Claude Code 原生网络请求监控采集的本地用量历史。</p>
           </div>
         </header>
         <SwitchAppTabs />

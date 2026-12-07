@@ -23,6 +23,12 @@ import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from './runt
 export type SkillManagerTab = 'library' | 'install' | 'packs' | 'projects' | 'agents' | 'diagnostics' | 'settings'
 export type SkillInstallTab = 'official' | 'agent' | 'local' | 'git'
 export type SkillViewMode = 'cards' | 'list'
+
+type ProjectAddResult = { path: string; error: string | null }
+type ProjectScanRecord = {
+  revision: number
+  resultRevision: number
+} & ({ status: 'running' | 'complete' } | { status: 'failed'; error: string })
 export type MarketplaceInstallItemStatus = 'queued' | 'installing' | 'success' | 'failed' | 'cancelled'
 
 export interface MarketplaceInstallItemState {
@@ -69,6 +75,12 @@ interface AgentProgramOperation {
   operation: 'install' | 'update' | 'uninstall' | 'hook'
 }
 
+interface ProjectPinUpdate {
+  pending: boolean
+  revision: number
+  pinned: boolean
+}
+
 interface SkillV2State {
   runtimeEnvironmentId: string
   activeTab: SkillManagerTab
@@ -95,6 +107,7 @@ interface SkillV2State {
   agentProgramOperation: AgentProgramOperation | null
   packs: SkillPackSummary[]
   projects: ProjectSummary[]
+  projectPinUpdates: Record<string, ProjectPinUpdate>
   issues: DiagnosisIssue[]
   unmanaged: UnmanagedItemDto[]
   filters: SkillFilters
@@ -105,6 +118,7 @@ interface SkillV2State {
   initialized: boolean
   agentDetailLoading: boolean
   projectDetailLoading: boolean
+  projectScans: Record<string, ProjectScanRecord>
   startupScanInFlight: boolean
   lastOverviewLoadedAt: number
   marketplaceInstallTask: MarketplaceInstallTask | null
@@ -131,8 +145,10 @@ interface SkillV2Actions {
   removeAgentSkillItems: (expectedRuntimeEnvironmentId: string, agentId: string, managedTargetIds: string[], unmanagedIds: string[]) => boolean
   loadProjects: (force?: boolean) => Promise<void>
   refreshProject: (projectId: string | null) => Promise<void>
-  addProject: (rootPath: string) => Promise<void>
-  removeProject: (projectId: string) => Promise<void>
+  addProjects: (rootPaths: string[]) => Promise<ProjectAddResult[]>
+  updateProjectPath: (projectId: string, expectedRootPath: string, rootPath: string) => Promise<boolean>
+  removeProject: (projectId: string, expectedRootPath: string) => Promise<boolean>
+  setProjectPinned: (projectId: string, pinned: boolean) => Promise<void>
   selectProject: (id: string | null, force?: boolean) => Promise<void>
   scanProject: (projectId: string) => Promise<void>
   loadDiagnosisIssues: () => Promise<void>
@@ -160,6 +176,8 @@ let latestPackDetailRequest = 0
 let latestProjectListRequest = 0
 let latestProjectDetailRequest = 0
 let projectSelectionRevision = 0
+let projectPinRevision = 0
+let projectScanResultRevision = 0
 let skillRuntimeGeneration = 0
 let pendingInitialization: { generation: number; task: Promise<void> } | null = null
 
@@ -179,6 +197,11 @@ function inventoryFields(overview: SkillManagerOverview, unmanaged: UnmanagedIte
 function isProjectRuntime(id: string) {
   return useSkillStoreV2.getState().runtimeEnvironmentId === id
     && useRuntimeEnvironmentStore.getState().selectedEnvironmentId === id
+}
+
+function applyNewerProjectPin<T extends ProjectSummary>(project: T, since: number): T {
+  const update = useSkillStoreV2.getState().projectPinUpdates[project.id]
+  return update && update.revision > since ? { ...project, pinned: update.pinned } : project
 }
 
 export function captureProjectView(projectId: string | null) {
@@ -227,6 +250,7 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   agentProgramOperation: null,
   packs: [],
   projects: [],
+  projectPinUpdates: {},
   issues: [],
   unmanaged: [],
   filters: { query: '', source: '', status: '', type: '' },
@@ -237,6 +261,7 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   initialized: false,
   agentDetailLoading: false,
   projectDetailLoading: false,
+  projectScans: {},
   startupScanInFlight: false,
   lastOverviewLoadedAt: 0,
   marketplaceInstallTask: null,
@@ -269,6 +294,7 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
       agentProgramSnapshot: null,
       packs: [],
       projects: [],
+      projectPinUpdates: {},
       issues: [],
       unmanaged: [],
       error: null,
@@ -277,6 +303,7 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
       initialized: false,
       agentDetailLoading: false,
       projectDetailLoading: false,
+      projectScans: {},
       startupScanInFlight: false,
       lastOverviewLoadedAt: 0,
     })
@@ -591,12 +618,27 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   loadProjects: async () => {
     const runtimeEnvironmentId = get().runtimeEnvironmentId
     if (!isProjectRuntime(runtimeEnvironmentId)) return
+    const view = captureProjectView(null)
+    const pathsAtRequest = new Map(get().projects.map(({ id, rootPath }) => [id, rootPath]))
+    const pinRevision = projectPinRevision
+    const scanRevision = projectScanResultRevision
     const requestId = ++latestProjectListRequest
-    const isCurrent = () => requestId === latestProjectListRequest && isProjectRuntime(runtimeEnvironmentId)
+    const isCurrent = () => requestId === latestProjectListRequest && view.isRuntimeCurrent()
     try {
-      const projects = await skillApiV2.listProjects()
+      const loaded = await skillApiV2.listProjects()
       if (!isCurrent()) return
-      const selectedProjectId = get().selectedProjectId
+      const current = get()
+      const currentProjects = new Map(current.projects.map((project) => [project.id, project]))
+      const projects = loaded.map((project) => {
+        const latest = currentProjects.get(project.id)
+        const previousPath = pathsAtRequest.get(project.id)
+        if (latest && previousPath !== undefined && previousPath !== latest.rootPath) return latest
+        if (latest?.rootPath === project.rootPath && (current.projectScans[project.id]?.resultRevision ?? 0) > scanRevision) {
+          return latest
+        }
+        return applyNewerProjectPin(project, pinRevision)
+      })
+      const { selectedProjectId } = current
       if (selectedProjectId && !projects.some((project) => project.id === selectedProjectId)) {
         latestProjectDetailRequest += 1
         projectSelectionRevision += 1
@@ -611,33 +653,110 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   refreshProject: async (projectId) => {
     const view = captureProjectView(projectId)
     await get().loadProjects()
-    if (projectId && view.isRuntimeCurrent() && get().selectedProjectId === projectId) {
+    if (projectId && view.isSelected()) {
       await get().selectProject(projectId, true)
     }
   },
-  addProject: async (rootPath) => {
+  addProjects: async (rootPaths): Promise<ProjectAddResult[]> => {
     const view = captureProjectView(get().selectedProjectId)
-    if (!view.isRuntimeCurrent()) return
+    if (!view.isRuntimeCurrent()) return []
+    const results: ProjectAddResult[] = []
+    let firstAdded: string | null = null
     set({ error: null })
-    try {
-      const detail = await skillApiV2.addProject(rootPath)
-      if (!view.isRuntimeCurrent()) return
-      await get().loadProjects()
-      if (view.isSelected() && get().projects.some((project) => project.id === detail.id)) {
-        await get().selectProject(detail.id, true)
+    for (const path of new Set(rootPaths)) {
+      if (!view.isRuntimeCurrent()) return []
+      try {
+        const detail = await skillApiV2.addProject(path)
+        firstAdded ??= detail.id
+        results.push({ path, error: null })
+      } catch (error) {
+        results.push({ path, error: String(error) })
       }
-    } catch (e) {
-      if (view.isSelected()) set({ error: String(e) })
     }
+    if (view.isRuntimeCurrent() && firstAdded) {
+      await get().loadProjects()
+      if (view.isSelected() && get().projects.some((project) => project.id === firstAdded)) {
+        await get().selectProject(firstAdded, true)
+      }
+    }
+    return view.isRuntimeCurrent() ? results : []
   },
-  removeProject: async (projectId) => {
+  updateProjectPath: async (projectId, expectedRootPath, rootPath): Promise<boolean> => {
     const view = captureProjectView(projectId)
-    if (!view.isSelected()) return
+    if (!view.isSelected()) return false
+    const pinRevision = projectPinRevision
+    const updated = await skillApiV2.updateProjectPath(projectId, expectedRootPath, rootPath)
+    if (!view.isRuntimeCurrent()) return false
+    const detail = applyNewerProjectPin(updated, pinRevision)
+    const current = get()
+    const matchesPath = (project: ProjectSummary) => project.id === projectId
+      && (project.rootPath === expectedRootPath || project.rootPath === detail.rootPath)
+    if (!current.projects.some(matchesPath)) return true
+    const selected = current.selectedProjectId === projectId
+      && (!current.selectedProjectDetail || matchesPath(current.selectedProjectDetail))
+    if (selected) {
+      latestProjectDetailRequest += 1
+      projectSelectionRevision += 1
+    }
+    const projectScans = { ...current.projectScans }
+    delete projectScans[projectId]
+    set({
+      projects: current.projects.map((project) => matchesPath(project) ? detail : project),
+      projectScans,
+      ...(selected ? { selectedProjectDetail: detail, projectDetailLoading: false, error: null } : {}),
+    })
+    return true
+  },
+  removeProject: async (projectId, expectedRootPath): Promise<boolean> => {
+    const { runtimeEnvironmentId } = get()
+    const view = captureProjectView(projectId)
+    if (!view.isSelected()) return false
+    await skillApiV2.removeProject(projectId, expectedRootPath, runtimeEnvironmentId)
+    useRuntimeEnvironmentStore.getState().forgetProject(runtimeEnvironmentId, projectId)
+    if (!view.isRuntimeCurrent()) return false
+
+    const current = get()
+    const selected = current.selectedProjectId === projectId
+    const projectScans = { ...current.projectScans }
+    const projectPinUpdates = { ...current.projectPinUpdates }
+    delete projectScans[projectId]
+    delete projectPinUpdates[projectId]
+    if (selected) {
+      latestProjectDetailRequest += 1
+      projectSelectionRevision += 1
+    }
+    set({
+      projects: current.projects.filter((project) => project.id !== projectId),
+      projectScans,
+      projectPinUpdates,
+      ...(selected ? { selectedProjectId: null, selectedProjectDetail: null, projectDetailLoading: false, error: null } : {}),
+    })
+    void get().loadProjects()
+    return selected
+  },
+  setProjectPinned: async (projectId, pinned) => {
+    const view = captureProjectView(projectId)
+    const current = get().projects.find((project) => project.id === projectId)
+    const previous = get().projectPinUpdates[projectId]
+    if (!view.isSelected() || !current || current.pinned === pinned || previous?.pending) return
+
+    const pending = { revision: previous?.revision ?? 0, pinned: current.pinned, pending: true }
+    set((state) => ({ projectPinUpdates: { ...state.projectPinUpdates, [projectId]: pending }, error: null }))
+    const isCurrent = () => view.isRuntimeCurrent() && get().projectPinUpdates[projectId] === pending
     try {
-      await skillApiV2.removeProject(projectId)
-      if (view.isRuntimeCurrent()) await get().loadProjects()
-    } catch (e) {
-      if (view.isSelected()) set({ error: String(e) })
+      await skillApiV2.setProjectPinned(projectId, pinned)
+      if (!isCurrent()) return
+      const applyPin = <T extends ProjectSummary,>(project: T) => project.id === projectId ? { ...project, pinned } : project
+      set((state) => ({
+        projectPinUpdates: { ...state.projectPinUpdates, [projectId]: { revision: ++projectPinRevision, pinned, pending: false } },
+        projects: state.projects.map(applyPin),
+        selectedProjectDetail: state.selectedProjectDetail ? applyPin(state.selectedProjectDetail) : null,
+      }))
+    } catch (error) {
+      if (isCurrent()) set((state) => ({
+        projectPinUpdates: { ...state.projectPinUpdates, [projectId]: { ...pending, pending: false } },
+        ...(view.isSelected() ? { error: String(error) } : {}),
+      }))
     }
   },
   selectProject: async (id, force = false) => {
@@ -648,9 +767,10 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
     if (!force && sameProject && (current.selectedProjectDetail || current.projectDetailLoading)) return
     if (!sameProject) projectSelectionRevision += 1
     const requestId = ++latestProjectDetailRequest
+    const view = captureProjectView(id)
+    const pinRevision = projectPinRevision
     const isCurrent = () => requestId === latestProjectDetailRequest
-      && get().selectedProjectId === id
-      && isProjectRuntime(runtimeEnvironmentId)
+      && view.isSelected()
     set({
       selectedProjectId: id,
       selectedProjectDetail: sameProject ? current.selectedProjectDetail : null,
@@ -660,7 +780,12 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
     if (!id) return
     try {
       const detail = await skillApiV2.getProjectDetail(id)
-      if (isCurrent()) set({ selectedProjectDetail: detail })
+      if (isCurrent()) {
+        set({ selectedProjectDetail: applyNewerProjectPin(detail, pinRevision) })
+        if (!sameProject || !current.selectedProjectDetail) {
+          useRuntimeEnvironmentStore.getState().rememberProject(runtimeEnvironmentId, id)
+        }
+      }
     } catch (e) {
       if (isCurrent()) set({ error: String(e) })
     } finally {
@@ -670,12 +795,42 @@ export const useSkillStoreV2 = create<SkillV2State & SkillV2Actions>((set, get) 
   scanProject: async (projectId) => {
     const view = captureProjectView(projectId)
     if (!view.isRuntimeCurrent()) return
-    if (view.isSelected()) set({ error: null })
+    const { selectionRevision: revision } = useRuntimeEnvironmentStore.getState()
+    const active = get().projectScans[projectId]
+    if (active?.revision === revision && active.status === 'running') return
+    const pinRevision = projectPinRevision
+    const record = (scan: ProjectScanRecord) => set((state) => ({ projectScans: { ...state.projectScans, [projectId]: scan } }))
+    const running: ProjectScanRecord = { status: 'running', revision, resultRevision: active?.resultRevision ?? 0 }
+    record(running)
+    const isCurrent = () => view.isRuntimeCurrent() && get().projectScans[projectId] === running
     try {
-      await skillApiV2.scanProject(projectId)
-      if (view.isRuntimeCurrent()) await get().refreshProject(projectId)
+      const result = await skillApiV2.scanProject(projectId)
+      if (!isCurrent()) return
+      const current = get()
+      const projectScans = { ...current.projectScans }
+      if (!current.projects.some(({ id, rootPath }) => id === projectId && rootPath === result.rootPath)) {
+        delete projectScans[projectId]
+        set({ projectScans })
+        return
+      }
+      const detail = applyNewerProjectPin(result, pinRevision)
+      const failed = detail.health.find((issue) => issue.kind === 'project_missing')
+      const resultRevision = ++projectScanResultRevision
+      projectScans[projectId] = failed
+        ? { status: 'failed', revision, resultRevision, error: failed.message }
+        : { status: 'complete', revision, resultRevision }
+      const selected = current.selectedProjectId === projectId
+      if (selected) latestProjectDetailRequest += 1
+      set({
+        projectScans,
+        projects: current.projects.map((project) => project.id === projectId ? detail : project),
+        ...(selected ? { selectedProjectDetail: detail, projectDetailLoading: false } : {}),
+      })
+      if (selected && !current.selectedProjectDetail) {
+        useRuntimeEnvironmentStore.getState().rememberProject(current.runtimeEnvironmentId, projectId)
+      }
     } catch (e) {
-      if (view.isSelected()) set({ error: String(e) })
+      if (isCurrent()) record({ ...running, status: 'failed', error: String(e) })
     }
   },
   loadDiagnosisIssues: async () => {

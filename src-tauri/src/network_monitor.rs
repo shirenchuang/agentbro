@@ -1,6 +1,8 @@
+mod response_capture;
+
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{ACCEPT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+use axum::http::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use axum::routing::any;
 use axum::Router;
@@ -11,16 +13,19 @@ use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::switch::db::SwitchDatabase;
+use crate::switch::usage::{record_usage, UsageRecord};
+use response_capture::ResponseCapture;
+
 const DEFAULT_UPSTREAM_BASE_URL: &str = "https://api.anthropic.com";
 const ROUTE_PREFIX: &str = "/__agentbro_route/";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CAPTURED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CAPTURED_REQUESTS: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +103,7 @@ struct NetworkRequestEntry {
 
 #[derive(Default)]
 struct NetworkMonitorInner {
+    generation: u64,
     enabled: bool,
     port: Option<u16>,
     upstream_base_url: String,
@@ -106,22 +112,60 @@ struct NetworkMonitorInner {
     active_request_count: usize,
 }
 
-#[derive(Default)]
-struct ResponseCapture {
-    chunks: Vec<u8>,
-    total_bytes: usize,
-    truncated: bool,
-    event_count: u64,
+struct RequestCapture {
+    id: String,
+    timestamp_ms: u64,
+    generation: u64,
+    provider: Option<String>,
 }
 
 pub struct NetworkMonitor {
     inner: Mutex<NetworkMonitorInner>,
     client: reqwest::Client,
+    usage_db: Arc<SwitchDatabase>,
+    state_path: Option<PathBuf>,
+}
+
+struct InFlightRequest {
+    monitor: Arc<NetworkMonitor>,
+    capture: Option<RequestCapture>,
+    started_at: Instant,
+}
+
+impl InFlightRequest {
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn fail(&mut self, reason: impl Into<String>) {
+        if let Some(capture) = self.capture.take() {
+            self.monitor
+                .record_error(&capture, self.elapsed_ms(), reason.into());
+        }
+    }
+
+    async fn complete(mut self, status: StatusCode, headers: Value, response: ResponseCapture) {
+        if let Some(capture) = self.capture.take() {
+            self.monitor
+                .record_completed(capture, status, self.elapsed_ms(), headers, response)
+                .await;
+        }
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        self.fail("Client disconnected before the response finished");
+    }
 }
 
 impl NetworkMonitor {
-    pub fn new() -> Self {
-        write_monitor_state(false, None);
+    pub fn new(usage_db: Arc<SwitchDatabase>) -> Self {
+        Self::with_state_path(usage_db, monitor_state_path())
+    }
+
+    fn with_state_path(usage_db: Arc<SwitchDatabase>, state_path: Option<PathBuf>) -> Self {
+        write_monitor_state(state_path.as_deref(), false, None);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -132,6 +176,8 @@ impl NetworkMonitor {
                 ..NetworkMonitorInner::default()
             }),
             client,
+            usage_db,
+            state_path,
         }
     }
 
@@ -203,6 +249,7 @@ impl NetworkMonitor {
 
         {
             let mut inner = self.inner.lock().expect("network monitor lock poisoned");
+            inner.generation += 1;
             inner.enabled = true;
             inner.port = Some(addr.port());
             inner.upstream_base_url = upstream;
@@ -210,7 +257,7 @@ impl NetworkMonitor {
             inner.active_request_count = 0;
             inner.requests.clear();
         }
-        write_monitor_state(true, Some(addr.port()));
+        write_monitor_state(self.state_path.as_deref(), true, Some(addr.port()));
 
         let monitor = self.clone();
         let app = Router::new()
@@ -250,7 +297,7 @@ impl NetworkMonitor {
         if let Some(tx) = shutdown {
             let _ = tx.send(());
         }
-        write_monitor_state(false, None);
+        write_monitor_state(self.state_path.as_deref(), false, None);
         Ok(self.status())
     }
 
@@ -261,7 +308,7 @@ impl NetworkMonitor {
             inner.port = None;
             inner.shutdown_tx = None;
             inner.active_request_count = 0;
-            write_monitor_state(false, None);
+            write_monitor_state(self.state_path.as_deref(), false, None);
         }
     }
 
@@ -276,7 +323,10 @@ impl NetworkMonitor {
             return text_response(StatusCode::NO_CONTENT, "");
         }
 
-        let status = self.status();
+        let (status, generation) = {
+            let inner = self.inner.lock().expect("network monitor lock poisoned");
+            (Self::status_from_inner(&inner), inner.generation)
+        };
         if !status.enabled {
             return text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -307,23 +357,30 @@ impl NetworkMonitor {
         };
 
         let request_body = parse_json_or_text(&request_bytes);
-        let request_id = self.record_started(
+        let requested_stream = request_body.get("stream").and_then(Value::as_bool) == Some(true);
+        let request = self.record_started(
             method.clone(),
-            uri.clone(),
-            upstream_url.clone(),
+            uri,
+            (upstream_url.clone(), generation),
             headers.clone(),
-            request_body.clone(),
+            request_body,
             request_bytes.len(),
         );
+        let mut in_flight = InFlightRequest {
+            monitor: self,
+            capture: Some(request),
+            started_at,
+        };
 
         let mut forward_headers = headers;
         forward_headers.remove(HOST);
         forward_headers.remove(CONTENT_LENGTH);
         forward_headers.remove(ACCEPT_ENCODING);
 
-        let response = self
+        let response = in_flight
+            .monitor
             .client
-            .request(method, &upstream_url)
+            .request(method.clone(), &upstream_url)
             .headers(forward_headers)
             .body(request_bytes)
             .send()
@@ -332,8 +389,7 @@ impl NetworkMonitor {
         let upstream_response = match response {
             Ok(response) => response,
             Err(err) => {
-                let elapsed = started_at.elapsed().as_millis() as u64;
-                self.record_error(&request_id, elapsed, err.to_string());
+                in_flight.fail(err.to_string());
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     "AgentBro proxy upstream request failed",
@@ -344,38 +400,50 @@ impl NetworkMonitor {
         let response_status = upstream_response.status();
         let response_headers = upstream_response.headers().clone();
         let safe_response_headers = redact_headers(&response_headers);
-        let capture = Arc::new(Mutex::new(ResponseCapture::default()));
-        let capture_for_stream = capture.clone();
-        let monitor_for_stream = self.clone();
-        let request_id_for_stream = request_id.clone();
-        let mut upstream_stream = upstream_response.bytes_stream();
-
-        let stream = async_stream::stream! {
-            while let Some(item) = upstream_stream.next().await {
-                match item {
-                    Ok(bytes) => {
-                        capture_response_chunk(&capture_for_stream, &bytes);
-                        yield Ok::<Bytes, std::io::Error>(bytes);
-                    }
-                    Err(err) => {
-                        let elapsed = started_at.elapsed().as_millis() as u64;
-                        let message = err.to_string();
-                        monitor_for_stream.record_error(&request_id_for_stream, elapsed, message.clone());
-                        yield Err(std::io::Error::other(message));
-                        return;
+        let is_stream = response_headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+            .unwrap_or(requested_stream);
+        // Hyper can send these responses without ever polling a body stream.
+        let no_body = method == Method::HEAD
+            || (method == Method::CONNECT && response_status.is_success())
+            || response_status.is_informational()
+            || matches!(
+                response_status,
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            );
+        let response_body = if no_body {
+            in_flight
+                .complete(
+                    response_status,
+                    safe_response_headers,
+                    ResponseCapture::new(false),
+                )
+                .await;
+            Body::empty()
+        } else {
+            let mut upstream_stream = upstream_response.bytes_stream();
+            Body::from_stream(async_stream::stream! {
+                let mut capture = ResponseCapture::new(is_stream);
+                while let Some(item) = upstream_stream.next().await {
+                    match item {
+                        Ok(bytes) => {
+                            capture.push(&bytes);
+                            yield Ok::<Bytes, std::io::Error>(bytes);
+                        }
+                        Err(err) => {
+                            let message = err.to_string();
+                            in_flight.fail(message.clone());
+                            yield Err(std::io::Error::other(message));
+                            return;
+                        }
                     }
                 }
-            }
 
-            let elapsed = started_at.elapsed().as_millis() as u64;
-            let capture = capture_for_stream.lock().expect("response capture lock poisoned");
-            monitor_for_stream.record_completed(
-                &request_id_for_stream,
-                response_status.as_u16(),
-                elapsed,
-                safe_response_headers,
-                &capture,
-            );
+                in_flight.complete(response_status, safe_response_headers, capture).await;
+            })
         };
 
         let mut builder = Response::builder().status(response_status);
@@ -385,7 +453,7 @@ impl NetworkMonitor {
             }
             builder = builder.header(name.clone(), value.clone());
         }
-        builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        builder.body(response_body).unwrap_or_else(|_| {
             text_response(StatusCode::BAD_GATEWAY, "Failed to build proxy response")
         })
     }
@@ -394,13 +462,15 @@ impl NetworkMonitor {
         &self,
         method: Method,
         uri: Uri,
-        upstream_url: String,
+        target: (String, u64),
         headers: HeaderMap,
         request_body: Value,
         request_bytes: usize,
-    ) -> String {
+    ) -> RequestCapture {
+        let (upstream_url, generation) = target;
         let id = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
+        let provider = usage_provider(&method, &upstream_url);
         let metadata = request_metadata(&request_body, &uri);
         let summary = NetworkRequestSummary {
             id: id.clone(),
@@ -446,56 +516,100 @@ impl NetworkMonitor {
         };
 
         let mut inner = self.inner.lock().expect("network monitor lock poisoned");
-        inner.active_request_count += 1;
-        inner.requests.push_back(entry);
-        while inner.requests.len() > MAX_CAPTURED_REQUESTS {
-            inner.requests.pop_front();
+        if inner.enabled && inner.generation == generation {
+            inner.active_request_count += 1;
+            inner.requests.push_back(entry);
+            while inner.requests.len() > MAX_CAPTURED_REQUESTS {
+                inner.requests.pop_front();
+            }
         }
-        id
+        RequestCapture {
+            id,
+            timestamp_ms: now,
+            generation,
+            provider,
+        }
     }
 
-    fn record_completed(
+    async fn record_completed(
         &self,
-        request_id: &str,
-        status: u16,
+        request: RequestCapture,
+        status: StatusCode,
         duration_ms: u64,
         response_headers: Value,
-        capture: &ResponseCapture,
+        mut capture: ResponseCapture,
     ) {
-        let body_text = String::from_utf8_lossy(&capture.chunks).to_string();
-        let usage = extract_usage(&body_text);
-        let usage_summary = usage.as_ref().map(summarize_usage);
-        let mut inner = self.inner.lock().expect("network monitor lock poisoned");
-        if inner.active_request_count > 0 {
-            inner.active_request_count -= 1;
-        }
-        if let Some(entry) = inner
-            .requests
-            .iter_mut()
-            .find(|entry| entry.summary.id == request_id)
+        let truncated = capture.truncated();
+        let (observed, event_count) = capture.finish_usage();
+        let counters = status
+            .is_success()
+            .then(|| observed.completed_counts())
+            .flatten();
+        let persist = {
+            let mut inner = self.inner.lock().expect("network monitor lock poisoned");
+            if inner.generation != request.generation {
+                return;
+            }
+            inner.active_request_count = inner.active_request_count.saturating_sub(1);
+            if let Some(entry) = inner
+                .requests
+                .iter_mut()
+                .find(|entry| entry.summary.id == request.id)
+            {
+                entry.summary.status = Some(status.as_u16());
+                entry.summary.duration_ms = Some(duration_ms);
+                entry.summary.response_bytes = capture.total_bytes;
+                if !observed.usage.is_empty() {
+                    let usage = Value::Object(observed.usage.clone());
+                    entry.summary.usage_summary = Some(summarize_usage(&usage));
+                    entry.summary.usage = Some(usage);
+                }
+                if observed.model.is_some() {
+                    entry.summary.model.clone_from(&observed.model);
+                }
+                entry.summary.in_progress = false;
+                entry.response_headers = response_headers;
+                entry.response_body = Some(String::from_utf8_lossy(&capture.preview).into_owned());
+                entry.response_body_truncated = truncated;
+                entry.stream_event_count = event_count;
+            }
+            inner.enabled
+        };
+
+        if let (true, Some(provider_id), Some((input_tokens, output_tokens))) =
+            (persist, request.provider, counters)
         {
-            entry.summary.status = Some(status);
-            entry.summary.duration_ms = Some(duration_ms);
-            entry.summary.response_bytes = capture.total_bytes;
-            entry.summary.usage = usage;
-            entry.summary.usage_summary = usage_summary;
-            entry.summary.in_progress = false;
-            entry.response_headers = response_headers;
-            entry.response_body = Some(body_text);
-            entry.response_body_truncated = capture.truncated;
-            entry.stream_event_count = capture.event_count;
+            let record = UsageRecord {
+                request_id: request.id,
+                app_type: "claude".into(),
+                provider_id,
+                model_id: observed.model.unwrap_or_default(),
+                input_tokens,
+                output_tokens,
+                cost_usd: None,
+                timestamp: (request.timestamp_ms / 1000) as i64,
+            };
+            let db = self.usage_db.clone();
+            match tokio::task::spawn_blocking(move || record_usage(&db, &record)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("Failed to save observed usage: {error}"),
+                Err(error) => log::warn!("Usage write task failed: {error}"),
+            }
         }
     }
 
-    fn record_error(&self, request_id: &str, duration_ms: u64, error: String) {
-        let mut inner = self.inner.lock().expect("network monitor lock poisoned");
-        if inner.active_request_count > 0 {
-            inner.active_request_count -= 1;
+    fn record_error(&self, request: &RequestCapture, duration_ms: u64, error: String) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if inner.generation != request.generation {
+            return;
         }
+        inner.active_request_count = inner.active_request_count.saturating_sub(1);
         if let Some(entry) = inner
             .requests
             .iter_mut()
-            .find(|entry| entry.summary.id == request_id)
+            .find(|entry| entry.summary.id == request.id)
         {
             entry.summary.duration_ms = Some(duration_ms);
             entry.summary.error = Some(error);
@@ -515,12 +629,6 @@ impl NetworkMonitor {
             request_count: inner.requests.len(),
             active_request_count: inner.active_request_count,
         }
-    }
-}
-
-impl Default for NetworkMonitor {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -606,8 +714,8 @@ fn monitor_state_path() -> Option<PathBuf> {
     })
 }
 
-fn write_monitor_state(enabled: bool, port: Option<u16>) {
-    let Some(path) = monitor_state_path() else {
+fn write_monitor_state(path: Option<&Path>, enabled: bool, port: Option<u16>) {
+    let Some(path) = path else {
         return;
     };
     if let Some(parent) = path.parent() {
@@ -947,50 +1055,17 @@ fn system_text(body: &Value) -> Option<String> {
     }
 }
 
-fn capture_response_chunk(capture: &Arc<Mutex<ResponseCapture>>, bytes: &Bytes) {
-    let mut capture = capture.lock().expect("response capture lock poisoned");
-    capture.total_bytes += bytes.len();
-    capture.event_count += bytes
-        .windows(7)
-        .filter(|window| *window == b"event: ")
-        .count() as u64;
-    if capture.chunks.len() < MAX_CAPTURED_RESPONSE_BYTES {
-        let remaining = MAX_CAPTURED_RESPONSE_BYTES - capture.chunks.len();
-        let take = remaining.min(bytes.len());
-        capture.chunks.extend_from_slice(&bytes[..take]);
-        if take < bytes.len() {
-            capture.truncated = true;
-        }
+fn usage_provider(method: &Method, upstream_url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(upstream_url).ok()?;
+    if method != Method::POST || !url.path().trim_end_matches('/').ends_with("/v1/messages") {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin == DEFAULT_UPSTREAM_BASE_URL {
+        Some("anthropic".into())
     } else {
-        capture.truncated = true;
+        Some(origin)
     }
-}
-
-fn extract_usage(body_text: &str) -> Option<Value> {
-    if let Ok(json) = serde_json::from_str::<Value>(body_text) {
-        return json.get("usage").cloned();
-    }
-
-    let mut latest_usage = None;
-    for line in body_text.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(json) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        if let Some(usage) = json.get("usage") {
-            latest_usage = Some(usage.clone());
-        }
-        if let Some(usage) = json.get("message").and_then(|message| message.get("usage")) {
-            latest_usage = Some(usage.clone());
-        }
-    }
-    latest_usage
 }
 
 fn summarize_usage(usage: &Value) -> NetworkUsageSummary {
@@ -998,9 +1073,10 @@ fn summarize_usage(usage: &Value) -> NetworkUsageSummary {
     let output_tokens = usage_u64(usage, "output_tokens");
     let cache_creation_input_tokens = usage_u64(usage, "cache_creation_input_tokens");
     let cache_read_input_tokens = usage_u64(usage, "cache_read_input_tokens");
-    let total_tokens =
-        input_tokens + output_tokens + cache_creation_input_tokens + cache_read_input_tokens;
-    let cache_total = cache_creation_input_tokens + cache_read_input_tokens;
+    let cache_total = cache_creation_input_tokens.saturating_add(cache_read_input_tokens);
+    let total_tokens = input_tokens
+        .saturating_add(output_tokens)
+        .saturating_add(cache_total);
     let cache_hit_rate = if cache_total > 0 {
         Some((cache_read_input_tokens as f64 / cache_total as f64) * 100.0)
     } else {
@@ -1092,8 +1168,10 @@ data: {\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0,\"cache_c
 event: message_delta\n\
 data: {\"usage\":{\"input_tokens\":10,\"output_tokens\":7,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":6}}\n\n";
 
-        let usage = extract_usage(body).unwrap();
-        let summary = summarize_usage(&usage);
+        let mut capture = ResponseCapture::new(true);
+        capture.push(body.as_bytes());
+        let (observed, _) = capture.finish_usage();
+        let summary = summarize_usage(&Value::Object(observed.usage));
 
         assert_eq!(summary.input_tokens, 10);
         assert_eq!(summary.output_tokens, 7);
@@ -1101,5 +1179,396 @@ data: {\"usage\":{\"input_tokens\":10,\"output_tokens\":7,\"cache_creation_input
         assert_eq!(summary.cache_read_input_tokens, 6);
         assert_eq!(summary.total_tokens, 25);
         assert_eq!(summary.cache_hit_rate, Some(75.0));
+    }
+
+    const MESSAGE_START: &str = "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"fixture-stream\",\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3}}}\r\n\r\n";
+    const MESSAGE_END: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: \"usage\":{\"output_tokens\":17}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[test]
+    fn recognizes_confirmed_message_upstreams_without_credentials_or_paths() {
+        assert_eq!(
+            usage_provider(
+                &Method::POST,
+                "https://api.anthropic.com/v1/messages?beta=1"
+            )
+            .as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            usage_provider(
+                &Method::POST,
+                "https://user:password@gateway.example:8443/account/v1/messages?key=fixture"
+            )
+            .as_deref(),
+            Some("https://gateway.example:8443")
+        );
+        assert!(usage_provider(&Method::GET, "https://api.anthropic.com/v1/messages").is_none());
+        assert!(usage_provider(
+            &Method::POST,
+            "https://api.anthropic.com/v1/messages/count_tokens"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parses_sse_fields_across_byte_boundaries() {
+        let mut capture = ResponseCapture::new(true);
+        for byte in MESSAGE_START.bytes().chain(MESSAGE_END.bytes()) {
+            capture.push(&[byte]);
+        }
+        let (observed, event_count) = capture.finish_usage();
+        assert_eq!(event_count, 3);
+        assert_eq!(observed.completed_counts(), Some((25, 17)));
+    }
+
+    #[tokio::test]
+    async fn persists_completed_proxy_usage_and_keeps_other_requests_out_of_history() {
+        use crate::skills::installer::TempInstallDir;
+        use crate::switch::usage::get_usage_report;
+
+        let temp = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let db_file = temp.path().join("switch.db");
+        let db = Arc::new(SwitchDatabase::open_path(&db_file).unwrap());
+        let monitor = Arc::new(NetworkMonitor::with_state_path(db.clone(), None));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fixture_release = release.clone();
+        let upstream = Router::new().fallback(any(move |uri: Uri| {
+            let fixture_release = fixture_release.clone();
+            async move {
+                let json_message = json!({
+                    "type": "message",
+                    "model": "fixture-json",
+                    "content": [{"type": "text", "text": "synthetic fixture content"}],
+                    "usage": {"input_tokens": 12, "cache_read_input_tokens": 3, "output_tokens": 7}
+                });
+                let mut response = Response::builder();
+                let body = match uri.query().unwrap_or_default() {
+                    "stream" => {
+                        response = response.header(CONTENT_TYPE, "text/event-stream; charset=utf-8");
+                        let long_event = format!(
+                            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"text\":\"{}\"}}}}\n\n",
+                            "x".repeat(2 * 1024 * 1024)
+                        );
+                        let chunks = [
+                            Bytes::from_static(MESSAGE_START.as_bytes()),
+                            Bytes::from(long_event),
+                            Bytes::from_static(MESSAGE_END.as_bytes()),
+                        ];
+                        Body::from_stream(futures_util::stream::iter(chunks.map(Ok::<_, std::io::Error>)))
+                    }
+                    "unfinished" | "error" | "paused" => {
+                        response = response.header(CONTENT_TYPE, "text/event-stream");
+                        let query = uri.query().unwrap_or_default().to_owned();
+                        Body::from_stream(async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(Bytes::from_static(MESSAGE_START.as_bytes()));
+                            if query == "paused" {
+                                fixture_release.notified().await;
+                                yield Ok(Bytes::from_static(MESSAGE_END.as_bytes()));
+                            } else if query == "error" {
+                                yield Ok(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\"}\n\n"));
+                                yield Ok(Bytes::from_static(MESSAGE_END.as_bytes()));
+                            }
+                        })
+                    }
+                    query => {
+                        if query == "failed" {
+                            response = response.status(StatusCode::TOO_MANY_REQUESTS);
+                        }
+                        response = response.header(CONTENT_TYPE, "application/json");
+                        Body::from(json_message.to_string())
+                    }
+                };
+                response.body(body).unwrap()
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_origin = format!("http://{}", listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let proxy = monitor
+            .set_enabled(true, Some(upstream_origin.clone()))
+            .await
+            .unwrap()
+            .proxy_url
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        for (path, status) in [
+            ("/v1/messages", StatusCode::OK),
+            ("/v1/messages?stream", StatusCode::OK),
+            ("/v1/messages?unfinished", StatusCode::OK),
+            ("/v1/messages?error", StatusCode::OK),
+            ("/v1/messages?failed", StatusCode::TOO_MANY_REQUESTS),
+            ("/v1/messages/count_tokens", StatusCode::OK),
+        ] {
+            let response = client
+                .post(format!("{proxy}{path}"))
+                .header("authorization", "fixture-header")
+                .body("{\"model\":\"requested-alias\",\"messages\":[{\"content\":\"fixture-prompt\"}]}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            response.bytes().await.unwrap();
+        }
+        let stream_row = monitor
+            .requests()
+            .into_iter()
+            .find(|request| request.url.ends_with("?stream"))
+            .unwrap();
+        let detail = monitor.request_detail(&stream_row.id).unwrap();
+        assert!(detail.response_body_truncated);
+        assert_eq!(stream_row.usage_summary.unwrap().output_tokens, 17);
+
+        let paused = client
+            .post(format!("{proxy}/v1/messages?paused"))
+            .send()
+            .await
+            .unwrap();
+        monitor.set_enabled(false, None).await.unwrap();
+        monitor
+            .set_enabled(true, Some(upstream_origin.clone()))
+            .await
+            .unwrap();
+        release.notify_one();
+        paused.bytes().await.unwrap();
+        assert!(monitor.requests().is_empty());
+        monitor.set_enabled(false, None).await.unwrap();
+        upstream_task.abort();
+
+        let reopened = SwitchDatabase::open_path(&db_file).unwrap();
+        let report = get_usage_report(&reopened, "claude", 7).unwrap();
+        assert_eq!(report.summary.total_requests, 2);
+        assert_eq!(report.summary.total_input_tokens, 40);
+        assert_eq!(report.summary.total_output_tokens, 24);
+        assert_eq!(report.summary.total_cost_usd, None);
+        assert_eq!(report.by_provider.len(), 1);
+        assert_eq!(report.by_provider[0].provider_id, upstream_origin);
+        assert_eq!(report.by_provider[0].request_count, 2);
+        assert_eq!(
+            report
+                .by_model
+                .iter()
+                .map(|row| row.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture-json", "fixture-stream"]
+        );
+        assert_eq!(
+            report
+                .daily
+                .iter()
+                .map(|day| day.request_count)
+                .sum::<u64>(),
+            2
+        );
+        assert!(report.daily.iter().all(|day| day.cost_usd.is_none()));
+        assert_eq!(
+            get_usage_report(&reopened, "codex", 7)
+                .unwrap()
+                .summary
+                .total_requests,
+            0
+        );
+    }
+
+    async fn start_test_proxy(
+        upstream: Router,
+    ) -> (Arc<NetworkMonitor>, String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let monitor = Arc::new(NetworkMonitor::with_state_path(
+            Arc::new(SwitchDatabase::open_in_memory().unwrap()),
+            None,
+        ));
+        let proxy = monitor
+            .set_enabled(true, Some(upstream_url))
+            .await
+            .unwrap()
+            .proxy_url
+            .unwrap();
+        (monitor, proxy, upstream_task)
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_finishes_one_request_at_a_time() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        async fn send_request(proxy: &str, query: &str) -> TcpStream {
+            let mut socket = TcpStream::connect(proxy.strip_prefix("http://").unwrap())
+                .await
+                .unwrap();
+            let request = format!(
+                "POST /v1/messages?{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            socket
+        }
+
+        let (frames, receiver) = tokio::sync::mpsc::channel::<Bytes>(1);
+        frames
+            .send(Bytes::from_static(MESSAGE_START.as_bytes()))
+            .await
+            .unwrap();
+        let receiver = Arc::new(Mutex::new(Some(receiver)));
+        let awaiting_headers = Arc::new(tokio::sync::Notify::new());
+        let fixture_awaiting_headers = awaiting_headers.clone();
+        let upstream = Router::new().fallback(any(move |uri: Uri| {
+            let awaiting_headers = fixture_awaiting_headers.clone();
+            let receiver = receiver.clone();
+            async move {
+                if uri.query() == Some("waiting") {
+                    awaiting_headers.notify_one();
+                    return std::future::pending::<Response<Body>>().await;
+                }
+                let mut frames = receiver.lock().unwrap().take().unwrap();
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(async_stream::stream! {
+                        while let Some(frame) = frames.recv().await {
+                            yield Ok::<_, std::io::Error>(frame);
+                        }
+                    }))
+                    .unwrap()
+            }
+        }));
+        let (monitor, proxy, upstream_task) = start_test_proxy(upstream).await;
+        let waiting = send_request(&proxy, "waiting").await;
+        tokio::time::timeout(Duration::from_secs(5), awaiting_headers.notified())
+            .await
+            .expect("the upstream received the first request");
+        let mut streaming = send_request(&proxy, "streaming").await;
+        let mut buffer = Vec::new();
+        let marker = b"data: {\"type\":\"message";
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !buffer.windows(marker.len()).any(|window| window == marker) {
+                assert_ne!(streaming.read_buf(&mut buffer).await.unwrap(), 0);
+            }
+        })
+        .await
+        .expect("the proxy delivered a frame to the streaming request");
+        assert_eq!(monitor.status().active_request_count, 2);
+
+        drop(streaming);
+        tokio::time::timeout(Duration::from_secs(5), frames.closed())
+            .await
+            .expect("the upstream dropped the streaming body");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while monitor.requests()[0].in_progress {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor finalized the disconnected stream");
+        let requests = monitor.requests();
+        assert_eq!(requests[0].url, "/v1/messages?streaming");
+        assert_eq!(
+            requests[0].error.as_deref(),
+            Some("Client disconnected before the response finished")
+        );
+        assert!(requests[1].in_progress);
+        assert_eq!(monitor.status().active_request_count, 1);
+
+        drop(waiting);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while monitor.requests()[1].in_progress {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor finalized the request that was waiting for headers");
+        let requests = monitor.requests();
+        assert_eq!(requests[1].url, "/v1/messages?waiting");
+        assert_eq!(
+            requests[1].error.as_deref(),
+            Some("Client disconnected before the response finished")
+        );
+        assert_eq!(monitor.status().active_request_count, 0);
+        assert_eq!(
+            crate::switch::usage::get_usage_report(&monitor.usage_db, "claude", 7)
+                .unwrap()
+                .summary
+                .total_requests,
+            0
+        );
+
+        monitor.set_enabled(false, None).await.unwrap();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn completes_responses_without_bodies_and_preserves_upstream_errors() {
+        use tokio::io::AsyncReadExt;
+
+        let upstream = Router::new().fallback(any(|uri: Uri| async move {
+            let status = match uri.path() {
+                "/no-content" => StatusCode::NO_CONTENT,
+                "/not-modified" => StatusCode::NOT_MODIFIED,
+                _ => StatusCode::OK,
+            };
+            Response::builder()
+                .status(status)
+                .body(Body::empty())
+                .unwrap()
+        }));
+        let (monitor, proxy, upstream_task) = start_test_proxy(upstream).await;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (method, path, status) in [
+            (Method::GET, "/no-content", StatusCode::NO_CONTENT),
+            (Method::GET, "/not-modified", StatusCode::NOT_MODIFIED),
+            (Method::HEAD, "/head", StatusCode::OK),
+        ] {
+            let response = client
+                .request(method, format!("{proxy}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert!(response.bytes().await.unwrap().is_empty());
+            let record = &monitor.requests()[0];
+            assert_eq!(record.status, Some(status.as_u16()));
+            assert_eq!(record.error, None);
+            assert!(!record.in_progress);
+            assert_eq!(monitor.status().active_request_count, 0);
+        }
+
+        let broken_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_url = format!("http://{}", broken_upstream.local_addr().unwrap());
+        let broken_task = tokio::spawn(async move {
+            let (mut socket, _) = broken_upstream.accept().await.unwrap();
+            let mut request = [0; 128];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+        });
+        monitor.set_enabled(true, Some(broken_url)).await.unwrap();
+        let response = client
+            .post(format!("{proxy}/v1/messages"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        broken_task.await.unwrap();
+
+        let record = &monitor.requests()[0];
+        assert!(!record.in_progress);
+        assert!(record
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("error sending request"));
+        assert_eq!(monitor.status().active_request_count, 0);
+
+        monitor.set_enabled(false, None).await.unwrap();
+        upstream_task.abort();
     }
 }

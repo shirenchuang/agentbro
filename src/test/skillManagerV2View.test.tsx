@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, waitFor, act, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { AgentIconBadge } from '../components/skills-v2/AgentIconBadge'
+import * as clipboard from '../components/skills-v2/clipboard'
 import { useSkillStoreV2 } from '../stores/skillStoreV2'
 import { useSessionStore } from '../stores/sessionStore'
 import { skillApiV2 } from '../services/skillApiV2'
@@ -294,6 +295,99 @@ describe('Skill library view mode (no Agent matrix)', () => {
 
     expect(screen.getByText('Release Checklist')).toBeInTheDocument()
     expect(screen.queryByText('Database Debugging')).not.toBeInTheDocument()
+  })
+
+  it('keeps the filtered list when another pack detail fails', async () => {
+    vi.spyOn(skillApiV2, 'getPackDetail').mockImplementation(async (packId) => {
+      if (packId === 'release-pack') throw new Error('pack unavailable')
+      return {
+        id: packId,
+        name: packId === 'writing-pack' ? '写作包' : '发布包',
+        description: '',
+        tags: [],
+        members: [
+          { skillId: 'release-checklist', skillName: 'Release Checklist', required: true, sortOrder: 0, missing: false },
+        ],
+        appliedAgents: [],
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      }
+    })
+    useSkillStoreV2.setState({
+      packs: [
+        { id: 'default', name: '中心库全量', description: '', tags: [], memberCount: 2, appliedAgentCount: 0, healthy: true },
+        { id: 'writing-pack', name: '写作包', description: 'Writing workflow', tags: [], memberCount: 1, appliedAgentCount: 0, healthy: true },
+        { id: 'release-pack', name: '发布包', description: 'Release workflow', tags: [], memberCount: 1, appliedAgentCount: 0, healthy: true },
+      ],
+    })
+
+    const { SkillLibraryPage } = await import('../components/skills-v2/SkillLibraryPage')
+    render(<SkillLibraryPage />)
+
+    await waitFor(() => {
+      expect(skillApiV2.getPackDetail).toHaveBeenCalledWith('release-pack')
+    })
+    fireEvent.click(screen.getByRole('button', { name: /技能包/ }))
+    fireEvent.click(screen.getByRole('option', { name: /写作包/ }))
+
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+    expect(screen.queryByText(/中心库为空/)).not.toBeInTheDocument()
+  })
+
+  it('keeps the filtered list while pack memberships reload', async () => {
+    const gate: { release?: () => void } = {}
+    let holdDetails = false
+    vi.spyOn(skillApiV2, 'getPackDetail').mockImplementation(async (packId) => {
+      if (holdDetails) {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve
+        })
+      }
+      return {
+        id: packId,
+        name: '写作包',
+        description: '',
+        tags: [],
+        members: [
+          { skillId: 'release-checklist', skillName: 'Release Checklist', required: true, sortOrder: 0, missing: false },
+        ],
+        appliedAgents: [],
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      }
+    })
+    useSkillStoreV2.setState({
+      packs: [
+        { id: 'default', name: '中心库全量', description: '', tags: [], memberCount: 2, appliedAgentCount: 0, healthy: true },
+        { id: 'writing-pack', name: '写作包', description: 'Writing workflow', tags: [], memberCount: 1, appliedAgentCount: 0, healthy: true },
+      ],
+    })
+
+    const { SkillLibraryPage } = await import('../components/skills-v2/SkillLibraryPage')
+    render(<SkillLibraryPage />)
+
+    await waitFor(() => {
+      expect(skillApiV2.getPackDetail).toHaveBeenCalledWith('writing-pack')
+    })
+    fireEvent.click(screen.getByRole('button', { name: /技能包/ }))
+    fireEvent.click(screen.getByRole('option', { name: /写作包/ }))
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+
+    holdDetails = true
+    await act(async () => {
+      useSkillStoreV2.setState((state) => ({ packs: [...state.packs] }))
+    })
+
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+    expect(screen.queryByText(/中心库为空/)).not.toBeInTheDocument()
+
+    await act(async () => {
+      gate.release?.()
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText('Release Checklist')).toBeInTheDocument()
+    expect(screen.queryByText(/中心库为空/)).not.toBeInTheDocument()
   })
 
   it('shows every skill pack membership in card and list views', async () => {
@@ -1386,6 +1480,8 @@ describe('Agent sync local agent chips', () => {
   beforeEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    useRuntimeEnvironmentStore.getState().selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
+    useSkillStoreV2.setState({ runtimeEnvironmentId: LOCAL_RUNTIME_ENVIRONMENT_ID })
   })
 
   it('shows a task-focused pending inbox by default and hides managed skills', async () => {
@@ -1583,6 +1679,80 @@ describe('Agent sync local agent chips', () => {
     await waitFor(() => expect(deleteTargets).toHaveBeenCalledWith(['target-managed-alpha']))
     expect(onDone).toHaveBeenCalled()
     expect(await screen.findByText('本机 Agent Skills 已完成整理')).toBeInTheDocument()
+  })
+
+  it('ignores a stale file read in the local skill detail', async () => {
+    const { skillApiV2 } = await import('../services/skillApiV2')
+    const inventory: AgentSkillInventoryAgent[] = [
+      {
+        agentId: 'claude-code',
+        displayName: 'Claude Code',
+        iconKey: 'claude-code',
+        skillsDir: '/Users/me/.claude/skills',
+        installed: true,
+        managedCount: 1,
+        unmanagedCount: 0,
+        importableCount: 0,
+        items: [
+          {
+            id: 'managed-alpha',
+            agentId: 'claude-code',
+            skillId: 'managed-alpha',
+            name: 'managed-alpha',
+            path: '/Users/me/.claude/skills/managed-alpha',
+            managed: true,
+            canImport: false,
+            status: 'managed',
+            statusLabel: '已管理',
+            reason: null,
+            targetId: 'target-managed-alpha',
+            actualMode: 'link',
+            hash: 'hash-managed-alpha',
+          },
+        ],
+      },
+    ]
+    vi.spyOn(skillApiV2, 'listAgentSkillInventory').mockResolvedValueOnce(inventory)
+    vi.spyOn(skillApiV2, 'readFileTree').mockResolvedValue({
+      name: 'managed-alpha',
+      nodeType: 'dir',
+      path: '/Users/me/.claude/skills/managed-alpha',
+      children: [
+        { name: 'a.txt', nodeType: 'file', path: '/Users/me/.claude/skills/managed-alpha/a.txt', children: null },
+        { name: 'b.txt', nodeType: 'file', path: '/Users/me/.claude/skills/managed-alpha/b.txt', children: null },
+      ],
+    })
+    const gate: { release?: (content: string) => void } = {}
+    vi.spyOn(skillApiV2, 'readFileContent').mockImplementation(async (path: string) => {
+      if (path.endsWith('a.txt')) {
+        return await new Promise<string>((resolve) => {
+          gate.release = resolve
+        })
+      }
+      if (path.endsWith('b.txt')) return 'B CONTENT'
+      return '# Managed Alpha'
+    })
+
+    const { AgentSyncPanel } = await import('../components/skills-v2/InstallView')
+    render(<AgentSyncPanel onDone={() => {}} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: '高级查看' }))
+    fireEvent.click(screen.getByLabelText('显示已管理 Skills'))
+    fireEvent.click(screen.getByText('managed-alpha'))
+
+    fireEvent.click(await screen.findByRole('button', { name: '文件' }))
+    fireEvent.click(await screen.findByRole('button', { name: /a\.txt/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /b\.txt/ }))
+
+    expect(await screen.findByText('B CONTENT')).toBeInTheDocument()
+
+    await act(async () => {
+      gate.release?.('A CONTENT')
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText('B CONTENT')).toBeInTheDocument()
+    expect(screen.queryByText('A CONTENT')).not.toBeInTheDocument()
   })
 
   it('keeps list and card views on the same pending dataset', async () => {
@@ -2596,7 +2766,9 @@ describe('Agent sync local agent chips', () => {
     const { AgentSyncPanel } = await import('../components/skills-v2/InstallView')
     render(<AgentSyncPanel onDone={() => {}} />)
 
-    fireEvent.click(await screen.findByRole('button', { name: '批量处理冲突' }))
+    const openBatch = await screen.findByRole('button', { name: '批量处理冲突' })
+    await waitFor(() => expect(openBatch).toBeEnabled())
+    fireEvent.click(openBatch)
     expect(await screen.findByRole('heading', { name: '批量处理冲突' })).toBeInTheDocument()
     expect(screen.getByLabelText('中心库为准（推荐）')).toHaveAttribute('aria-checked', 'true')
 
@@ -2953,6 +3125,31 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(screen.getByText('Selected reference notes.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '概览' }))
     expect(screen.getByText('Updated instructions.')).toBeInTheDocument()
+  })
+
+  it('hides the source update controls for a Skill on an SSH runtime', async () => {
+    const sourceUri = 'https://github.com/example/skills/tree/main/release-checklist'
+    const source = {
+      sourceType: 'github', sourceUri, sourceRef: 'a'.repeat(40),
+      importedFromAgent: null, importedFromPath: null, installedVia: 'remote_git',
+      createdAt: '2026-11-19T12:00:00Z', updatedAt: '2026-11-19T12:00:00Z',
+    }
+    const detail: SkillDetail = {
+      ...makeSkill({ sourceType: 'github', sourceUri }), source,
+      centerResolvedPath: null, files: previewFiles('/center/release-checklist', ['SKILL.md']), frontmatter: {}, targets: [],
+    }
+    vi.spyOn(skillApiV2, 'getSkillDetail').mockResolvedValue(detail)
+    vi.spyOn(skillApiV2, 'overview').mockResolvedValue(makeOverview())
+    useRuntimeEnvironmentStore.setState({ selectedEnvironmentId: 'remote-host' })
+
+    const { SkillDetailSlider } = await import('../components/skills-v2/SkillDetailSlider')
+    render(<SkillDetailSlider skillId={detail.id} open onClose={() => {}} />)
+    fireEvent.click(await screen.findByRole('button', { name: '来源' }))
+
+    // The source details stay visible, only the unsupported update action is gone.
+    expect(screen.getByText(sourceUri)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '检查更新' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '私有仓库' })).not.toBeInTheDocument()
   })
 
   it('loads the file tree for unmanaged fallback skills', async () => {
@@ -5396,8 +5593,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     }
     const previewDistribute = vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValueOnce(preview)
     const executeDistribute = vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValueOnce(preview)
-    const loadAgentDetail = vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue(undefined)
-    const loadOverview = vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue(undefined)
+    const refresh = vi.spyOn(skillApiV2, 'refreshAgentSkillView')
 
     const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
     render(<AgentManagementPage />)
@@ -5426,8 +5622,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     })
     fireEvent.click(await screen.findByRole('button', { name: '执行分发' }))
     await waitFor(() => expect(executeDistribute).toHaveBeenCalledWith(preview))
-    expect(loadAgentDetail).toHaveBeenCalledWith('claude-code', true)
-    expect(loadOverview).toHaveBeenCalledWith(true)
+    expect(refresh).toHaveBeenCalledExactlyOnceWith('claude-code')
   })
 
   async function openAgentSkillLibrary() {
@@ -5445,6 +5640,90 @@ describe('Skill detail slider + agent page render without crashing', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '新增SKILL' })) })
     return within(screen.getByRole('dialog', { name: '从技能库添加' }))
   }
+
+  it.each([
+    { installSecondSkill: false, notice: '已跳过所选的全部 Skill。' },
+    { installSecondSkill: true, notice: '已应用 1 个 Skill，跳过 1 个。' },
+  ])('reports the executed Skill install outcome: $notice', async ({ installSecondSkill, notice }) => {
+    await i18n.changeLanguage('zh')
+    const library = await openAgentSkillLibrary()
+    const blockedPath = '/c/skills/first-skill'
+    const preview: DistributionPreview = {
+      skillIds: installSecondSkill ? ['first-skill', 'second-skill'] : ['first-skill'],
+      targetAgents: ['claude-code'],
+      requestedMode: 'link',
+      changes: installSecondSkill ? [{
+        skillId: 'second-skill', agentId: 'claude-code', action: 'create',
+        actualMode: 'link', targetPath: '/c/skills/second-skill',
+      }] : [],
+      blockers: [{
+        skillId: 'first-skill', agentId: 'claude-code', reason: 'An unmanaged Skill exists.',
+        existingPath: blockedPath,
+      }],
+      blockerDecisions: [],
+    }
+    vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValueOnce(preview)
+    const decisions = [{ skillId: 'first-skill', agentId: 'claude-code', action: 'skip' as const }]
+    const execute = vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValueOnce({
+      ...preview,
+      blockers: [],
+      blockerDecisions: decisions,
+      changes: [...preview.changes, {
+        skillId: 'first-skill', agentId: 'claude-code', action: 'skip', targetPath: blockedPath,
+      }],
+    })
+
+    fireEvent.click(library.getByRole('checkbox', { name: '选择 First skill' }))
+    if (installSecondSkill) fireEvent.click(library.getByRole('checkbox', { name: '选择 Second skill' }))
+    fireEvent.click(library.getByRole('button', { name: installSecondSkill ? '添加 2 个 Skill' : '添加 1 个 Skill' }))
+    const review = within(await screen.findByRole('dialog', { name: '确认安装 Skill' }))
+    fireEvent.click(review.getByRole('button', { name: '忽略此目标' }))
+    fireEvent.click(review.getByRole('button', { name: '按选择执行' }))
+
+    expect(await screen.findByText(notice)).toBeInTheDocument()
+    expect(execute).toHaveBeenCalledWith({ ...preview, blockerDecisions: decisions })
+    expect(screen.queryByText('Skill 已安装到当前 Agent')).not.toBeInTheDocument()
+  })
+
+  it('closes completed Skill installs and retries only the list when refresh fails', async () => {
+    await i18n.changeLanguage('zh')
+    const library = await openAgentSkillLibrary()
+    const preview: DistributionPreview = {
+      skillIds: ['first-skill'],
+      targetAgents: ['claude-code'],
+      requestedMode: 'copy',
+      changes: [{
+        skillId: 'first-skill', agentId: 'claude-code', action: 'create',
+        actualMode: 'copy', targetPath: '/c/skills/first-skill',
+      }],
+      blockers: [],
+      blockerDecisions: [],
+    }
+    const failure = new Error('test inventory is temporarily unavailable')
+    vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValueOnce(preview)
+    const execute = vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValueOnce(preview)
+    let rejectRefresh!: (error: Error) => void
+    const firstRefresh = new Promise<AgentSkillViewSnapshot>((_resolve, reject) => {
+      rejectRefresh = reject
+    })
+    const refresh = vi.spyOn(skillApiV2, 'refreshAgentSkillView')
+      .mockReturnValueOnce(firstRefresh)
+      .mockRejectedValue(failure)
+
+    fireEvent.click(library.getByRole('checkbox', { name: '选择 First skill' }))
+    fireEvent.click(library.getByRole('button', { name: '添加 1 个 Skill' }))
+    const review = within(await screen.findByRole('dialog', { name: '确认安装 Skill' }))
+    await act(async () => { fireEvent.click(review.getByRole('button', { name: '执行分发' })) })
+
+    expect(screen.queryByRole('dialog', { name: '确认安装 Skill' })).not.toBeInTheDocument()
+    expect(screen.getByText('Skill 已安装到当前 Agent')).toBeInTheDocument()
+    expect(refresh).toHaveBeenCalledTimes(1)
+    await act(async () => { rejectRefresh(failure) })
+
+    expect(await screen.findByText(/Skill 操作已完成，列表刷新失败/)).toHaveTextContent(failure.message)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    expect(execute).toHaveBeenCalledTimes(1)
+  })
 
   it('discards a late Agent Skill preview after the selection and mode change', async () => {
     const dialog = await openAgentSkillLibrary()
@@ -5518,26 +5797,29 @@ describe('Skill detail slider + agent page render without crashing', () => {
     }
     vi.spyOn(skillApiV2, 'previewDistribute').mockResolvedValue(preview)
     vi.spyOn(skillApiV2, 'executeDistribute').mockResolvedValue(preview)
-    let resolveInventory!: (value: UnmanagedItemDto[]) => void
-    const inventory = new Promise<UnmanagedItemDto[]>((resolve) => { resolveInventory = resolve })
-    const listUnmanaged = vi.spyOn(skillApiV2, 'listUnmanaged').mockReturnValue(inventory)
+    let resolveInventory!: (value: AgentSkillViewSnapshot) => void
+    const inventory = new Promise<AgentSkillViewSnapshot>((resolve) => { resolveInventory = resolve })
+    const refresh = vi.mocked(skillApiV2.refreshAgentSkillView).mockReturnValueOnce(inventory)
     const initialInventory = useSkillStoreV2.getState().unmanaged
-    const loadAgentDetail = vi.mocked(useSkillStoreV2.getState().loadAgentDetail)
-    loadAgentDetail.mockClear()
+    const applySnapshot = vi.spyOn(useSkillStoreV2.getState(), 'applyAgentSkillViewSnapshot')
     fireEvent.click(dialog.getByRole('checkbox', { name: '选择 First skill' }))
     fireEvent.click(dialog.getByRole('button', { name: '添加 1 个 Skill' }))
     fireEvent.click(await screen.findByRole('button', { name: '执行分发' }))
-    await waitFor(() => expect(listUnmanaged).toHaveBeenCalled())
+    await waitFor(() => expect(refresh).toHaveBeenCalledWith('claude-code'))
 
     await act(async () => {
       const { selectEnvironment } = useRuntimeEnvironmentStore.getState()
       selectEnvironment('other-machine')
       selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
-      resolveInventory([])
+      resolveInventory({
+        agentDetail: { ...agentDetail, displayName: 'Stale Agent detail' },
+        overview: makeOverview(),
+        unmanaged: [],
+      })
     })
 
     expect(useSkillStoreV2.getState().unmanaged).toEqual(initialInventory)
-    expect(loadAgentDetail).not.toHaveBeenCalled()
+    expect(applySnapshot).not.toHaveBeenCalled()
   })
 
   it('hides pack controls and center-library install action on unmanaged skills', async () => {
@@ -5678,6 +5960,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     const listUnmanaged = vi.spyOn(skillApiV2, 'listUnmanaged')
     const loadAgentDetail = vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue(undefined)
     const loadOverview = vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue(undefined)
+    loadAgentDetail.mockClear()
     loadOverview.mockClear()
 
     const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
@@ -7378,6 +7661,49 @@ describe('Skill detail slider + agent page render without crashing', () => {
     await waitFor(() => expect(revealPath).toHaveBeenCalledWith('/c/config.json'))
   })
 
+  it('copies SSH resource paths, opens web links locally, and discards an earlier host error', async () => {
+    const remote = {
+      ...agentDetail,
+      configPath: '/srv/Agent data/配置.json',
+      mcpConfigPath: 'https://example.com/mcp',
+    }
+    let failLocalReveal!: (error: Error) => void
+    const reveal = vi.spyOn(skillApiV2, 'revealPath').mockReturnValueOnce(new Promise((_, reject) => {
+      failLocalReveal = reject
+    }))
+    const copy = vi.spyOn(clipboard, 'writeClipboardText').mockResolvedValue()
+    const openPath = vi.spyOn(skillApiV2, 'openPath').mockResolvedValue()
+    vi.spyOn(agentApi, 'refresh').mockResolvedValue([makeProgram()])
+    vi.spyOn(skillApiV2, 'getAgentDetail').mockImplementation(async () =>
+      useRuntimeEnvironmentStore.getState().selectedEnvironmentId === LOCAL_RUNTIME_ENVIRONMENT_ID ? agentDetail : remote)
+    const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
+    render(<AgentManagementPage />)
+    fireEvent.click(screen.getByText('路径与设置'))
+    const localRow = screen.getByText('/c/config.json').closest('.sm2__config-resource') as HTMLElement
+    fireEvent.click(within(localRow).getByRole('button', { name: '定位' }))
+    expect(reveal).toHaveBeenCalledExactlyOnceWith('/c/config.json')
+
+    await act(async () => {
+      useRuntimeEnvironmentStore.getState().selectEnvironment('remote-runtime')
+      useSkillStoreV2.setState({ runtimeEnvironmentId: 'remote-runtime', selectedAgentDetail: remote })
+      failLocalReveal(new Error('Previous host reveal failure'))
+    })
+    fireEvent.click(screen.getByText('路径与设置'))
+    expect(await screen.findByText('远程资源')).toBeInTheDocument()
+    expect(screen.queryByText(/Previous host reveal failure/)).not.toBeInTheDocument()
+    const remoteRow = screen.getByText(remote.configPath).closest('.sm2__config-resource') as HTMLElement
+    fireEvent.click(within(remoteRow).getByRole('button', { name: '复制路径' }))
+    expect(await within(remoteRow).findByRole('status')).toHaveTextContent('已复制路径。')
+    expect(copy).toHaveBeenCalledExactlyOnceWith(remote.configPath)
+    expect(openPath).not.toHaveBeenCalled()
+    expect(reveal).toHaveBeenCalledTimes(1)
+
+    const linkRow = screen.getByText(remote.mcpConfigPath).closest('.sm2__config-resource') as HTMLElement
+    fireEvent.click(within(linkRow).getByRole('button', { name: '打开链接' }))
+    expect(openPath).toHaveBeenCalledExactlyOnceWith(remote.mcpConfigPath, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(copy).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps Agent config edits typed during a save and saves them with the new revision', async () => {
     const path = '/c/config.json'
     vi.spyOn(skillApiV2, 'readAgentConfigFile').mockResolvedValue({ path, content: '{"count":0}', revision: 'initial' })
@@ -7533,6 +7859,62 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(await screen.findByRole('button', { name: '安装 Hook' })).toBeEnabled()
     expect(removeFromTab).toHaveBeenCalledExactlyOnceWith(id)
     expect(screen.queryByRole('button', { name: '清理残留' })).not.toBeInTheDocument()
+  })
+
+  it.each(['Hook', 'inventory'] as const)('keeps the detected Agent version and Hook state when %s detection finishes first', async (first) => {
+    const program = makeProgram({ status: 'updateAvailable', installedVersion: '1.0.0', latestVersion: '2.0.0' })
+    const updated = { ...program, status: 'installed' as const, installedVersion: '2.0.0' }
+    let emit!: (event: AgentOutputEvent) => void
+    let finishInstall!: () => void
+    let finishInventory!: (programs: AgentProgramInfo[]) => void
+    let finishHooks!: (programs: AgentProgramInfo[]) => void
+    let installed = false
+    vi.spyOn(agentApi, 'onOutput').mockImplementation(async (callback) => {
+      emit = callback
+      return () => {}
+    })
+    const refresh = vi.spyOn(agentApi, 'refresh')
+      .mockResolvedValueOnce([program])
+      .mockReturnValueOnce(new Promise((resolve) => { finishInventory = resolve }))
+    const list = vi.spyOn(agentApi, 'list').mockReturnValue(new Promise((resolve) => { finishHooks = resolve }))
+    const install = vi.spyOn(tauriApi, 'installAgentHook').mockReturnValue(new Promise((resolve) => {
+      finishInstall = () => { installed = true; resolve() }
+    }))
+    vi.spyOn(tauriApi, 'getAllHookStatus').mockImplementation(async () => [{
+      toolId: program.id, name: program.id, displayName: program.displayName, installed, status: 'Installed',
+      installStatus: installed ? 'installed' : 'not_installed',
+    }])
+    vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue()
+    vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue()
+
+    const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
+    render(<AgentManagementPage />)
+    expect(await screen.findByText('当前版本 1.0.0')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Hooks' }))
+    fireEvent.click(await screen.findByRole('button', { name: '安装 Hook' }))
+    expect(install).toHaveBeenCalledExactlyOnceWith(program.id)
+
+    act(() => emit({
+      agentId: 'codex', operation: 'update', stream: 'info', line: 'Operation completed', done: true, success: true,
+    }))
+    expect(refresh).toHaveBeenCalledTimes(2)
+    await act(async () => finishInstall())
+    expect(list).toHaveBeenCalledExactlyOnceWith(LOCAL_RUNTIME_ENVIRONMENT_ID)
+    const finishHookLookup = () => finishHooks([{ ...updated, latestVersion: null, hooksInstalled: true }])
+    if (first === 'Hook') {
+      await act(async () => finishHookLookup())
+      expect(useSkillStoreV2.getState().agentProgramSnapshot?.programs[program.id].hooksInstalled).toBe(true)
+    }
+    await act(async () => finishInventory([updated]))
+    if (first === 'inventory') await act(async () => finishHookLookup())
+
+    expect(await screen.findByRole('button', { name: '卸载 Hook' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: '概览' }))
+    expect(screen.getByText('当前版本 2.0.0')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '更新此 Agent' })).not.toBeInTheDocument()
+    expect(useSkillStoreV2.getState().agentProgramSnapshot?.programs[program.id]).toMatchObject({
+      hooksInstalled: true, latestVersion: '2.0.0', status: 'installed',
+    })
   })
 
   it.each([
@@ -8021,17 +8403,26 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(uninstall).toHaveBeenCalledTimes(1)
   })
 
-  it.each([false, true])('preserves shared Qoder Skills during Agent cleanup (Windows: %s)', async (windows) => {
+  it.each([
+    { windows: false, alias: false },
+    { windows: true, alias: false },
+    { windows: false, alias: true },
+    { windows: true, alias: true },
+  ])('preserves shared Qoder Skills during Agent cleanup (Windows: $windows, alias: $alias)', async ({ windows, alias }) => {
     vi.spyOn(platform, 'isWindowsPlatform').mockReturnValue(windows)
     const skillsDir = windows ? 'C:\\Users\\me\\.qoder\\skills' : '/Users/me/.qoder/skills'
+    const aliasDir = windows ? 'D:\\Skills junction' : '/Volumes/Workspace/Skills alias'
+    const directories = alias ? [{ path: skillsDir, resolvedPath: skillsDir }] : undefined
     const ide = makeProgram({
       id: 'qoder', displayName: 'Qoder IDE', kind: 'app', binaryPath: null, skillsDir,
       appPath: windows ? 'C:\\Apps\\Qoder IDE.exe' : '/Applications/Qoder IDE.app',
       uninstallCommand: windows ? null : 'Move application to Trash', hooksInstalled: true,
+      skillDirectories: directories,
     })
     const desktop = makeProgram({
       id: 'qoder-desktop', displayName: 'Qoder Desktop', kind: 'app', binaryPath: null,
-      skillsDir: windows ? 'c:/users/me/.qoder/skills/' : skillsDir,
+      skillsDir: alias ? aliasDir : windows ? 'c:/users/me/.qoder/skills/' : skillsDir,
+      skillDirectories: alias ? [{ path: aliasDir, resolvedPath: skillsDir }] : undefined,
     })
     const unmanaged = makeSharedUnmanaged('local-qoder-skill', { agentId: ide.id, path: `${skillsDir}/local-qoder-skill` })
     const qoderDetail: AgentDetail = {
@@ -8069,6 +8460,33 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(confirmation).not.toContain('未管理 Skills')
   })
 
+  it('stops cleanup if the host finds a different Skills directory after confirmation', async () => {
+    const program = makeProgram({
+      status: 'notInstalled', binaryPath: null, hooksInstalled: true,
+      skillDirectories: [{ path: '/c', resolvedPath: '/volumes/approved' }],
+    })
+    vi.spyOn(agentApi, 'refresh').mockResolvedValue([program])
+    const removeManaged = vi.spyOn(skillApiV2, 'deleteSkillTargetDistributions')
+      .mockRejectedValue('SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED')
+    const removeUnmanaged = vi.spyOn(skillApiV2, 'deleteUnmanagedAgentSkill')
+    const uninstallHook = vi.spyOn(agentApi, 'uninstallHook')
+    vi.spyOn(useSkillStoreV2.getState(), 'loadOverview').mockResolvedValue()
+    vi.spyOn(useSkillStoreV2.getState(), 'loadAgentDetail').mockResolvedValue()
+
+    const { AgentManagementPage } = await import('../components/skills-v2/AgentManagementPage')
+    render(<AgentManagementPage />)
+    fireEvent.click(await screen.findByRole('button', { name: '清理残留' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('未管理 Skills')
+    fireEvent.click(screen.getByRole('button', { name: '确认清理' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('已保留 Skills 和 Hook')
+    expect(removeManaged).toHaveBeenCalledExactlyOnceWith(
+      agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID,
+      { agentId: program.id, directories: program.skillDirectories },
+    )
+    expect(removeUnmanaged).not.toHaveBeenCalled()
+    expect(uninstallHook).not.toHaveBeenCalled()
+  })
+
   it('keeps an uninstall limited to the Skills shown before another Skill was discovered', async () => {
     const reviewed = makeSharedUnmanaged('reviewed', { agentId: 'claude-code' })
     const discovered = makeSharedUnmanaged('discovered', { agentId: 'claude-code' })
@@ -8093,7 +8511,7 @@ describe('Skill detail slider + agent page render without crashing', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认卸载' }))
 
     expect(await screen.findByText(/Agent「Claude Code」已卸载/)).toBeInTheDocument()
-    expect(removeUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', reviewed.id, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(removeUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', reviewed.id, LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
     expect(reviewedCount).toBe('1未管理 Skills')
     expect(useSkillStoreV2.getState().unmanaged).toEqual([discovered])
     expect(useSkillStoreV2.getState().agents[0]?.unmanagedSkillCount).toBe(1)
@@ -8180,20 +8598,30 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(await screen.findByText(/已清理 Claude Code 的 AgentBro 资源/)).toHaveTextContent('已清理 1 个 Skills')
     expect(uninstall).not.toHaveBeenCalled()
     expect(removeUnmanaged).not.toHaveBeenCalled()
-    expect(remove).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(remove).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
     expect(loadDetail).toHaveBeenCalledWith('claude-code', true)
     expect(useSkillStoreV2.getState().agents.find((agent) => agent.id === 'claude-code')?.installed).toBe(true)
     expect(useSkillStoreV2.getState().selectedAgentId).toBe('claude-code')
   })
 
-  it('passes the reviewed desktop app to uninstall and preserves its resources if it changed', async () => {
-    const app = { path: '/Applications/Cursor.app', identity: 'original-app' }
-    const reviewed = makeProgram({
-      kind: 'app', packageManager: 'app', binaryPath: null, appPath: app.path,
-      appUninstall: app, uninstallCommand: 'Move application to Trash', hooksInstalled: true,
+  it.each(['app', 'aider'] as const)('passes the reviewed %s target to uninstall and preserves its resources if it changed', async (kind) => {
+    const target = { path: kind === 'app' ? '/Applications/Cursor.app' : '/tools/bin/aider', identity: 'reviewed' }
+    const reviewed = makeProgram(kind === 'app' ? {
+      kind: 'app', packageManager: 'app', binaryPath: null, appPath: target.path,
+      appUninstall: target, uninstallCommand: 'Move application to Trash', hooksInstalled: true,
+    } : {
+      id: 'aider', displayName: 'Aider', icon: 'aider', packageManager: 'pipx', binaryPath: target.path,
+      aiderUninstall: target, uninstallCommand: 'pipx uninstall aider-chat', hooksInstalled: true,
     })
+    if (kind === 'aider') {
+      useSkillStoreV2.setState((state) => ({
+        agents: state.agents.map((agent) => ({ ...agent, id: 'aider', displayName: 'Aider', iconKey: 'aider' })),
+        selectedAgentId: 'aider',
+        selectedAgentDetail: { ...agentDetail, id: 'aider', displayName: 'Aider', iconKey: 'aider' },
+      }))
+    }
     vi.spyOn(agentApi, 'refresh').mockResolvedValue([reviewed])
-    const uninstall = vi.spyOn(agentApi, 'uninstall').mockRejectedValue('The desktop Agent application changed.')
+    const uninstall = vi.spyOn(agentApi, 'uninstall').mockRejectedValue('The reviewed installation changed.')
     const remove = vi.spyOn(skillApiV2, 'deleteSkillTargetDistributions')
     const removeUnmanaged = vi.spyOn(skillApiV2, 'deleteUnmanagedAgentSkill')
     const uninstallHook = vi.spyOn(agentApi, 'uninstallHook')
@@ -8203,11 +8631,12 @@ describe('Skill detail slider + agent page render without crashing', () => {
     render(<AgentManagementPage />)
 
     fireEvent.click(await screen.findByRole('button', { name: '卸载 Agent' }))
-    expect(screen.getByRole('dialog')).toHaveTextContent(app.path)
+    expect(screen.getByRole('dialog')).toHaveTextContent(target.path)
+    if (kind === 'aider') expect(screen.getByRole('dialog')).toHaveTextContent('pipx uninstall aider-chat')
     fireEvent.click(screen.getByRole('button', { name: '确认卸载' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('The desktop Agent application changed.')
-    expect(uninstall).toHaveBeenCalledExactlyOnceWith('claude-code', LOCAL_RUNTIME_ENVIRONMENT_ID, undefined, app)
+    expect(await screen.findByRole('alert')).toHaveTextContent('The reviewed installation changed.')
+    expect(uninstall).toHaveBeenCalledExactlyOnceWith(reviewed.id, LOCAL_RUNTIME_ENVIRONMENT_ID, undefined, target)
     expect(remove).not.toHaveBeenCalled()
     expect(removeUnmanaged).not.toHaveBeenCalled()
     expect(uninstallHook).not.toHaveBeenCalled()
@@ -8302,8 +8731,8 @@ describe('Skill detail slider + agent page render without crashing', () => {
 
     expect(uninstall).toHaveBeenCalledWith('claude-code', LOCAL_RUNTIME_ENVIRONMENT_ID, '/usr/local/bin/claude')
     expect(verify).toHaveBeenCalledExactlyOnceWith(LOCAL_RUNTIME_ENVIRONMENT_ID)
-    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID)
-    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', localSkill.id, LOCAL_RUNTIME_ENVIRONMENT_ID)
+    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
+    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', localSkill.id, LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'claude-code' }))
     expect(uninstallHook).toHaveBeenCalledExactlyOnceWith('claude-code', LOCAL_RUNTIME_ENVIRONMENT_ID)
     expect(listUnmanaged).toHaveBeenCalledExactlyOnceWith(LOCAL_RUNTIME_ENVIRONMENT_ID)
     expect(useSkillStoreV2.getState().agents).toEqual([remoteAgent])
@@ -8358,8 +8787,8 @@ describe('Skill detail slider + agent page render without crashing', () => {
       return
     }
     await waitFor(() => expect(uninstallHook).toHaveBeenCalledExactlyOnceWith('claude-code', environmentId))
-    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), environmentId)
-    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', unmanaged.id, environmentId)
+    expect(deleteManaged).toHaveBeenCalledExactlyOnceWith(agentDetail.skills.map((skill) => skill.id), environmentId, expect.objectContaining({ agentId: 'claude-code' }))
+    expect(deleteUnmanaged).toHaveBeenCalledExactlyOnceWith('claude-code', unmanaged.id, environmentId, expect.objectContaining({ agentId: 'claude-code' }))
     if (installed) {
       expect(uninstall).toHaveBeenCalledExactlyOnceWith('claude-code', environmentId, reviewed.binaryPath)
       expect(verify).toHaveBeenCalledExactlyOnceWith(environmentId)
@@ -8618,8 +9047,8 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(dialog).toHaveTextContent('1未管理 Skills')
     fireEvent.click(screen.getByRole('button', { name: '确认清理' }))
 
-    await waitFor(() => expect(deleteManaged).toHaveBeenCalledWith(['target-aider'], LOCAL_RUNTIME_ENVIRONMENT_ID))
-    expect(deleteUnmanaged).toHaveBeenCalledWith('aider', 'unmanaged-aider', LOCAL_RUNTIME_ENVIRONMENT_ID)
+    await waitFor(() => expect(deleteManaged).toHaveBeenCalledWith(['target-aider'], LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'aider' })))
+    expect(deleteUnmanaged).toHaveBeenCalledWith('aider', 'unmanaged-aider', LOCAL_RUNTIME_ENVIRONMENT_ID, expect.objectContaining({ agentId: 'aider' }))
     expect(uninstallHook).toHaveBeenCalledWith('aider', LOCAL_RUNTIME_ENVIRONMENT_ID)
     expect(uninstall).not.toHaveBeenCalled()
     expect(await screen.findByText(/已清理 Aider 的 AgentBro 资源/)).toHaveTextContent('已清理 2 个 Skills')
@@ -9181,13 +9610,19 @@ describe('Skill detail slider + agent page render without crashing', () => {
     expect(screen.queryByRole('dialog', { name: '导入技能包' })).not.toBeInTheDocument()
   })
 
-  it.each([LOCAL_RUNTIME_ENVIRONMENT_ID, 'pack-ssh-host'])('keeps both conflicting pinned Skills on %s and updates the Pack order', async (environmentId) => {
+  it.each([
+    { environmentId: LOCAL_RUNTIME_ENVIRONMENT_ID, caseConflict: false },
+    { environmentId: LOCAL_RUNTIME_ENVIRONMENT_ID, caseConflict: true },
+    { environmentId: 'pack-ssh-host', caseConflict: false },
+    { environmentId: 'pack-ssh-host', caseConflict: true },
+  ])('keeps both conflicting pinned Skills on $environmentId (case conflict $caseConflict) and updates Pack order', async ({ environmentId, caseConflict }) => {
     const { pack, skill } = await renderPackPage()
+    const localId = caseConflict ? skill.id.toUpperCase() : skill.id
     act(() => {
       useRuntimeEnvironmentStore.getState().selectEnvironment(environmentId)
       useSkillStoreV2.setState({
         runtimeEnvironmentId: environmentId,
-        skills: [skill, makeSkill({ id: `${skill.id}-restored`.toUpperCase() })],
+        skills: [{ ...skill, id: localId }, makeSkill({ id: `${skill.id}-restored`.toUpperCase() })],
       })
     })
     const hash = 'a'.repeat(64)
@@ -9203,7 +9638,12 @@ describe('Skill detail slider + agent page render without crashing', () => {
       ...manifest, skillIds: ['first', alias, 'last'],
       skillFingerprints: { first: hash, [alias]: hash, last: hash }, skillSources: { [alias]: source },
     }
-    const current = manifest.skillIds.map((skillId) => ({ skillId, missing: false, fingerprint: skillId === skill.id ? 'c'.repeat(64) : hash }))
+    const current = manifest.skillIds.map((skillId) => {
+      if (skillId !== skill.id) return { skillId, missing: false, fingerprint: hash }
+      return caseConflict
+        ? { skillId, missing: false, fingerprint: null, occupiedBy: localId }
+        : { skillId, missing: false, fingerprint: 'c'.repeat(64) }
+    })
     const reviewed = replacement.skillIds.map((skillId) => ({ skillId, missing: false, fingerprint: hash }))
     vi.mocked(openDialog).mockResolvedValueOnce('/Team/pinned.json')
     vi.spyOn(skillApiV2, 'readPackManifest').mockResolvedValue(manifest)
@@ -9218,6 +9658,10 @@ describe('Skill detail slider + agent page render without crashing', () => {
     fireEvent.click(screen.getByRole('button', { name: '导入技能包' }))
     const dialog = within(await screen.findByRole('dialog', { name: '导入技能包' }))
     const confirm = dialog.getByRole('button', { name: '创建技能包' })
+    if (caseConflict) {
+      expect(dialog.getByText(`ID 已被 ${localId} 占用`)).toBeInTheDocument()
+      expect(dialog.queryByRole('button', { name: `恢复 ${skill.id}` })).not.toBeInTheDocument()
+    }
     fireEvent.click(dialog.getByRole('button', { name: `将 ${skill.id} 恢复为副本` }))
     const input = dialog.getByLabelText('新技能 ID')
     const copy = dialog.getByRole('button', { name: '恢复副本' })

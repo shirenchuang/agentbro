@@ -4,7 +4,7 @@
 
 use crate::skills::v2::models::*;
 use crate::skills::v2::service::{AdoptBatchItem, ClaimOrigin, Service, UpsertPackInput};
-use crate::skills::v2::{db, fsutil};
+use crate::skills::v2::{agent_meta, db, fsutil};
 use rusqlite::params;
 use std::fs;
 use std::io::{Read, Write};
@@ -397,7 +397,8 @@ fn offline_skill_pack_protects_case_collisions_before_and_after_review() {
     let (_home, target, _lock) = fresh_service("portable-case-target");
     let local = add_center_test_skill(&target, "portable-local", local_id);
     let center = target.center_path().unwrap();
-    assert!(target.skill_pack_fingerprints(&archive_ids, false).unwrap()[0].missing);
+    let json_review = target.skill_pack_fingerprints(&archive_ids, false).unwrap();
+    assert_eq!(json_review[0].occupied_by.as_deref(), Some(local_id));
     let preview = target
         .archive_skill_pack_fingerprints(&archive_ids)
         .unwrap();
@@ -535,11 +536,12 @@ fn pack_manifest_verifies_live_skill_files_before_import() {
     assert_eq!(fs::read(docs.join("notes.txt")).unwrap(), text);
 
     fs::remove_file(directory.join("SKILL.md")).unwrap();
-    let missing = svc
+    let occupied = svc
         .skill_pack_fingerprints(&["review".to_string()], false)
         .unwrap();
-    assert!(missing[0].missing);
-    assert_eq!(missing[0].fingerprint, None);
+    assert!(!occupied[0].missing);
+    assert_eq!(occupied[0].occupied_by.as_deref(), Some("review"));
+    assert_eq!(occupied[0].fingerprint, None);
 }
 
 #[test]
@@ -725,6 +727,48 @@ fn pack_restore_checks_the_pinned_git_content_before_installing() {
     assert_eq!(
         fs::read_to_string(destination.join("reference.md")).unwrap(),
         "edited after restore"
+    );
+
+    let manifest_for = |id: &str| SkillPackManifest {
+        skill_ids: vec![id.into()],
+        skill_fingerprints: [(id.into(), expected.clone())].into(),
+        skill_sources: [(id.into(), pin.clone())].into(),
+        ..pair.clone()
+    };
+    let occupied_id = "TEAM-REVIEW";
+    let conflict = svc
+        .skill_pack_fingerprints(&[occupied_id.into()], false)
+        .unwrap()
+        .remove(0);
+    assert_eq!(conflict.occupied_by.as_deref(), Some(skill_id.as_str()));
+    assert!(!conflict.missing && conflict.fingerprint.is_none());
+    let error = svc
+        .restore_pack_skill_with(&manifest_for(occupied_id), occupied_id, |_, _| {
+            panic!("would fetch a Skill whose destination is occupied")
+        })
+        .unwrap_err();
+    assert!(error.contains("occupied by 'team-review'"), "{error}");
+
+    let center = svc.center_path().unwrap();
+    let late_id = "Fresh-Review";
+    let error = svc
+        .restore_pack_skill_with(&manifest_for(late_id), late_id, |url, revision| {
+            let checkout = fetch(url, revision)?;
+            write_skill(&center, "fresh-review", "fresh-review", Some("local"));
+            Ok(checkout)
+        })
+        .unwrap_err();
+    assert!(error.contains("occupied by 'fresh-review'"), "{error}");
+    let renamed = "team-review-copy";
+    svc.restore_pack_skill_with(&manifest_for(renamed), renamed, fetch)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(center.join(renamed).join("reference.md")).unwrap(),
+        "recorded"
+    );
+    assert_eq!(
+        fs::read_to_string(center.join("fresh-review/reference.md")).unwrap(),
+        "local"
     );
 }
 
@@ -1518,6 +1562,128 @@ fn windows_skill_paths_distribution_rolls_back_a_new_copy_if_registration_fails(
     assert!(error.contains("registration failed"), "{error}");
     assert!(!target.exists());
     assert!(svc.get_skill_detail("review").unwrap().targets.is_empty());
+}
+
+#[test]
+fn windows_skill_paths_distribution_preserves_an_overwrite_when_the_source_is_missing() {
+    for mode in ["copy", "link"] {
+        let (_home, svc, _lock) = fresh_service("missing-overwrite-source");
+        let center = add_center_test_skill(&svc, "source", "review");
+        let local = write_skill(
+            &svc.home.join(".claude/skills"),
+            "review",
+            "review",
+            Some("local"),
+        );
+        let mut preview = svc
+            .preview_distribute_skill(
+                vec!["review".into()],
+                vec!["claude-code".into()],
+                mode.into(),
+            )
+            .unwrap();
+        assert_eq!(preview.blockers.len(), 1);
+        preview.blocker_decisions.push(DistributionBlockerDecision {
+            skill_id: "review".into(),
+            agent_id: "claude-code".into(),
+            action: "overwrite".into(),
+        });
+        fs::rename(&center, center.with_file_name("moved-review")).unwrap();
+
+        assert!(svc
+            .execute_distribute_skill(preview, ClaimOrigin::Direct)
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(local.join("reference.md")).unwrap(),
+            "local"
+        );
+        assert!(svc.get_skill_detail("review").unwrap().targets.is_empty());
+    }
+}
+
+#[test]
+fn windows_skill_paths_distribution_preserves_a_managed_copy_after_replacement_failure() {
+    let (_home, svc, _lock) = fresh_service("failed-reinstall-registration");
+    let center = add_center_test_skill(&svc, "source", "review");
+    let preview = || {
+        svc.preview_distribute_skill(
+            vec!["review".into()],
+            vec!["claude-code".into()],
+            "copy".into(),
+        )
+        .unwrap()
+    };
+    svc.execute_distribute_skill(preview(), ClaimOrigin::Direct)
+        .unwrap();
+    let original = svc.get_skill_detail("review").unwrap().targets.remove(0);
+    let destination = Path::new(&original.target_path);
+    fs::write(center.join("reference.md"), "new center").unwrap();
+    let review = preview();
+    assert_eq!(review.changes[0].action, "reinstall");
+    svc.db()
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_reinstall BEFORE INSERT ON skill_target_claims
+                 BEGIN SELECT RAISE(ABORT, 'registration failed'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let error = svc
+        .execute_distribute_skill(review, ClaimOrigin::Pack("default".into()))
+        .unwrap_err();
+    assert!(error.contains("registration failed"), "{error}");
+    assert_eq!(
+        fs::read_to_string(destination.join("reference.md")).unwrap(),
+        "center"
+    );
+    let restored = svc.get_skill_detail("review").unwrap().targets.remove(0);
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.source_hash, original.source_hash);
+    assert_eq!(restored.current_hash, original.current_hash);
+    assert_eq!(restored.claims.len(), original.claims.len());
+    assert_eq!(restored.claims[0].id, original.claims[0].id);
+}
+
+#[test]
+fn windows_skill_paths_distribution_preserves_the_backup_if_publication_is_blocked() {
+    let (_home, svc, _lock) = fresh_service("blocked-distribution-publication");
+    let center = add_center_test_skill(&svc, "source", "review");
+    let destination = write_skill(
+        &svc.home.join(".claude/skills"),
+        "review",
+        "review",
+        Some("local"),
+    );
+    let saved_previous = std::cell::RefCell::new(None);
+
+    let error = fsutil::replace_skill_directory_checked(
+        &destination,
+        |pending| fsutil::copy_dir_recursive(&center, pending),
+        |previous| {
+            if previous != destination {
+                saved_previous.replace(Some(previous.to_path_buf()));
+                fs::create_dir(&destination).unwrap();
+            }
+            Ok(())
+        },
+        |()| Err::<(), _>("Unexpectedly replaced the new directory".into()),
+    )
+    .unwrap_err();
+
+    let previous = saved_previous.into_inner().unwrap();
+    assert!(error.contains("Skill recovery files are at"), "{error}");
+    assert!(
+        error.contains(&previous.parent().unwrap().display().to_string()),
+        "{error}"
+    );
+    assert!(destination.read_dir().unwrap().next().is_none());
+    assert_eq!(
+        fs::read_to_string(previous.join("reference.md")).unwrap(),
+        "local"
+    );
 }
 
 #[test]
@@ -2456,6 +2622,255 @@ fn revoke_pack_keeps_file_when_other_claim_remains() {
 }
 
 #[test]
+fn windows_skill_paths_pack_revocation_restores_files_and_claims_on_commit_failure() {
+    let (_home, svc, _lock) = fresh_service("pack-revoke-rollback");
+    let skills = ["first", "second"];
+    for skill in skills {
+        add_center_test_skill(&svc, skill, skill);
+    }
+    svc.upsert_skill_pack(UpsertPackInput {
+        id: "team".into(),
+        name: "Team".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        skill_ids: skills.map(String::from).into(),
+    })
+    .unwrap();
+    svc.apply_skill_pack("team", vec!["codex".into()], "copy".into())
+        .unwrap();
+    let agent = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TABLE reject_revocation (
+                       target_id TEXT REFERENCES skill_targets(id) DEFERRABLE INITIALLY DEFERRED
+                     );
+                     CREATE TRIGGER reject_last_target AFTER DELETE ON skill_targets
+                       WHEN OLD.skill_id = 'second'
+                       BEGIN INSERT INTO reject_revocation VALUES (OLD.id); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let error = svc
+        .remove_skill_pack_from_agent("team", "codex")
+        .unwrap_err();
+    assert!(error.contains("FOREIGN KEY"), "{error}");
+    let preview = svc.preview_remove_pack_from_agent("team", "codex").unwrap();
+    assert_eq!(
+        preview.will_remove_targets, 2,
+        "both Pack claims must survive"
+    );
+    for skill in skills {
+        assert_eq!(
+            fs::read_to_string(agent.join(skill).join("reference.md")).unwrap(),
+            "center"
+        );
+    }
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_last_target; DROP TABLE reject_revocation;")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let retry = svc.remove_skill_pack_from_agent("team", "codex").unwrap();
+    assert_eq!(retry.removed_claims, 2);
+    assert_eq!(retry.removed_targets, 2);
+    assert!(svc
+        .get_skill_pack_detail("team")
+        .unwrap()
+        .applied_agents
+        .is_empty());
+    for skill in skills {
+        assert!(!agent.join(skill).exists());
+        assert!(svc
+            .center_path()
+            .unwrap()
+            .join(skill)
+            .join("SKILL.md")
+            .is_file());
+    }
+}
+
+#[test]
+fn windows_skill_paths_pack_cleanup_restores_old_members_when_sync_finalization_fails() {
+    let (_home, svc, _lock) = fresh_service("pack-sync-cleanup-rollback");
+    let old_members = ["old-first", "old-second"];
+    for skill in old_members.into_iter().chain(["replacement"]) {
+        add_center_test_skill(&svc, skill, skill);
+    }
+    let mut pack = UpsertPackInput {
+        id: "team".into(),
+        name: "Team".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        skill_ids: old_members.map(String::from).into(),
+    };
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    svc.apply_skill_pack(&pack.id, vec!["codex".into()], "copy".into())
+        .unwrap();
+    pack.skill_ids = vec!["replacement".into()];
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    let agent = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TABLE reject_sync_commit (
+                   pack_id TEXT REFERENCES skill_packs(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER reject_pack_sync AFTER UPDATE ON skill_pack_agent_syncs
+                   WHEN NEW.status = 'synced'
+                   BEGIN INSERT INTO reject_sync_commit VALUES ('missing-pack'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let failed = svc.sync_skill_pack_to_agents(&pack.id, vec![]).unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed.agents[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("FOREIGN KEY"));
+    let detail = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(detail.applied_agents[0].synced_revision, 1);
+    for skill in old_members {
+        let target = &svc.get_skill_detail(skill).unwrap().targets[0];
+        assert_eq!(target.claims[0].pack_id.as_deref(), Some(pack.id.as_str()));
+        assert_eq!(
+            fs::read_to_string(agent.join(skill).join("reference.md")).unwrap(),
+            "center"
+        );
+    }
+    let replacement = svc.get_skill_detail("replacement").unwrap().targets[0]
+        .id
+        .clone();
+    assert!(agent.join("replacement/SKILL.md").is_file());
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_pack_sync; DROP TABLE reject_sync_commit;")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let synced = svc.sync_skill_pack_to_agents(&pack.id, vec![]).unwrap();
+    assert_eq!(synced.status, "synced");
+    assert_eq!(
+        svc.get_skill_detail("replacement").unwrap().targets[0].id,
+        replacement
+    );
+    for skill in old_members {
+        let detail = svc.get_skill_detail(skill).unwrap();
+        assert!(detail.targets.is_empty());
+        assert!(Path::new(&detail.summary.center_path)
+            .join("SKILL.md")
+            .is_file());
+        assert!(!agent.join(skill).exists());
+    }
+}
+
+#[test]
+fn windows_skill_paths_pack_cleanup_rolls_back_explicit_member_removal() {
+    let (_home, svc, _lock) = fresh_service("pack-member-cleanup-rollback");
+    let center = add_center_test_skill(&svc, "demo", "demo");
+    let agents = ["codex", "claude-code"];
+    svc.upsert_skill_pack(UpsertPackInput {
+        id: "team".into(),
+        name: "Team".into(),
+        description: String::new(),
+        tags: Vec::new(),
+        skill_ids: vec!["demo".into()],
+    })
+    .unwrap();
+    svc.apply_skill_pack("team", agents.map(String::from).into(), "copy".into())
+        .unwrap();
+    let direct = svc
+        .preview_distribute_skill(
+            vec!["demo".into()],
+            vec!["claude-code".into()],
+            "copy".into(),
+        )
+        .unwrap();
+    svc.execute_distribute_skill(direct, ClaimOrigin::Direct)
+        .unwrap();
+    let before = svc.get_skill_detail("demo").unwrap().targets;
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_pack_member_removal BEFORE DELETE ON skill_pack_members
+             BEGIN SELECT RAISE(ABORT, 'test Pack member failure'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    for remove_files in [false, true] {
+        let error = svc
+            .remove_skill_from_pack("team", "demo", remove_files)
+            .unwrap_err();
+        assert!(error.contains("test Pack member failure"), "{error}");
+        assert_eq!(
+            svc.get_skill_pack_detail("team").unwrap().members[0].skill_id,
+            "demo"
+        );
+        let targets = svc.get_skill_detail("demo").unwrap().targets;
+        assert_eq!(targets.len(), before.len());
+        for target in targets {
+            let previous = before.iter().find(|old| old.id == target.id).unwrap();
+            assert_eq!(
+                target
+                    .claims
+                    .iter()
+                    .map(|claim| &claim.id)
+                    .collect::<Vec<_>>(),
+                previous
+                    .claims
+                    .iter()
+                    .map(|claim| &claim.id)
+                    .collect::<Vec<_>>()
+            );
+            assert!(Path::new(&target.target_path).join("SKILL.md").is_file());
+        }
+    }
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_pack_member_removal")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    svc.remove_skill_from_pack("team", "demo", true).unwrap();
+    assert!(svc
+        .get_skill_pack_detail("team")
+        .unwrap()
+        .members
+        .is_empty());
+    let targets = svc.get_skill_detail("demo").unwrap().targets;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].agent_id, "claude-code");
+    assert_eq!(targets[0].claims.len(), 1);
+    assert_eq!(targets[0].claims[0].claim_type, "direct");
+    assert!(Path::new(&targets[0].target_path)
+        .join("SKILL.md")
+        .is_file());
+    assert!(center.join("SKILL.md").is_file());
+    let codex = before
+        .iter()
+        .find(|target| target.agent_id == "codex")
+        .unwrap();
+    assert!(!Path::new(&codex.target_path).exists());
+}
+
+#[test]
 fn apply_pack_is_idempotent() {
     let (_home, svc, _lock) = fresh_service("idempotent");
     let src = write_skill(&svc.home.join("s"), "auth", "skill-authoring", Some("v1"));
@@ -3054,6 +3469,109 @@ fn syncing_removed_pack_member_preserves_unchanged_targets() {
         "agent-local-change"
     );
     assert!(!Path::new(&second_target).exists());
+}
+
+#[test]
+fn windows_skill_paths_pack_sync_keeps_old_skills_until_replacements_install() {
+    let (_home, svc, _lock) = fresh_service("pack-sync-replacement");
+    for skill in ["old", "shared", "replacement", "second"] {
+        add_center_test_skill(&svc, skill, skill);
+    }
+    let agents = vec!["codex".to_string()];
+    let mut pack = UpsertPackInput {
+        id: "p-replacement".into(),
+        name: "Replacement".into(),
+        description: String::new(),
+        tags: vec![],
+        skill_ids: vec!["old".into(), "shared".into()],
+    };
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    svc.apply_skill_pack(&pack.id, agents.clone(), "copy".into())
+        .unwrap();
+    let shared = svc
+        .preview_distribute_skill(vec!["shared".into()], agents.clone(), "copy".into())
+        .unwrap();
+    svc.execute_distribute_skill(shared, ClaimOrigin::Direct)
+        .unwrap();
+    let agent_dir = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    let old_dir = agent_dir.join("old");
+    let replacement = write_skill(&agent_dir, "replacement", "replacement", Some("local"));
+
+    pack.skill_ids = vec!["replacement".into()];
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+    pack.skill_ids.push("second".into());
+    svc.upsert_skill_pack_deferred(pack.clone()).unwrap();
+
+    let failed = svc.sync_skill_pack_to_agents(&pack.id, vec![]).unwrap();
+    assert!(old_dir.join("SKILL.md").is_file());
+    assert_eq!(failed.status, "failed");
+    let detail = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(detail.revision, 3);
+    assert_eq!(detail.applied_agents[0].synced_revision, 1);
+
+    let review = |action: &str| {
+        let preview = svc
+            .preview_distribute_skill(pack.skill_ids.clone(), agents.clone(), "copy".into())
+            .unwrap();
+        assert_eq!(preview.blockers.len(), 1);
+        svc.apply_reviewed_skill_pack(
+            &pack.id,
+            preview,
+            vec![DistributionBlockerDecision {
+                skill_id: "replacement".into(),
+                agent_id: "codex".into(),
+                action: action.into(),
+            }],
+        )
+    };
+    assert!(review("skip").unwrap().blockers.is_empty());
+    assert!(old_dir.join("SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(replacement.join("reference.md")).unwrap(),
+        "local"
+    );
+    let pending = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(pending.sync_status, "pending");
+    assert_eq!(pending.applied_agents[0].synced_revision, 1);
+
+    svc.db
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_replacement BEFORE INSERT ON skill_targets
+                 WHEN NEW.skill_id = 'replacement' BEGIN SELECT RAISE(ABORT, 'test install failure'); END;",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert!(review("overwrite")
+        .unwrap_err()
+        .contains("test install failure"));
+    assert!(old_dir.join("SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(replacement.join("reference.md")).unwrap(),
+        "local"
+    );
+    svc.db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_replacement")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    assert!(review("overwrite").unwrap().blockers.is_empty());
+    assert!(!old_dir.exists());
+    assert!(agent_dir.join("shared/SKILL.md").is_file());
+    let shared = svc.get_skill_detail("shared").unwrap();
+    assert_eq!(shared.targets[0].claims.len(), 1);
+    assert_eq!(shared.targets[0].claims[0].claim_type, "direct");
+    assert_eq!(
+        fs::read_to_string(replacement.join("reference.md")).unwrap(),
+        "center"
+    );
+    assert!(agent_dir.join("second/SKILL.md").is_file());
+    let synced = svc.get_skill_pack_detail(&pack.id).unwrap();
+    assert_eq!(synced.sync_status, "synced");
+    assert_eq!(synced.applied_agents[0].synced_revision, 3);
 }
 
 #[test]
@@ -3925,6 +4443,17 @@ fn delete_skill_target_distributions_removes_multiple_targets() {
     assert!(first_path.exists());
     assert!(second_path.exists());
 
+    let targets = [first.id.clone(), second.id.clone()];
+    let reviewed = |agent_id: &str| agent_meta::AgentSkillCleanupReview {
+        agent_id: agent_id.to_string(),
+        directories: agent_meta::owned_skill_directories(&svc.home, agent_id),
+    };
+    svc.verify_managed_skill_cleanup(&reviewed("codex"), &targets)
+        .unwrap();
+    assert!(svc
+        .verify_managed_skill_cleanup(&reviewed("claude-code"), &targets)
+        .is_err());
+
     let result = svc
         .delete_skill_target_distributions(vec![first.id.clone(), second.id.clone()])
         .unwrap();
@@ -4368,6 +4897,98 @@ fn adopt_import_keep_tracks_agent_skill_and_validates_option() {
         .unwrap()
         .iter()
         .all(|u| u.id != unmanaged.id));
+}
+
+#[test]
+fn windows_skill_paths_adoption_restores_existing_skills_after_registration_fails() {
+    let (_home, svc, _lock) = fresh_service("adoption-rollback");
+    let center = svc.center_path().unwrap();
+    let existing = add_center_test_skill(&svc, "existing", "existing");
+    let agent = agent_meta::agent_skills_dir(&svc.home, "codex").unwrap();
+    let new_skill = write_skill(&agent, "new-skill", "new-skill", Some("agent version"));
+    let conflict = write_skill(&agent, "existing", "existing", Some("conflicting version"));
+    svc.refresh().unwrap();
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_adoption BEFORE INSERT ON skill_targets
+             BEGIN SELECT RAISE(ABORT, 'adoption registration failed'); END;",
+                )
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+
+    let unmanaged_id = |path: &Path| {
+        svc.list_unmanaged()
+            .unwrap()
+            .into_iter()
+            .find(|item| Path::new(&item.path) == path)
+            .unwrap()
+            .id
+    };
+    let new_id = unmanaged_id(&new_skill);
+    let conflict_id = unmanaged_id(&conflict);
+    for option in ["import_copy", "import_link"] {
+        let error = svc
+            .execute_adopt_agent_skill("codex", &new_id, option, None)
+            .unwrap_err();
+        assert!(error.contains("adoption registration failed"));
+        assert_eq!(
+            fs::read_to_string(new_skill.join("reference.md")).unwrap(),
+            "agent version"
+        );
+        assert!(!new_skill.is_symlink());
+        assert!(!center.join("new-skill").exists());
+        assert_eq!(unmanaged_id(&new_skill), new_id);
+    }
+
+    let error = svc
+        .execute_adopt_agent_skill("codex", &conflict_id, "overwrite_center", None)
+        .unwrap_err();
+    assert!(error.contains("adoption registration failed"));
+    assert_eq!(
+        fs::read_to_string(existing.join("reference.md")).unwrap(),
+        "center"
+    );
+    assert_eq!(
+        fs::read_to_string(conflict.join("reference.md")).unwrap(),
+        "conflicting version"
+    );
+    assert_eq!(unmanaged_id(&conflict), conflict_id);
+
+    svc.db
+        .with_conn(|connection| {
+            connection
+                .execute_batch("DROP TRIGGER reject_adoption")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        svc.execute_adopt_agent_skill("codex", &new_id, "import_link", None)
+            .unwrap(),
+        "new-skill"
+    );
+    let detail = svc.get_skill_detail("new-skill").unwrap();
+    assert_eq!(detail.targets[0].install_mode, "link");
+    assert_eq!(
+        detail.targets[0].actual_mode,
+        if cfg!(windows) { "copy" } else { "link" }
+    );
+    assert_eq!(
+        svc.execute_adopt_agent_skill("codex", &conflict_id, "overwrite_center", None)
+            .unwrap(),
+        "existing"
+    );
+    assert_eq!(
+        fs::read_to_string(existing.join("reference.md")).unwrap(),
+        "conflicting version"
+    );
+    assert!(svc
+        .list_unmanaged()
+        .unwrap()
+        .iter()
+        .all(|item| item.id != new_id && item.id != conflict_id));
 }
 
 #[test]
@@ -7520,6 +8141,146 @@ fn writes_refresh_snapshot_best_effort() {
 // ── Project inventory ────────────────────────────────────────────
 
 #[test]
+fn windows_skill_paths_use_the_selected_git_worktree() {
+    use super::session_migration::project_activity;
+    use crate::platform::process::background_command;
+    use crate::skills::installer::TempInstallDir;
+
+    const TEST: &str = "skills::v2::tests::windows_skill_paths_use_the_selected_git_worktree";
+    const LINKED_FIXTURE: &str = "AGENTBRO_TEST_PROJECT_LINKED_WORKTREE";
+
+    fn inspect(service: &Service, root: &Path) -> serde_json::Value {
+        let project = service
+            .add_project(root.to_str().unwrap().to_owned())
+            .unwrap();
+        serde_json::to_value(
+            project_activity::recent(service, &project.summary.id)
+                .unwrap()
+                .git,
+        )
+        .unwrap()
+    }
+
+    if let Some(linked) = std::env::var_os(LINKED_FIXTURE).map(PathBuf::from) {
+        let scratch = linked.parent().unwrap();
+        let service =
+            Service::new(&scratch.join("child.sqlite"), scratch.join("child-home")).unwrap();
+        let context = inspect(&service, &linked.join("subfolder"));
+        assert_eq!(context["branch"], "topic");
+        assert_eq!(
+            Path::new(context["worktree"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            linked.canonicalize().unwrap()
+        );
+        return;
+    }
+
+    let scratch = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+    let main = scratch.path().join("Main 项目");
+    #[cfg(unix)]
+    let linked = scratch.path().join("Linked\n工作区");
+    #[cfg(not(unix))]
+    let linked = scratch.path().join("Linked 工作区");
+    fs::create_dir(&main).unwrap();
+    let git = crate::agents::executable::command_path("git");
+    let run = |directory: &Path, args: &[&str]| {
+        let output = background_command(&git)
+            .current_dir(directory)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .args(["-c", "core.hooksPath=.git/agentbro-test-hooks"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&main, &["init", "--quiet", "--initial-branch=main"]);
+    let service = Service::new(
+        &scratch.path().join("project.sqlite"),
+        scratch.path().join("home"),
+    )
+    .unwrap();
+    let initial = inspect(&service, &main);
+    assert_eq!(initial["branch"], "main");
+    assert!(initial["commit"].is_null());
+    assert_eq!(
+        Path::new(initial["commonDirectory"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        main.join(".git").canonicalize().unwrap()
+    );
+
+    run(
+        &main,
+        &[
+            "-c",
+            "user.name=AgentBro Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Project context fixture",
+        ],
+    );
+    run(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "topic",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let child = linked.join("subfolder");
+    fs::create_dir(&child).unwrap();
+    let primary = inspect(&service, &main);
+    let secondary = inspect(&service, &child);
+    assert_eq!(secondary["branch"], "topic");
+    assert_eq!(secondary["commit"], primary["commit"]);
+    assert_eq!(secondary["commonDirectory"], primary["commonDirectory"]);
+    assert_eq!(
+        Path::new(secondary["worktree"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        linked.canonicalize().unwrap()
+    );
+
+    let output = background_command(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(LINKED_FIXTURE, &linked)
+        .env("GIT_DIR", main.join(".git"))
+        .env("GIT_WORK_TREE", &main)
+        .env("GIT_COMMON_DIR", main.join(".git"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    run(&linked, &["checkout", "--quiet", "--detach"]);
+    let detached = inspect(&service, &child);
+    assert!(detached["branch"].is_null());
+    assert!(detached["commit"]
+        .as_str()
+        .is_some_and(|value| value.len() >= 40));
+    assert_eq!(detached["commit"], primary["commit"]);
+}
+
+#[test]
 fn project_inventory_scans_codex_and_claude_resources() {
     let (_home, svc, _lock) = fresh_service("project-inventory");
     let root = svc.home.join("workspace/repo");
@@ -7592,6 +8353,111 @@ enabled = true
         .mcp_servers
         .iter()
         .any(|server| server.name == "filesystem"));
+}
+
+#[test]
+fn diagnosis_local_projects_report_configuration_errors_and_recover_resources() {
+    let (_home, svc, _lock) = fresh_service("partial-project-inventory");
+    let broken = svc.home.join("workspace/项目 with spaces");
+    fs::create_dir_all(broken.join(".codex")).unwrap();
+    fs::write(broken.join(".mcp.json"), r#"{"mcpServers":"#).unwrap();
+    fs::write(
+        broken.join(".codex/config.toml"),
+        "[mcp_servers.stdio]\ncommand = \"fixture-command\"\n",
+    )
+    .unwrap();
+    let incomplete = svc.add_project(broken.display().to_string()).unwrap();
+    assert_eq!(incomplete.summary.detected_agent_count, 2);
+    assert_eq!(incomplete.summary.mcp_count, 1);
+    assert_eq!(incomplete.summary.issue_count, 1);
+    let claude = incomplete
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "claude-code")
+        .unwrap();
+    assert_eq!(claude.health[0].agent_id.as_deref(), Some("claude-code"));
+    assert!(claude.health[0].message.contains(".mcp.json"));
+
+    let complete = svc.home.join("workspace/complete");
+    fs::create_dir_all(complete.join(".codex")).unwrap();
+    fs::create_dir_all(complete.join(".claude")).unwrap();
+    fs::write(
+        complete.join(".codex/config.toml"),
+        r#"[mcp_servers.http]
+url = "https://example.invalid/mcp?token=local-fixture-secret"
+http_headers = { Authorization = "Bearer local-fixture-header" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        complete.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"review@fixture":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        complete.join(".claude/settings.local.json"),
+        r#"{"enabledPlugins":{"review@fixture":false}}"#,
+    )
+    .unwrap();
+    let detail = svc.add_project(complete.display().to_string()).unwrap();
+    assert_eq!(detail.summary.issue_count, 0);
+    assert_eq!(detail.summary.mcp_count, 1);
+    assert_eq!(detail.summary.plugin_count, 1);
+    let server = detail
+        .agents
+        .iter()
+        .flat_map(|agent| &agent.mcp_servers)
+        .next()
+        .unwrap();
+    assert_eq!(server.name, "http");
+    assert!(server.valid);
+    assert_eq!(server.command, "https://example.invalid/mcp");
+    let plugin = detail
+        .agents
+        .iter()
+        .flat_map(|agent| &agent.plugins)
+        .next()
+        .unwrap();
+    assert_eq!(plugin.id, "review@fixture");
+    assert!(!plugin.enabled);
+    let response = serde_json::to_string(&detail).unwrap();
+    assert!(!response.contains("local-fixture-secret"));
+    assert!(!response.contains("local-fixture-header"));
+
+    fs::write(complete.join(".codex/config.toml"), "[broken").unwrap();
+    let partial = svc.scan_project(&detail.summary.id).unwrap();
+    assert_eq!(partial.summary.issue_count, 1);
+    assert_eq!(partial.summary.mcp_count, 0);
+    assert_eq!(partial.summary.plugin_count, 1);
+    let codex = partial
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "codex")
+        .unwrap();
+    assert!(codex.health[0]
+        .message
+        .contains("Invalid project TOML configuration"));
+
+    fs::write(
+        broken.join(".mcp.json"),
+        "\u{feff}{\"mcpServers\":{\"recovered\":{\"command\":\"fixture-command\",\"args\":[\"--stdio\"]}}}",
+    )
+    .unwrap();
+    let recovered = svc.scan_project(&incomplete.summary.id).unwrap();
+    assert_eq!(recovered.summary.id, incomplete.summary.id);
+    assert_eq!(recovered.summary.issue_count, 0);
+    assert_eq!(recovered.summary.mcp_count, 2);
+    assert_eq!(recovered.summary.plugin_count, 0);
+    let listing = svc.list_projects().unwrap();
+    assert_eq!(listing.len(), 2);
+    assert_eq!(
+        listing
+            .iter()
+            .find(|item| item.id == recovered.summary.id)
+            .unwrap()
+            .mcp_count,
+        2
+    );
 }
 
 #[test]
@@ -7700,6 +8566,7 @@ fn installs_center_skill_to_project_and_rescans() {
     let detail = svc
         .install_center_skills_to_project(
             &project.summary.id,
+            &project.summary.root_path,
             "codex",
             vec!["center-alpha".to_string()],
             "copy".to_string(),
@@ -7723,6 +8590,7 @@ fn installs_center_skill_to_project_and_rescans() {
     let kimi_detail = svc
         .install_center_skills_to_project(
             &project.summary.id,
+            &project.summary.root_path,
             "kimi",
             vec!["center-alpha".to_string()],
             "copy".to_string(),
@@ -7738,6 +8606,159 @@ fn installs_center_skill_to_project_and_rescans() {
             .skills
             .iter()
             .any(|skill| skill.id == "center-alpha" && skill.status == "centerSynced")));
+}
+
+#[cfg(any(unix, windows))]
+fn link_project_skill_directory(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let result = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:AGENTBRO_TEST_PROJECT_LINK -Target $env:AGENTBRO_TEST_PROJECT_TARGET -ErrorAction Stop | Out-Null",
+            ])
+            .env("AGENTBRO_TEST_PROJECT_LINK", link)
+            .env("AGENTBRO_TEST_PROJECT_TARGET", target)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    assert_eq!(link.canonicalize().unwrap(), target.canonicalize().unwrap());
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn project_skill_install_rejects_directory_links_outside_the_project() {
+    let (_home, svc, _lock) = fresh_service("project-install-outside");
+    add_center_test_skill(&svc, "source", "review");
+    let workspace = svc.home.join("workspace");
+    for (name, link, misplaced_dir) in [
+        ("config-link", ".agents", "skills"),
+        ("skills-link", ".agents/skills", "review"),
+    ] {
+        let root = workspace.join(name);
+        let outside = workspace.join(format!("{name} 项目"));
+        let link = root.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "existing project data").unwrap();
+        let project = svc.add_project(root.display().to_string()).unwrap();
+        link_project_skill_directory(&outside, &link);
+
+        let result = svc.install_center_skills_to_project(
+            &project.summary.id,
+            &project.summary.root_path,
+            "codex",
+            vec!["review".to_string()],
+            "copy".to_string(),
+        );
+
+        assert!(!outside.join(misplaced_dir).exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "existing project data"
+        );
+        assert!(result.unwrap_err().contains("outside the project"));
+    }
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn project_skill_install_keeps_internal_directory_links_and_existing_contents() {
+    let (_home, svc, _lock) = fresh_service("project-install-inside");
+    add_center_test_skill(&svc, "source", "review");
+    let root = svc.home.join("workspace/repo");
+    let config = root.join("shared config");
+    let skills = root.join("shared skills");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&skills).unwrap();
+    link_project_skill_directory(&config, &root.join(".agents"));
+    link_project_skill_directory(&skills, &config.join("skills"));
+    let project = svc.add_project(root.display().to_string()).unwrap();
+    let install = |mode: &str| {
+        svc.install_center_skills_to_project(
+            &project.summary.id,
+            &project.summary.root_path,
+            "codex",
+            vec!["review".to_string()],
+            mode.to_string(),
+        )
+    };
+
+    install("link").unwrap();
+    let target = skills.join("review");
+    assert!(target.join("SKILL.md").is_file());
+    #[cfg(unix)]
+    assert!(target.is_symlink());
+    #[cfg(windows)]
+    assert!(!target.is_symlink());
+    install("copy").unwrap();
+    fsutil::remove_path(&target).unwrap();
+    install("copy").unwrap();
+    fs::write(target.join("reference.md"), "local edits").unwrap();
+
+    assert!(install("copy")
+        .unwrap_err()
+        .contains("already exists and differs"));
+    assert_eq!(
+        fs::read_to_string(target.join("reference.md")).unwrap(),
+        "local edits"
+    );
+    assert_eq!(fs::read_dir(&skills).unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn project_skill_install_cleans_up_after_copy_failure() {
+    let (_home, svc, _lock) = fresh_service("project-install-copy-failure");
+    let center = add_center_test_skill(&svc, "source", "review");
+    let reference = center.join("reference.md");
+    let root = svc.home.join("workspace/repo");
+    fs::create_dir_all(&root).unwrap();
+    let project = svc.add_project(root.display().to_string()).unwrap();
+    let install = || {
+        svc.install_center_skills_to_project(
+            &project.summary.id,
+            &project.summary.root_path,
+            "codex",
+            vec!["review".to_string()],
+            "copy".to_string(),
+        )
+    };
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&reference).unwrap().permissions();
+        fs::set_permissions(&reference, fs::Permissions::from_mode(0)).unwrap();
+        let result = install();
+        fs::set_permissions(&reference, permissions).unwrap();
+        result
+    };
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _exclusive = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&reference)
+            .unwrap();
+        install()
+    };
+
+    assert!(result.is_err());
+    let skills = root.join(".agents/skills");
+    assert_eq!(fs::read_dir(&skills).unwrap().count(), 0);
+    install().unwrap();
+    assert!(skills.join("review/SKILL.md").is_file());
 }
 
 // ── Settings ─────────────────────────────────────────────────────

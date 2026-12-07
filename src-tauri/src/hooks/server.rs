@@ -22,10 +22,10 @@ use crate::agents::{AgentAdapter, AgentEvent};
 use crate::config::{AppConfig, ConfigStore};
 use crate::hook_endpoint;
 use crate::hooks::conversation_parser::{
-    discover_antigravity_session_file, discover_codex_session_file, discover_session_file,
-    extract_antigravity_invocation_reply, extract_cache_ttl_info, extract_latest_assistant_text,
-    extract_pending_codex_user_input, extract_session_title, extract_subagents_from_transcript,
-    CodexPendingUserInput, TranscriptSubagentInfo,
+    antigravity_user_request, discover_antigravity_session_file, discover_codex_session_file,
+    discover_session_file, extract_antigravity_invocation_reply, extract_cache_ttl_info,
+    extract_latest_assistant_text, extract_pending_codex_user_input, extract_session_title,
+    extract_subagents_from_transcript, CodexPendingUserInput, TranscriptSubagentInfo,
 };
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::terminal::suppression;
@@ -1929,10 +1929,13 @@ impl HookServer {
                             || session.last_user_message
                                 != Self::extract_user_prompt_preview(_raw, 100)
                     });
+                let opencode_turn = event_name == "TaskStart"
+                    && _raw.get("agent").and_then(|value| value.as_str()) == Some("opencode");
                 if event_name == "UserPromptSubmit"
                     || event_name == "BeforeAgent"
                     || harness_turn
                     || gemini_turn
+                    || opencode_turn
                 {
                     if let Some(prompt) = Self::extract_user_prompt_preview(_raw, 100) {
                         store.set_last_user_message(session_id, Some(prompt));
@@ -1948,7 +1951,11 @@ impl HookServer {
 
                     let should_replace_title = store
                         .get_session(session_id)
-                        .map(|s| Self::should_replace_session_title(s.session_title.as_deref()))
+                        .map(|s| {
+                            let title = s.session_title.as_deref();
+                            Self::should_replace_session_title(title)
+                                || (gemini_turn && title == Some("<USER_REQUEST>"))
+                        })
                         .unwrap_or(true);
                     if should_replace_title {
                         // Try to get prompt from the raw event data
@@ -1960,6 +1967,12 @@ impl HookServer {
                     }
                 }
                 store.update_session(session_id, |s| {
+                    if let Some(cwd) =
+                        optional_nonempty_string(_raw, "cwd").filter(|_| opencode_turn)
+                    {
+                        s.project = crate::agents::project_name_from_path(cwd);
+                        s.cwd = cwd.to_string();
+                    }
                     s.phase = SessionPhase::Processing;
                     s.description = Some(description.clone());
                 });
@@ -2050,6 +2063,7 @@ impl HookServer {
                             let error_msg = _raw
                                 .get("tool_error")
                                 .or_else(|| _raw.get("denial_reason"))
+                                .or_else(|| _raw.get("error"))
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string());
                             store.complete_tool(session_id, &tool_use_id, false, error_msg);
@@ -2249,16 +2263,28 @@ impl HookServer {
                 last_main_agent_at,
                 cache_ttl_ms,
             } => {
-                store.set_rate_limits(
-                    session_id,
-                    RateLimitInfo::legacy(
-                        *five_hour_usage,
-                        five_hour_remaining.clone(),
-                        *seven_day_usage,
-                        seven_day_remaining.clone(),
-                    ),
-                    status_line_text.clone(),
-                );
+                if let (
+                    Some(five_hour_usage),
+                    Some(five_hour_remaining),
+                    Some(seven_day_usage),
+                    Some(seven_day_remaining),
+                ) = (
+                    five_hour_usage,
+                    five_hour_remaining,
+                    seven_day_usage,
+                    seven_day_remaining,
+                ) {
+                    store.set_rate_limits(
+                        session_id,
+                        RateLimitInfo::legacy(
+                            *five_hour_usage,
+                            five_hour_remaining.clone(),
+                            *seven_day_usage,
+                            seven_day_remaining.clone(),
+                        ),
+                        status_line_text.clone(),
+                    );
+                }
                 let context_window =
                     match (total_input_tokens, total_output_tokens, context_window_size) {
                         (Some(input), Some(output), Some(size)) => Some(ContextWindowInfo {
@@ -2831,11 +2857,22 @@ impl HookServer {
             || (lower.contains("quota") && lower.contains("exceeded"))
     }
 
+    fn user_prompt_text<'a>(raw: &serde_json::Value, prompt: &'a str) -> &'a str {
+        if raw.get("agent").and_then(|value| value.as_str())
+            == Some(crate::agents::gemini_desktop::ID)
+        {
+            antigravity_user_request(prompt)
+        } else {
+            prompt
+        }
+    }
+
     fn extract_user_prompt_preview(raw: &serde_json::Value, max_chars: usize) -> Option<String> {
         raw.get("prompt")
             .or_else(|| raw.get("user_prompt"))
             .or_else(|| raw.get("message"))
             .and_then(|v| v.as_str())
+            .map(|prompt| Self::user_prompt_text(raw, prompt))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| Self::truncate_preview(s, max_chars))
@@ -2845,6 +2882,7 @@ impl HookServer {
         raw.get("prompt")
             .or_else(|| raw.get("user_prompt"))
             .and_then(|v| v.as_str())
+            .map(|prompt| Self::user_prompt_text(raw, prompt))
             .and_then(|s| s.lines().find(|line| !line.trim().is_empty()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3721,6 +3759,39 @@ mod tests {
     }
 
     #[test]
+    fn parse_with_adapters_labels_workbuddy_permission_prompt_from_bridge_category() {
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        // Shape emitted by `agentbro-bridge --source workbuddy --event PermissionRequest`.
+        let raw = serde_json::json!({
+            "agent": "workbuddy",
+            "session_id": "workbuddy-permission-session",
+            "cwd": "",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "tool_input": {},
+            "category": "command-safety"
+        });
+
+        let event =
+            HookServer::parse_with_adapters(&adapters, &raw).expect("workbuddy permission parses");
+
+        match event {
+            AgentEvent::PermissionRequest {
+                session_id,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(session_id, "workbuddy-permission-session");
+                assert_eq!(tool_name, "Bash");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
     fn user_prompt_submit_replaces_codex_environment_context_title() {
         let store = Arc::new(SessionStore::new());
         let raw = serde_json::json!({
@@ -4042,6 +4113,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opencode_task_start_updates_the_existing_session_after_a_move() {
+        let store = Arc::new(SessionStore::new());
+        let id = "opencode-fixture";
+        store.get_or_create_session(id, "opencode", "previous", "/tmp/previous", "");
+        store.update_session(id, |session| {
+            session.phase = SessionPhase::Done;
+            session.last_response = Some("Old reply".into());
+        });
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::opencode::OpenCodeAdapter::new(),
+            )]),
+        );
+        let (mut client, connection) = tokio::io::duplex(4096);
+        let event = serde_json::json!({
+            "agent": "opencode",
+            "event": "TaskStart",
+            "session_id": id,
+            "cwd": "/tmp/current",
+        });
+        client
+            .write_all(format!("{event}\n").as_bytes())
+            .await
+            .unwrap();
+        HookServer::handle_connection(connection, server.connection_context())
+            .await
+            .unwrap();
+        let session = store.get_session(id).unwrap();
+        assert_eq!(session.phase, SessionPhase::Processing);
+        assert_eq!(session.cwd, "/tmp/current");
+        assert_eq!(session.project, "current");
+        assert!(session.last_response.is_none());
+    }
+
+    #[tokio::test]
     async fn harness_turn_and_permission_round_trip_share_the_island_session() {
         let store = Arc::new(SessionStore::new());
         let hook_server = HookServer::new(
@@ -4107,7 +4214,7 @@ mod tests {
                 store.get_session(id).unwrap().phase,
                 SessionPhase::WaitingApproval
             );
-            if let Some(decision) = reply {
+            let phase_after_reply = if let Some(decision) = reply {
                 hook_server
                     .respond_permission(id, decision == "allow", false, Some(tool_id))
                     .await
@@ -4119,18 +4226,31 @@ mod tests {
                     .unwrap();
                 let result: serde_json::Value = serde_json::from_str(&response).unwrap();
                 assert_eq!(result["decision"], decision);
+                SessionPhase::Processing
             } else {
+                let (mut turn_client, turn_server) = tokio::io::duplex(4096);
+                let end = serde_json::json!({
+                    "agent": "deepseek-harness",
+                    "event": "turn_end",
+                    "session_id": id,
+                    "outcome": "aborted",
+                });
+                turn_client
+                    .write_all(format!("{end}\n").as_bytes())
+                    .await
+                    .unwrap();
+                HookServer::handle_connection(turn_server, context.clone())
+                    .await
+                    .unwrap();
                 drop(client);
-            }
+                SessionPhase::Interrupted
+            };
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                store.get_session(id).unwrap().phase,
-                SessionPhase::Processing
-            );
+            assert_eq!(store.get_session(id).unwrap().phase, phase_after_reply);
             assert!(store.get_session(id).unwrap().pending_permission.is_none());
         }
         assert!(pending.lock().await.is_empty());
@@ -4189,7 +4309,7 @@ mod tests {
         let (_client, task) = send(
             "PreInvocation",
             serde_json::json!({
-                "prompt": "Check this repository",
+                "prompt": "<USER_REQUEST>\n检查这个项目\n保留第二行\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nClient metadata\n</ADDITIONAL_METADATA>",
             }),
         )
         .await;
@@ -4199,8 +4319,9 @@ mod tests {
         assert_eq!(session.phase, SessionPhase::Processing);
         assert_eq!(
             session.last_user_message.as_deref(),
-            Some("Check this repository")
+            Some("检查这个项目\n保留第二行")
         );
+        assert_eq!(session.session_title.as_deref(), Some("检查这个项目"));
 
         let (client, task) = send(
             "PreToolUse",
@@ -4267,6 +4388,31 @@ mod tests {
             Some("Gemini coding turn completed")
         );
         assert!(session.pending_permission.is_none());
+
+        let (_client, task) = send(
+            "PreInvocation",
+            serde_json::json!({"prompt": "Keep the first request as the title"}),
+        )
+        .await;
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            store.get_session(id).unwrap().session_title.as_deref(),
+            Some("检查这个项目")
+        );
+        store.update_session(id, |session| {
+            session.session_title = Some("<USER_REQUEST>".into());
+        });
+        let (_client, task) = send(
+            "PreInvocation",
+            serde_json::json!({"prompt": "Follow up with a plain message"}),
+        )
+        .await;
+        task.await.unwrap().unwrap();
+        let session = store.get_session(id).unwrap();
+        assert_eq!(
+            session.session_title.as_deref(),
+            Some("Follow up with a plain message")
+        );
     }
 
     #[tokio::test]
@@ -5553,6 +5699,72 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn handle_connection_sets_pending_permission_for_bridge_shaped_workbuddy_safety_event() {
+        let store = Arc::new(SessionStore::new());
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let server = HookServer::new(store.clone(), Arc::new(adapters));
+        let context = server.connection_context();
+        let (mut client, connection) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let _ = HookServer::handle_connection(connection, context).await;
+        });
+
+        // Exactly what `agentbro-bridge --source workbuddy --event PermissionRequest` emits.
+        let raw = serde_json::json!({
+            "agent": "workbuddy",
+            "session_id": "workbuddy-bridge-safety",
+            "cwd": "/Users/me/project",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "keep_write_open": true,
+            "pid": 4242,
+            "tty": null,
+            "tool_use_id": "toolu_1",
+            "category": "file-safety",
+            "eventType": "file-safety.needs-approval",
+            "messageKey": "securityCenter.audit.fileSafety.needsApproval.write",
+            "messageParams": { "paths": "/Users/me/Desktop/out" }
+        });
+        client
+            .write_all(format!("{raw}\n").as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .get_session("workbuddy-bridge-safety")
+                    .and_then(|session| session.pending_permission)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bridge-shaped workbuddy approval should be set");
+
+        let session = store
+            .get_session("workbuddy-bridge-safety")
+            .expect("session should exist");
+        assert_eq!(session.agent_type, "workbuddy");
+        assert_eq!(session.phase, SessionPhase::WaitingApproval);
+        let pending = session
+            .pending_permission
+            .expect("permission should stay pending while hook waits");
+        assert_eq!(pending.tool_name, "File Safety");
+        assert_eq!(pending.tool_use_id.as_deref(), Some("toolu_1"));
+        assert!(pending.tool_input.contains("/Users/me/Desktop/out"));
+
+        task.abort();
+    }
+
     #[test]
     fn permission_tool_input_synthesizes_workbuddy_audit_context() {
         let raw = serde_json::json!({
@@ -5860,5 +6072,542 @@ mod tests {
             session.subagents[0].agent_transcript_path.as_deref(),
             Some("/tmp/agent-a123.jsonl")
         );
+    }
+
+    #[tokio::test]
+    async fn kimi_post_tool_use_failure_completes_the_tool_as_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(crate::agents::kimi::KimiAdapter::new())]),
+        );
+        store.get_or_create_session("s1", "kimi", "project", "/tmp/project", "");
+
+        let events = [
+            serde_json::json!({
+                "agent": "kimi",
+                "session_id": "s1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Shell",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "false"}
+            }),
+            serde_json::json!({
+                "agent": "kimi",
+                "session_id": "s1",
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Shell",
+                "tool_use_id": "toolu_1",
+                "tool_error": "exit status 1"
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_1")
+            .expect("tool entry should exist");
+        assert_eq!(tool.status, "error");
+        assert!(tool.completed_at.is_some());
+        assert_eq!(tool.error.as_deref(), Some("exit status 1"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_post_tool_use_tool_error_completes_the_tool_as_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PreToolUse",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "false"}
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PostToolUse",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_error": "exit status 1"
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_1")
+            .expect("tool entry should exist");
+        assert_eq!(tool.status, "error");
+        assert!(tool.completed_at.is_some());
+        assert_eq!(tool.error.as_deref(), Some("exit status 1"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_status_line_without_rate_limits_still_updates_context_window() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "StatusLineUpdate",
+                "statusLineText": "5h 42%",
+                "rateLimits": {
+                    "fiveHour": { "usedPercentage": 42, "remaining": "1h20m" },
+                    "sevenDay": { "usedPercentage": 7, "remaining": "6d3h" }
+                },
+                "contextWindow": {
+                    "totalInputTokens": 1000,
+                    "totalOutputTokens": 200,
+                    "contextWindowSize": 200000,
+                    "usedPercentage": 0.6
+                }
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "StatusLineUpdate",
+                "statusLineText": "ctx 7%",
+                "contextWindow": {
+                    "totalInputTokens": 12000,
+                    "totalOutputTokens": 3000,
+                    "contextWindowSize": 200000,
+                    "usedPercentage": 7.5
+                }
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let context_window = session
+            .context_window
+            .expect("context window should be stored");
+        assert_eq!(context_window.total_input_tokens, 12000);
+        assert_eq!(context_window.total_output_tokens, 3000);
+        assert_eq!(context_window.context_window_size, 200000);
+        assert_eq!(context_window.used_percentage, Some(7.5));
+        assert_eq!(session.status_line_text.as_deref(), Some("ctx 7%"));
+
+        let rate_limits = session
+            .rate_limits
+            .expect("earlier rate limits should be preserved");
+        assert_eq!(rate_limits.five_hour_usage, 42.0);
+        assert_eq!(rate_limits.five_hour_remaining, "1h20m");
+        assert_eq!(rate_limits.seven_day_usage, 7.0);
+        assert_eq!(rate_limits.seven_day_remaining, "6d3h");
+    }
+
+    /// #861 made the remote (SSH) hook script forward `tool_response` and derive a
+    /// top-level `tool_error`, but only the script output was covered. The helpers
+    /// below drive the rest of the chain for remote-shaped events: raw event ->
+    /// adapter routing -> `process_event` -> `store.complete_tool(.., false, ..)`.
+    fn remote_hook_server(store: Arc<SessionStore>) -> HookServer {
+        let adapters: Vec<Arc<dyn AgentAdapter>> = crate::agents::all_adapters()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        HookServer::new(store, Arc::new(adapters))
+    }
+
+    async fn send_hook_events(server: &HookServer, events: &[serde_json::Value]) {
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_post_tool_use_tool_error_completes_the_tool_as_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = remote_hook_server(store.clone());
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-failure",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_1",
+                    "tool_input": {"command": "false"},
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-failure",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_1",
+                    "tool_input": {"command": "false"},
+                    "tool_response": {"exit_code": 1, "stderr": "boom"},
+                    "tool_error": "boom",
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("remote-tool-failure")
+            .expect("remote session should exist");
+        assert_eq!(session.remote_host_id.as_deref(), Some("host-1"));
+        assert_eq!(session.remote_host_name.as_deref(), Some("Remote"));
+        assert_eq!(
+            session.pid, None,
+            "a remote pid must not be stored as a local process"
+        );
+
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_remote_1")
+            .expect("remote tool entry should exist");
+        assert_eq!(tool.tool_name, "Bash");
+        assert_eq!(tool.status, "error");
+        assert_eq!(tool.error.as_deref(), Some("boom"));
+        assert!(tool.completed_at.is_some());
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn remote_post_tool_use_without_tool_error_completes_the_tool_as_success() {
+        let store = Arc::new(SessionStore::new());
+        let server = remote_hook_server(store.clone());
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-success",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_2",
+                    "tool_input": {"command": "true"},
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+                serde_json::json!({
+                    "agent": "claude-code",
+                    "session_id": "remote-tool-success",
+                    "cwd": "/tmp/remote-project",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "pid": 4242,
+                    "tool": "Bash",
+                    "tool_use_id": "toolu_remote_2",
+                    "tool_input": {"command": "true"},
+                    "tool_response": {"exit_code": 0, "stdout": "ok"},
+                    "_remote_host_id": "host-1",
+                    "_remote_host_name": "Remote"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("remote-tool-success")
+            .expect("remote session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_remote_2")
+            .expect("remote tool entry should exist");
+        assert_eq!(tool.status, "success");
+        assert_eq!(tool.error, None);
+        assert!(tool.completed_at.is_some());
+        assert_eq!(session.last_tool_status.as_deref(), Some("success"));
+    }
+
+    /// Cline hooks reach the server through `agentbro-bridge --source cline`, which
+    /// flattens the event: a failed tool carries a top-level `tool_error` and no
+    /// nested `postToolUse` payload. The session must still record the failure.
+    #[tokio::test]
+    async fn cline_bridge_shaped_tool_error_sets_the_last_tool_status_to_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(crate::agents::cline::ClineAdapter::new())]),
+        );
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "cline",
+                    "session_id": "cline-task",
+                    "cwd": "/tmp/demo",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "tool": "read_file",
+                    "tool_input": { "path": "src/main.rs" }
+                }),
+                serde_json::json!({
+                    "agent": "cline",
+                    "session_id": "cline-task",
+                    "cwd": "/tmp/demo",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "tool": "read_file",
+                    "tool_input": { "path": "src/main.rs" },
+                    "tool_response": "not found",
+                    "tool_error": "Tool reported failure"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("cline-task")
+            .expect("cline session should exist");
+        assert_eq!(session.last_tool_name.as_deref(), Some("read_file"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    /// OpenCode's plugin pipes its payload through `agentbro-bridge`, which forwards
+    /// `tool_state` and derives `tool_error` for a failed tool. The session must
+    /// record the failure instead of defaulting to success.
+    #[tokio::test]
+    async fn opencode_bridge_shaped_tool_state_error_sets_the_last_tool_status_to_error() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::opencode::OpenCodeAdapter::new(),
+            )]),
+        );
+
+        send_hook_events(
+            &server,
+            &[
+                serde_json::json!({
+                    "agent": "opencode",
+                    "session_id": "opencode-abc",
+                    "cwd": "/tmp/demo",
+                    "event": "PreToolUse",
+                    "status": "running_tool",
+                    "tool": "Bash",
+                    "tool_input": { "command": "exit 1" }
+                }),
+                serde_json::json!({
+                    "agent": "opencode",
+                    "session_id": "opencode-abc",
+                    "cwd": "/tmp/demo",
+                    "event": "PostToolUse",
+                    "status": "processing",
+                    "tool": "Bash",
+                    "tool_input": { "command": "exit 1" },
+                    "tool_state": "error",
+                    "tool_error": "Tool reported failure"
+                }),
+            ],
+        )
+        .await;
+
+        let session = store
+            .get_session("opencode-abc")
+            .expect("opencode session should exist");
+        assert_eq!(session.last_tool_name.as_deref(), Some("Bash"));
+        assert_eq!(session.last_tool_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_remote_permission_denied_keeps_the_denial_reason() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+        store.get_or_create_session("s1", "claude-code", "project", "/tmp/project", "");
+
+        // Shape emitted by the remote (SSH) hook script for a denied tool.
+        let events = [
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PreToolUse",
+                "status": "running_tool",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "rm -rf /tmp/demo"},
+                "_remote_host_id": "host-1",
+                "_remote_host_name": "gpu-box"
+            }),
+            serde_json::json!({
+                "agent": "claude-code",
+                "session_id": "s1",
+                "event": "PermissionDenied",
+                "status": "processing",
+                "tool": "Bash",
+                "tool_use_id": "toolu_1",
+                "tool_input": {"command": "rm -rf /tmp/demo"},
+                "denial_reason": "Declined in the island",
+                "_remote_host_id": "host-1",
+                "_remote_host_name": "gpu-box"
+            }),
+        ];
+
+        for raw in events {
+            let (mut client, connection) = tokio::io::duplex(4096);
+            client
+                .write_all(format!("{raw}\n").as_bytes())
+                .await
+                .unwrap();
+            HookServer::handle_connection(connection, server.connection_context())
+                .await
+                .unwrap();
+        }
+
+        let session = store.get_session("s1").expect("session should exist");
+        let tool = session
+            .active_tools
+            .iter()
+            .find(|tool| tool.tool_use_id == "toolu_1")
+            .expect("tool entry should exist");
+        assert_eq!(tool.status, "error");
+        assert!(tool.completed_at.is_some());
+        assert_eq!(tool.error.as_deref(), Some("Declined in the island"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_remote_permission_request_keeps_the_tool_use_id() {
+        let store = Arc::new(SessionStore::new());
+        let server = HookServer::new(
+            store.clone(),
+            Arc::new(vec![Arc::new(
+                crate::agents::claude_code::ClaudeCodeAdapter::new(),
+            )]),
+        );
+
+        let (mut client, connection) = tokio::io::duplex(4096);
+        let task = tokio::spawn(HookServer::handle_connection(
+            connection,
+            server.connection_context(),
+        ));
+        // Remote-shaped payload: what the remote hook script forwards once it keeps the id.
+        let raw = serde_json::json!({
+            "agent": "claude-code",
+            "session_id": "remote-permission",
+            "event": "PermissionRequest",
+            "status": "waiting_for_approval",
+            "cwd": "/srv/app",
+            "tool": "Bash",
+            "tool_use_id": "toolu_remote_1",
+            "tool_input": {"command": "pnpm test"},
+            "_remote_host_id": "host-1",
+            "_remote_host_name": "build-box"
+        });
+        client
+            .write_all(format!("{raw}\n").as_bytes())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .get_session("remote-permission")
+                    .and_then(|session| session.pending_permission)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permission should become visible");
+
+        let session = store.get_session("remote-permission").expect("session");
+        assert_eq!(
+            session
+                .pending_permission
+                .and_then(|permission| permission.tool_use_id)
+                .as_deref(),
+            Some("toolu_remote_1")
+        );
+
+        server
+            .respond_permission("remote-permission", true, false, Some("toolu_remote_1"))
+            .await
+            .unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

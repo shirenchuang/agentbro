@@ -15,7 +15,7 @@ import { setNotchFocusable } from '../../services/tauriApi'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { formatDurationShort } from '../../utils/time'
-import { getToolActivityLabel } from '../../utils/toolLabels'
+import { getToolActivityLabel, getToolDisplayName } from '../../utils/toolLabels'
 import { formatModelName, getAgentDisplayName, getSessionAppLabel, getSessionTerminalLabel, isPassiveSession, isTtyLabel, shouldShowAgentBadge } from '../../utils/sessionDisplay'
 import { getSessionListSubagents } from '../../utils/subagents'
 import { getStringField, getWritePermissionPreview, parseToolInput, WRITE_PERMISSION_PREVIEW_LINES } from '../../utils/permissionPreview'
@@ -28,12 +28,14 @@ import './HoverList.css'
 
 interface HoverListProps {
   sessions: SessionState[]
-  onSessionClick: (sessionId: string) => void
+  onSessionClick: (sessionId: string, options?: { fromKeyboard: boolean }) => void
   onSubagentClick?: (sessionId: string, subagent: SubagentInfo) => void
   onJumpToTerminal?: (sessionId: string) => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
   focusFilteredEmpty?: boolean
   hideBrandFooter?: boolean
+  restoreFocusTo?: string | null
+  onFocusRestored?: () => void
 }
 
 type InlinePermissionRequest = Omit<PermissionRequest, 'toolInput'> & { toolInput?: unknown }
@@ -608,9 +610,8 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
   const perm = permission
 
   const parsedInput = parseToolInput(perm.toolInput)
-  const toolLabel = getToolActivityLabel(t, perm.toolName)
-  const target = getPermissionTarget(perm, parsedInput)
-  const previewText = getPermissionPreviewText(parsedInput)
+  const toolName = getToolDisplayName(perm.toolName)
+  const previewText = getPermissionTarget(perm, parsedInput) || getPermissionPreviewText(parsedInput)
   const writePreview = perm.toolName === 'Write'
     ? getWritePermissionPreview(parsedInput, WRITE_PERMISSION_PREVIEW_LINES)
     : null
@@ -631,8 +632,8 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             <path d="M12 17h.01" />
           </svg>
         </span>
-        <span className="hover-list__inline-perm-tool">{toolLabel}</span>
-        <span className="hover-list__inline-perm-tool-name">{perm.toolName}</span>
+        <span className="hover-list__inline-perm-tool">{t('notch.needsApproval')}</span>
+        {toolName && <span className="hover-list__inline-perm-tool-name" title={toolName}>{toolName}</span>}
       </div>
 
       {perm.diff ? (
@@ -654,16 +655,13 @@ function InlinePermissionPreview({ session, permission }: { session: SessionStat
             </pre>
           )}
         </div>
-      ) : (
+      ) : previewText ? (
         <div className="hover-list__inline-perm-preview">
-          <div className="hover-list__inline-perm-preview-label">{getToolActivityLabel(t, perm.toolName)}</div>
-          {(target || previewText) && (
-            <code className="hover-list__inline-perm-preview-text">
-              {shortenMiddle(target || previewText, 140)}
-            </code>
-          )}
+          <code className="hover-list__inline-perm-preview-text">
+            {shortenMiddle(previewText, 140)}
+          </code>
         </div>
-      )}
+      ) : null}
 
       {reply?.error !== undefined && (
         <div className="permission-reply-error" role="alert">{reply.error || t('notch.unexpectedError')}</div>
@@ -1174,7 +1172,7 @@ function SessionCard({
   activeOverlay,
 }: {
   session: SessionState
-  onSessionClick: (id: string) => void
+  onSessionClick: HoverListProps['onSessionClick']
   onSubagentClick?: (sessionId: string, subagent: SubagentInfo) => void
   onJumpToTerminal?: (id: string) => void
   onInputDraftStateChange?: (hasDraft: boolean) => void
@@ -1210,6 +1208,8 @@ function SessionCard({
   const showPassiveDot = isPassiveSession(session) && session.phase !== 'ready'
   const canJump = canJumpToSession(session)
   const inlinePermission = session.pendingPermission ?? getOverlayPermissionForSession(session, activeOverlay)
+  const repeatsPendingTool = inlinePermission && inlinePermission.toolName === session.lastToolName
+    && (!session.lastToolTarget || session.lastToolTarget === getPermissionPreviewText(parseToolInput(inlinePermission.toolInput)))
   const inlineQuestion = session.pendingQuestion
   const showInlinePlan = !!(session.planTitle || session.planContent)
   const qoderApprovalFallback = session.agentType === 'qoder-desktop' && session.permissionInHostApp
@@ -1234,6 +1234,12 @@ function SessionCard({
   }
   const handleCardAction = (event: MouseEvent<HTMLDivElement>) => {
     if (!shouldIgnoreOpen(event.target)) runIslandAction(event, handleOpen)
+  }
+  const handleTitleAction = (event: MouseEvent<HTMLButtonElement>) => {
+    runIslandAction(event, () => {
+      if (event.type === 'click') onSessionClick(session.id, { fromKeyboard: true })
+      else handleOpen()
+    })
   }
   const handleJump = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault()
@@ -1282,7 +1288,9 @@ function SessionCard({
                 id={titleId}
                 type="button"
                 className="hover-list__session-title"
-                {...islandActionProps(handleOpen)}
+                data-session-title-id={session.id}
+                onMouseDown={handleTitleAction}
+                onClick={handleTitleAction}
               >
                 {title}
               </button>
@@ -1368,7 +1376,7 @@ function SessionCard({
             )}
 
             {/* Row 3: tool action or status */}
-            {session.lastToolName ? (
+            {session.lastToolName && !repeatsPendingTool ? (
               <>
                 <div className="hover-list__row3">
                   <span className={`hover-list__tool-label${session.lastToolName.startsWith('Compacting') ? ' hover-list__tool-label--compact' : ''}`}>
@@ -1455,6 +1463,11 @@ function SessionCard({
   )
 }
 
+function sessionTitleButtons(list: HTMLDivElement) {
+  return Array.from(list.querySelectorAll<HTMLButtonElement>('[data-session-title-id]'))
+    .filter((button) => !button.closest('[inert]'))
+}
+
 export function HoverList({
   sessions,
   onSessionClick,
@@ -1463,6 +1476,8 @@ export function HoverList({
   onInputDraftStateChange,
   focusFilteredEmpty = false,
   hideBrandFooter = false,
+  restoreFocusTo,
+  onFocusRestored,
 }: HoverListProps) {
   const { t } = useTranslation()
   const isPresent = useIsPresent()
@@ -1477,6 +1492,7 @@ export function HoverList({
   const animDuration = (HOVER_SPEED_MS[hoverSpeed] ?? 0.2) * islandAnimationScale
 
   const [showAll, setShowAll] = useState(false)
+  const listRef = useRef<HTMLDivElement>(null)
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const selectedSessionIdRef = useRef<string | null>(null)
 
@@ -1488,8 +1504,18 @@ export function HoverList({
   }, [sessions])
 
   const totalSessions = sorted.length
+  const restoreIndex = restoreFocusTo ? sorted.findIndex(({ id }) => id === restoreFocusTo) : -1
+  if (!showAll && maxVisibleSessions > 0 && restoreIndex >= maxVisibleSessions) setShowAll(true)
   const isLimited = maxVisibleSessions > 0 && !showAll && totalSessions > maxVisibleSessions
   const visibleSessions = isLimited ? sorted.slice(0, maxVisibleSessions) : sorted
+
+  useLayoutEffect(() => {
+    if (!isPresent || restoreFocusTo === undefined || !listRef.current) return
+    const titles = sessionTitleButtons(listRef.current)
+    const target = titles.find((button) => button.dataset.sessionTitleId === restoreFocusTo) ?? titles[0] ?? listRef.current
+    target.focus()
+    onFocusRestored?.()
+  }, [isPresent, onFocusRestored, restoreFocusTo])
 
   useLayoutEffect(() => {
     if (!isPresent || visibleSessions.length === 0) return
@@ -1497,21 +1523,35 @@ export function HoverList({
     const handler = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || isComposingKey(event)) return
       const target = event.target
-      if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) return
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return
+      const control = target instanceof Element ? target.closest('button, [role="button"], a[href]') : null
 
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault()
-        const currentIndex = visibleSessions.findIndex((session) => session.id === selectedSessionIdRef.current)
+        const list = listRef.current
+        if (!list) return
+        const focusedTitle = control instanceof HTMLButtonElement && list.contains(control) && !control.closest('[inert]')
+          ? control.dataset.sessionTitleId
+          : undefined
+        if (control && focusedTitle === undefined) return
+
+        const currentId = focusedTitle ?? selectedSessionIdRef.current
+        const currentIndex = visibleSessions.findIndex((session) => session.id === currentId)
         const step = event.key === 'ArrowDown' ? 1 : -1
         const nextIndex = Math.max(0, Math.min(currentIndex + step, visibleSessions.length - 1))
         const nextId = visibleSessions[nextIndex].id
+        if (focusedTitle !== undefined) {
+          const nextTitle = sessionTitleButtons(list).find((title) => title.dataset.sessionTitleId === nextId)
+          if (!nextTitle) return
+          nextTitle.focus()
+        }
+        event.preventDefault()
         selectedSessionIdRef.current = nextId
         setSelectedSessionId(nextId)
         return
       }
 
       if (event.key === 'Enter') {
-        if (target instanceof HTMLElement && target.closest('button, [role="button"], a[href]')) return
+        if (control) return
         const id = selectedSessionIdRef.current
         if (id === null || !visibleSessions.some((session) => session.id === id)) return
         event.preventDefault()
@@ -1526,7 +1566,7 @@ export function HoverList({
 
   if (sorted.length === 0) {
     return (
-      <div className="hover-list__empty">
+      <div className="hover-list__empty" ref={listRef} tabIndex={-1}>
         <div className="hover-list__empty-orbit" aria-hidden>
           <span className="hover-list__empty-pulse" />
           <img className="hover-list__empty-logo" src={emptyLogoSrc} alt="" />
@@ -1554,7 +1594,7 @@ export function HoverList({
   }
 
   return (
-    <div className="hover-list">
+    <div className="hover-list" ref={listRef} tabIndex={-1}>
       {hookNotification && (
         <div className={`hover-list__hook-notice hover-list__hook-notice--${hookNotification}`}>
           <span className="hover-list__hook-dot" />

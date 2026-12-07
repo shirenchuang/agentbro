@@ -4,7 +4,10 @@
 use super::{
     hook_manager, profiles, AdapterStatus, AgentAdapter, AgentEvent, QuestionItem, QuestionOption,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Settings file AgentBro writes hooks into when an instance does not select its own.
+const DEFAULT_SETTINGS_FILE: &str = "settings.json";
 
 /// Resolve Claude Code's config root, honoring the `CLAUDE_CONFIG_DIR` override
 /// that Claude Code itself respects. Falls back to `~/.claude`.
@@ -57,6 +60,10 @@ fn config_dir_from_login_shell() -> Option<PathBuf> {
 /// Claude Code adapter implementation
 pub struct ClaudeCodeAdapter {
     config_root: PathBuf,
+    /// Settings JSON file this instance installs hooks into. `None` keeps the
+    /// default `<config_root>/settings.json`; a custom Claude Code launcher can
+    /// select a separate file through `--settings`.
+    settings_file: Option<PathBuf>,
     label: String,
     status: AdapterStatus,
     /// True for the default `~/.claude` instance. The primary instance omits the
@@ -80,6 +87,7 @@ impl ClaudeCodeAdapter {
 
         Self {
             config_root,
+            settings_file: None,
             label: "Claude Code".into(),
             status,
             primary: true,
@@ -88,6 +96,15 @@ impl ClaudeCodeAdapter {
 
     /// Create an adapter for a custom engine instance path
     pub fn with_config_root(config_root: PathBuf, label: String) -> Self {
+        Self::with_config_root_and_settings_file(config_root, label, None)
+    }
+
+    /// Create an adapter for a custom engine instance with an explicit Settings file
+    pub fn with_config_root_and_settings_file(
+        config_root: PathBuf,
+        label: String,
+        settings_file: Option<PathBuf>,
+    ) -> Self {
         let status = if Self::is_claude_code_installed() {
             AdapterStatus::Available
         } else {
@@ -96,10 +113,26 @@ impl ClaudeCodeAdapter {
 
         Self {
             config_root,
+            settings_file,
             label,
             status,
             primary: false,
         }
+    }
+
+    /// Build an adapter for a stored engine instance, resolving its Settings file
+    /// against the instance's configuration root.
+    pub fn for_engine_instance(
+        config_root: PathBuf,
+        label: String,
+        settings_file: Option<&str>,
+    ) -> Result<Self, String> {
+        let resolved = resolve_settings_file(&config_root, settings_file)?;
+        Ok(Self::with_config_root_and_settings_file(
+            config_root,
+            label,
+            Some(resolved),
+        ))
     }
 
     /// Get the config root path for this instance
@@ -122,9 +155,34 @@ impl ClaudeCodeAdapter {
         super::executable::command_exists("claude")
     }
 
-    /// Get the settings.json path for this instance
-    fn settings_path(&self) -> PathBuf {
-        self.config_root.join("settings.json")
+    /// Get the Settings JSON path this instance installs hooks into
+    pub fn settings_path(&self) -> PathBuf {
+        self.settings_file
+            .clone()
+            .unwrap_or_else(|| self.config_root.join(DEFAULT_SETTINGS_FILE))
+    }
+
+    /// The default file an older build wrote into when this instance selects a
+    /// separate Settings file. Hooks left there are migrated or removed so the
+    /// instance never ends up running a duplicate hook.
+    fn legacy_settings_path(&self) -> Option<PathBuf> {
+        let default = self.config_root.join(DEFAULT_SETTINGS_FILE);
+        (self.settings_path() != default).then_some(default)
+    }
+
+    /// Remove AgentBro hooks from every Settings file this instance owns.
+    fn remove_hooks_from_managed_paths(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let profile = profiles::claude_code_profile();
+        profiles::uninstall_at(&profile, &self.settings_path())?;
+        if let Some(legacy) = self.legacy_settings_path() {
+            if let Err(error) = profiles::uninstall_at(&profile, &legacy) {
+                log::warn!(
+                    "Failed to remove the legacy Claude Code hook from {}: {error}",
+                    legacy.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Build the hook command string and stamp instance metadata into the bridge env.
@@ -185,12 +243,25 @@ impl AgentAdapter for ClaudeCodeAdapter {
         )?;
         Self::cleanup_old_python_hook();
 
+        // A selected Settings file replaces the default one: drop any hook an
+        // older build left in the default file so the instance never runs twice.
+        // Installing first keeps the previous configuration usable when the
+        // selected file cannot be written.
+        if let Some(legacy) = self.legacy_settings_path() {
+            if let Err(error) = profiles::uninstall_at(&profiles::claude_code_profile(), &legacy) {
+                log::warn!(
+                    "Failed to remove the legacy Claude Code hook from {}: {error}",
+                    legacy.display()
+                );
+            }
+        }
+
         log::info!("Claude Code hooks installed successfully");
         Ok(())
     }
 
     fn remove_hooks(&self) -> Result<(), Box<dyn std::error::Error>> {
-        profiles::uninstall_at(&profiles::claude_code_profile(), &self.settings_path())?;
+        self.remove_hooks_from_managed_paths()?;
 
         // Also clean up old Python hook if present
         Self::cleanup_old_python_hook();
@@ -316,7 +387,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 tool_name,
                 tool_input,
                 tool_target: tool_target.clone(),
-                status: "success".to_string(),
+                status: super::post_tool_status(raw),
             }),
             "PostToolUseFailure" => Ok(AgentEvent::ToolUse {
                 session_id,
@@ -467,22 +538,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 })
             }
             "RateLimitsUpdate" | "StatusLineUpdate" => {
-                let rate_limits = raw
-                    .get("rateLimits")
-                    .or_else(|| raw.get("rate_limits"))
-                    .ok_or_else(|| "missing rate limits".to_string())?;
+                let rate_limits = raw.get("rateLimits").or_else(|| raw.get("rate_limits"));
                 let five_hour = rate_limits
-                    .get("fiveHour")
-                    .or_else(|| rate_limits.get("five_hour"))
-                    .ok_or_else(|| "missing five-hour rate limit".to_string())?;
+                    .and_then(|limits| limits.get("fiveHour").or_else(|| limits.get("five_hour")));
                 let seven_day = rate_limits
-                    .get("sevenDay")
-                    .or_else(|| rate_limits.get("seven_day"))
-                    .ok_or_else(|| "missing seven-day rate limit".to_string())?;
-                let five_hour_usage = percentage_value(five_hour);
-                let seven_day_usage = percentage_value(seven_day);
-                let five_hour_remaining = remaining_label(five_hour);
-                let seven_day_remaining = remaining_label(seven_day);
+                    .and_then(|limits| limits.get("sevenDay").or_else(|| limits.get("seven_day")));
+                let five_hour_usage = five_hour.map(percentage_value);
+                let five_hour_remaining = five_hour.map(remaining_label);
+                let seven_day_usage = seven_day.map(percentage_value);
+                let seven_day_remaining = seven_day.map(remaining_label);
                 let status_line_text = raw
                     .get("statusLineText")
                     .or_else(|| raw.get("status_line_text"))
@@ -639,155 +703,19 @@ impl AgentAdapter for ClaudeCodeAdapter {
                     .unwrap_or("Compacting context")
                     .to_string(),
             }),
-            "beforeShellExecution" => {
-                let command = raw
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_input")
-                            .and_then(|v| v.get("command"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                Ok(AgentEvent::ShellExecutionStart {
-                    session_id,
-                    command,
-                    cwd: cwd.clone(),
-                })
-            }
-            "afterShellExecution" => {
-                let command = raw
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_input")
-                            .and_then(|v| v.get("command"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                let exit_code = raw
-                    .get("exit_code")
-                    .and_then(|v| v.as_i64())
-                    .or_else(|| {
-                        raw.get("tool_result")
-                            .and_then(|r| r.get("exit_code"))
-                            .and_then(|v| v.as_i64())
-                    })
-                    .map(|v| v as i32);
-                let stdout = raw
-                    .get("stdout")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_result")
-                            .and_then(|r| r.get("stdout"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .map(|s| s.to_string());
-                let stderr = raw
-                    .get("stderr")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        raw.get("tool_result")
-                            .and_then(|r| r.get("stderr"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .map(|s| s.to_string());
-                let duration_ms = raw.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(AgentEvent::ShellExecutionEnd {
-                    session_id,
-                    command,
-                    exit_code,
-                    stdout,
-                    stderr,
-                    duration_ms,
-                })
-            }
-            "beforeMCPExecution" => {
-                let server_name = raw
-                    .get("mcp_server")
-                    .or_else(|| raw.get("server_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mcp_tool_name = raw
-                    .get("mcp_tool")
-                    .or_else(|| raw.get("tool_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let arguments = raw
-                    .get("mcp_arguments")
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                Ok(AgentEvent::MCPExecutionStart {
-                    session_id,
-                    server_name,
-                    tool_name: mcp_tool_name,
-                    arguments,
-                })
-            }
-            "afterMCPExecution" => {
-                let server_name = raw
-                    .get("mcp_server")
-                    .or_else(|| raw.get("server_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mcp_tool_name = raw
-                    .get("mcp_tool")
-                    .or_else(|| raw.get("tool_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let result = raw.get("mcp_result").map(|v| v.to_string());
-                let error = raw
-                    .get("mcp_error")
-                    .or_else(|| raw.get("error"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let duration_ms = raw.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(AgentEvent::MCPExecutionEnd {
-                    session_id,
-                    server_name,
-                    tool_name: mcp_tool_name,
-                    result,
-                    error,
-                    duration_ms,
-                })
-            }
-            "afterAgentResponse" => {
-                let content = raw
-                    .get("response_content")
-                    .or_else(|| raw.get("text"))
-                    .or_else(|| raw.get("content"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let ct = raw
-                    .get("content_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("text")
-                    .to_string();
-                Ok(AgentEvent::AgentResponse {
-                    session_id,
-                    content,
-                    content_type: ct,
-                })
-            }
-            "afterAgentThought" => {
-                let thought = raw
-                    .get("thought_content")
-                    .or_else(|| raw.get("thought"))
-                    .or_else(|| raw.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Ok(AgentEvent::AgentThought {
-                    session_id,
-                    thought,
-                })
+            "beforeShellExecution"
+            | "afterShellExecution"
+            | "beforeMCPExecution"
+            | "afterMCPExecution"
+            | "afterAgentResponse"
+            | "afterAgentThought" => {
+                match super::parse_cursor_execution_event(raw, event, &session_id, &cwd) {
+                    Some(parsed) => Ok(parsed),
+                    None => Ok(AgentEvent::Processing {
+                        session_id,
+                        description: format!("Event: {}", event),
+                    }),
+                }
             }
             _ => Ok(AgentEvent::Processing {
                 session_id,
@@ -984,6 +912,47 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     } else {
         PathBuf::from(path)
     }
+}
+
+/// Resolve the Settings JSON file for a Claude Code instance.
+///
+/// A missing or blank override falls back to `<config_root>/settings.json`.
+/// `~` expands, absolute overrides are used as-is, and relative overrides
+/// resolve under `config_root` so the configured root keeps locating projects
+/// and sessions. Drive-relative overrides such as `C:settings.json` depend on
+/// the process working directory, so they are rejected instead of silently
+/// resolving to an unexpected file.
+pub fn resolve_settings_file(
+    config_root: &Path,
+    settings_file: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = settings_file
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(config_root.join(DEFAULT_SETTINGS_FILE));
+    };
+    if is_drive_relative(raw) {
+        return Err(format!(
+            "Ambiguous drive-relative Settings path \"{raw}\": use an absolute path or a path relative to the configuration root"
+        ));
+    }
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else {
+        Ok(config_root.join(expanded))
+    }
+}
+
+/// `C:settings.json` and `C:` are drive-relative: they resolve against the
+/// process working directory rather than the configuration root.
+fn is_drive_relative(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    !matches!(bytes.get(2), Some(b'/') | Some(b'\\'))
 }
 
 /// Send a message to a Claude Code session via tmux or direct TTY write
@@ -1307,6 +1276,157 @@ mod tests {
     }
 
     #[test]
+    fn resolve_settings_file_defaults_to_the_root_settings_file() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        assert_eq!(
+            resolve_settings_file(&root, None).expect("default"),
+            root.join("settings.json")
+        );
+        assert_eq!(
+            resolve_settings_file(&root, Some("   ")).expect("blank override"),
+            root.join("settings.json")
+        );
+    }
+
+    #[test]
+    fn resolve_settings_file_keeps_absolute_and_roots_relative_overrides() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        #[cfg(target_os = "windows")]
+        let absolute = "C:\\configs\\my settings.json";
+        #[cfg(not(target_os = "windows"))]
+        let absolute = "/etc/claude/my settings.json";
+        assert_eq!(
+            resolve_settings_file(&root, Some(absolute)).expect("absolute"),
+            PathBuf::from(absolute)
+        );
+        assert_eq!(
+            resolve_settings_file(&root, Some("profiles/自定义 settings.json")).expect("relative"),
+            root.join("profiles/自定义 settings.json")
+        );
+    }
+
+    #[test]
+    fn resolve_settings_file_expands_home() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        assert_eq!(
+            resolve_settings_file(&root, Some("~/自定义 settings.json")).expect("home"),
+            home.join("自定义 settings.json")
+        );
+    }
+
+    #[test]
+    fn resolve_settings_file_rejects_drive_relative_paths() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        for raw in ["C:settings.json", "c:profiles\\settings.json", "C:"] {
+            let error = resolve_settings_file(&root, Some(raw)).expect_err("drive-relative");
+            assert!(error.contains("drive-relative"), "{error}");
+        }
+        assert!(resolve_settings_file(&root, Some("C:\\configs\\settings.json")).is_ok());
+    }
+
+    #[test]
+    fn custom_instance_installs_into_the_selected_settings_file() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let selected = PathBuf::from("/tmp/agentbro-selected/自定义 settings.json");
+        let adapter = ClaudeCodeAdapter::with_config_root_and_settings_file(
+            root.clone(),
+            "My Engine".into(),
+            Some(selected.clone()),
+        );
+        assert_eq!(adapter.settings_path(), selected);
+        assert_eq!(adapter.hook_config_paths(), vec![selected]);
+        assert_eq!(
+            adapter.legacy_settings_path(),
+            Some(root.join("settings.json"))
+        );
+    }
+
+    #[test]
+    fn default_instance_owns_no_legacy_settings_file() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let adapter = ClaudeCodeAdapter::with_config_root(root.clone(), "My Engine".into());
+        assert_eq!(adapter.settings_path(), root.join("settings.json"));
+        assert_eq!(adapter.legacy_settings_path(), None);
+    }
+
+    #[test]
+    fn engine_instance_resolves_a_relative_settings_override() {
+        let root = PathBuf::from("/tmp/agentbro-root");
+        let adapter = ClaudeCodeAdapter::for_engine_instance(
+            root.clone(),
+            "My Engine".into(),
+            Some("launcher settings.json"),
+        )
+        .expect("relative override resolves");
+        assert_eq!(adapter.settings_path(), root.join("launcher settings.json"));
+    }
+
+    #[test]
+    fn removing_hooks_clears_the_selected_and_legacy_settings_files() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = root.join("settings.json");
+        let selected = fixture.path().join("自定义 settings.json");
+
+        for path in [&legacy, &selected] {
+            hook_manager::write_json_config(
+                path,
+                &json!({
+                    "model": "opus",
+                    "hooks": {
+                        "Stop": [
+                            { "hooks": [{ "type": "command", "command": "/usr/bin/env agentbro-bridge --source claude-code --event Stop" }] },
+                            { "hooks": [{ "type": "command", "command": "echo unrelated" }] }
+                        ]
+                    }
+                }),
+            )
+            .unwrap();
+        }
+
+        let adapter = ClaudeCodeAdapter::with_config_root_and_settings_file(
+            root.clone(),
+            "My Engine".into(),
+            Some(selected.clone()),
+        );
+        adapter
+            .remove_hooks_from_managed_paths()
+            .expect("remove hooks");
+
+        for path in [&legacy, &selected] {
+            let content = std::fs::read_to_string(path).unwrap();
+            assert!(
+                !content.contains("agentbro-bridge"),
+                "{path:?} still carries our hook"
+            );
+            assert!(
+                content.contains("echo unrelated"),
+                "{path:?} lost an unrelated hook"
+            );
+            assert!(content.contains("opus"), "{path:?} lost user settings");
+        }
+    }
+
+    #[test]
+    fn removing_hooks_tolerates_missing_settings_files() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let adapter = ClaudeCodeAdapter::with_config_root_and_settings_file(
+            root,
+            "My Engine".into(),
+            Some(fixture.path().join("missing settings.json")),
+        );
+        adapter
+            .remove_hooks_from_managed_paths()
+            .expect("missing files are fine");
+    }
+
+    #[test]
     fn parses_stop_as_assistant_response_complete() {
         let adapter = ClaudeCodeAdapter::new();
         let event = adapter
@@ -1529,11 +1649,62 @@ mod tests {
                 cache_ttl_ms,
             } => {
                 assert_eq!(session_id, "session-1");
-                assert_eq!(five_hour_usage, 42.0);
-                assert_eq!(five_hour_remaining, "1h20m");
-                assert_eq!(seven_day_usage, 7.0);
-                assert_eq!(seven_day_remaining, "6d3h");
+                assert_eq!(five_hour_usage, Some(42.0));
+                assert_eq!(five_hour_remaining.as_deref(), Some("1h20m"));
+                assert_eq!(seven_day_usage, Some(7.0));
+                assert_eq!(seven_day_remaining.as_deref(), Some("6d3h"));
                 assert_eq!(status_line_text.as_deref(), Some("5h 42%"));
+                assert_eq!(total_input_tokens, Some(12000));
+                assert_eq!(total_output_tokens, Some(3000));
+                assert_eq!(context_window_size, Some(200000));
+                assert_eq!(context_used_percentage, Some(7.5));
+                assert_eq!(last_main_agent_at, Some(1778640000000));
+                assert_eq!(cache_ttl_ms, Some(300000));
+            }
+            other => panic!("expected RateLimitUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_status_line_without_rate_limits() {
+        let adapter = ClaudeCodeAdapter::new();
+        let event = adapter
+            .parse_event(&json!({
+                "event": "StatusLineUpdate",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "statusLineText": "ctx 7%",
+                "contextWindow": {
+                    "totalInputTokens": 12000,
+                    "totalOutputTokens": 3000,
+                    "contextWindowSize": 200000,
+                    "usedPercentage": 7.5
+                },
+                "lastMainAgentAt": 1778640000000_i64,
+                "cacheTTLMs": 300000_i64
+            }))
+            .expect("StatusLineUpdate without rate limits should parse");
+
+        match event {
+            AgentEvent::RateLimitUpdate {
+                five_hour_usage,
+                five_hour_remaining,
+                seven_day_usage,
+                seven_day_remaining,
+                status_line_text,
+                total_input_tokens,
+                total_output_tokens,
+                context_window_size,
+                context_used_percentage,
+                last_main_agent_at,
+                cache_ttl_ms,
+                ..
+            } => {
+                assert_eq!(five_hour_usage, None);
+                assert_eq!(five_hour_remaining, None);
+                assert_eq!(seven_day_usage, None);
+                assert_eq!(seven_day_remaining, None);
+                assert_eq!(status_line_text.as_deref(), Some("ctx 7%"));
                 assert_eq!(total_input_tokens, Some(12000));
                 assert_eq!(total_output_tokens, Some(3000));
                 assert_eq!(context_window_size, Some(200000));
@@ -1651,5 +1822,149 @@ mod tests {
             }
             other => panic!("expected AskQuestion, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn post_tool_use_reports_error_when_the_bridge_marks_a_failure() {
+        let adapter = ClaudeCodeAdapter::new();
+        let event = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "PostToolUse",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "tool": "Bash",
+                "tool_input": {"command": "false"},
+                "tool_error": "exit status 1"
+            }))
+            .expect("parse");
+        match event {
+            AgentEvent::ToolUse { status, .. } => assert_eq!(status, "error"),
+            other => panic!("expected ToolUse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn post_tool_use_reports_success_without_a_tool_error() {
+        let adapter = ClaudeCodeAdapter::new();
+        let event = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "PostToolUse",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "tool": "Read",
+                "tool_input": {"file_path": "src/main.rs"},
+                "tool_response": {"exit_code": 0}
+            }))
+            .expect("parse");
+        match event {
+            AgentEvent::ToolUse { status, .. } => assert_eq!(status, "success"),
+            other => panic!("expected ToolUse, got {other:?}"),
+        }
+    }
+
+    /// The six Cursor-shaped hook events are parsed by a shared helper now, so
+    /// this pins the behaviour the Claude Code adapter had inline before.
+    #[test]
+    fn parses_cursor_shaped_execution_events() {
+        let adapter = ClaudeCodeAdapter::new();
+        let shell_start = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "beforeShellExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "command": "ls -la"
+            }))
+            .expect("parse");
+        assert!(matches!(
+            shell_start,
+            AgentEvent::ShellExecutionStart { command, cwd, .. }
+                if command == "ls -la" && cwd == "/tmp/project"
+        ));
+
+        let shell_end = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterShellExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "command": "ls -la",
+                "tool_result": {"stdout": "ok", "stderr": "", "exit_code": 0},
+                "duration_ms": 12
+            }))
+            .expect("parse");
+        assert!(matches!(
+            shell_end,
+            AgentEvent::ShellExecutionEnd { exit_code, duration_ms, .. }
+                if exit_code == Some(0) && duration_ms == 12
+        ));
+
+        let mcp_start = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "beforeMCPExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "mcp_server": "docs",
+                "mcp_tool": "search",
+                "mcp_arguments": {"query": "rust"}
+            }))
+            .expect("parse");
+        assert!(matches!(
+            mcp_start,
+            AgentEvent::MCPExecutionStart { server_name, tool_name, .. }
+                if server_name == "docs" && tool_name == "search"
+        ));
+
+        let mcp_end = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterMCPExecution",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "mcp_server": "docs",
+                "mcp_tool": "search",
+                "mcp_result": {"hits": 2},
+                "mcp_error": "boom",
+                "duration_ms": 7
+            }))
+            .expect("parse");
+        assert!(matches!(
+            mcp_end,
+            AgentEvent::MCPExecutionEnd { error, duration_ms, .. }
+                if error.as_deref() == Some("boom") && duration_ms == 7
+        ));
+
+        let response = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterAgentResponse",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "response_content": "done",
+                "content_type": "markdown"
+            }))
+            .expect("parse");
+        assert!(matches!(
+            response,
+            AgentEvent::AgentResponse { content, content_type, .. }
+                if content == "done" && content_type == "markdown"
+        ));
+
+        let thought = adapter
+            .parse_event(&json!({
+                "agent": "claude-code",
+                "event": "afterAgentThought",
+                "session_id": "session-1",
+                "cwd": "/tmp/project",
+                "thought_content": "thinking"
+            }))
+            .expect("parse");
+        assert!(matches!(
+            thought,
+            AgentEvent::AgentThought { thought, .. } if thought == "thinking"
+        ));
     }
 }

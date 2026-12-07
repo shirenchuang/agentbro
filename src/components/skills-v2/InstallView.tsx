@@ -10,6 +10,7 @@ import type { AddCenterSkillInput, AddCenterSkillPreview, AddCenterSkillDecision
 import type { MarketplaceBatchProgress, MarketplaceSkill, MarketplaceSkillDetail, GitHubRepoPreview } from '../../services/skillApiV2'
 import { AdoptDialog } from './AdoptDialog'
 import { AgentIconBadge } from './AgentIconBadge'
+import { SkillPathButton } from './SkillPathButton'
 import { PreviewDialog } from './PreviewDialog'
 import { RemoteSourcePicker, type RemoteSourcePickerKind } from './RemoteSourcePicker'
 import { SlideOver } from './SlideOver'
@@ -3231,27 +3232,6 @@ function AgentSkillDetail({ row, importing, opening, deleting, onClose, onAdopt,
   const agent = row?.agent
   const item = row?.item
   const canDelete = Boolean(row && item?.managed && item.targetId)
-  const [revealBusy, setRevealBusy] = useState(false)
-  const [revealError, setRevealError] = useState<string | null>(null)
-
-  useEffect(() => {
-    setRevealBusy(false)
-    setRevealError(null)
-  }, [item?.path])
-
-  const revealInFinder = async () => {
-    if (!item) return
-    setRevealBusy(true)
-    setRevealError(null)
-    try {
-      await skillApiV2.revealPath(item.path)
-    } catch (e) {
-      setRevealError(`无法在 Finder 中打开：${String(e)}`)
-    } finally {
-      setRevealBusy(false)
-    }
-  }
-
   return (
     <SlideOver
       open={!!row}
@@ -3270,9 +3250,9 @@ function AgentSkillDetail({ row, importing, opening, deleting, onClose, onAdopt,
             >
               {importing || opening ? '准备中…' : canBatchAdopt(item) ? '接管到中心库' : item.status === 'conflict' ? '处理冲突' : item.managed ? '已被管理' : '无法接管'}
             </button>
-            <button className="sm2__btn sm2__btn--ghost" disabled={revealBusy} onClick={() => void revealInFinder()}>
-              {revealBusy ? '打开中…' : '打开目录 ↗'}
-            </button>
+            <SkillPathButton path={item.path} action="reveal" className="sm2__btn sm2__btn--ghost">
+              打开目录 ↗
+            </SkillPathButton>
             {canDelete && row && (
               <button className="sm2__btn sm2__btn--danger" disabled={importing || opening || deleting} onClick={() => onDelete(row)}>
                 {deleting ? '删除中…' : '删除分发'}
@@ -3282,12 +3262,7 @@ function AgentSkillDetail({ row, importing, opening, deleting, onClose, onAdopt,
         ) : undefined
       }
     >
-      {agent && item && (
-        <>
-          {revealError && <div className="sm2__error" style={{ margin: 0 }}>{revealError}</div>}
-          <AgentSkillDetailBody key={`${agent.agentId}:${item.id}:${item.path}`} agent={agent} item={item} />
-        </>
-      )}
+      {agent && item && <AgentSkillDetailBody key={`${agent.agentId}:${item.id}:${item.path}`} agent={agent} item={item} />}
     </SlideOver>
   )
 }
@@ -3307,6 +3282,7 @@ function AgentSkillDetailBody({ agent, item }: { agent: AgentSkillInventoryAgent
     loading: true,
     error: null,
   })
+  const fileRequest = useRef(0)
   const tabs: Array<{ id: AgentSkillDetailTab; label: string }> = [
     { id: 'overview', label: '概览' },
     { id: 'files', label: '文件' },
@@ -3318,6 +3294,7 @@ function AgentSkillDetailBody({ agent, item }: { agent: AgentSkillInventoryAgent
 
   useEffect(() => {
     let alive = true
+    fileRequest.current += 1
     Promise.allSettled([
       skillApiV2.readFileTree(item.path),
       skillApiV2.readFileContent(skillMdPath),
@@ -3344,24 +3321,28 @@ function AgentSkillDetailBody({ agent, item }: { agent: AgentSkillInventoryAgent
   }, [item.path, skillMdPath])
 
   const loadFile = (path: string) => {
+    const request = ++fileRequest.current
     setActiveFile(path)
     setFileViewMode(isMarkdownPath(path) ? 'preview' : 'source')
     setFileLoading(true)
     skillApiV2
       .readFileContent(path)
       .then((content) => {
+        if (request !== fileRequest.current) return
         setFileContent(content)
         if (path === skillMdPath) {
           setDoc({ content, loading: false, error: null })
         }
       })
       .catch((e) => {
+        if (request !== fileRequest.current) return
         setFileContent(`无法读取文件：${e}`)
         if (path === skillMdPath) {
           setDoc({ content: '', loading: false, error: String(e) })
         }
       })
       .finally(() => {
+        if (request !== fileRequest.current) return
         setFileLoading(false)
       })
   }

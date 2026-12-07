@@ -5,7 +5,94 @@
 
 use crate::agents::workbuddy::WorkBuddyEdition;
 use crate::skills::{agent_paths, registry};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub(super) const SKILL_CLEANUP_DIRECTORY_CHANGED: &str = "SKILL_AGENT_CLEANUP_DIRECTORY_CHANGED";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillDirectory {
+    pub path: String,
+    pub resolved_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillCleanupReview {
+    pub agent_id: String,
+    pub directories: Vec<AgentSkillDirectory>,
+}
+
+impl AgentSkillDirectory {
+    fn resolve(path: PathBuf) -> Self {
+        let resolved_path = path
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir())
+            .map(|path| path.to_string_lossy().into_owned());
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            resolved_path,
+        }
+    }
+
+    fn shares_directory(&self, other: &Self) -> bool {
+        match (&self.resolved_path, &other.resolved_path) {
+            (Some(left), Some(right)) => left == right,
+            _ => self.path == other.path,
+        }
+    }
+
+    pub(super) fn contains_entry(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        match (&self.resolved_path, parent.canonicalize()) {
+            (Some(root), Ok(parent)) => parent.starts_with(root),
+            (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                parent == Path::new(&self.path)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn owned_skill_directories(home: &Path, agent_id: &str) -> Vec<AgentSkillDirectory> {
+    agent_owned_skill_dirs(home, agent_id)
+        .into_iter()
+        .map(AgentSkillDirectory::resolve)
+        .collect()
+}
+
+pub(crate) fn verify_skill_cleanup_review(
+    home: &Path,
+    review: &AgentSkillCleanupReview,
+) -> Result<(), String> {
+    let current = owned_skill_directories(home, &review.agent_id);
+    if current != review.directories {
+        return Err(SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+    }
+    let shared = managed_agent_ids()
+        .into_iter()
+        .chain(
+            agent_paths::known_agent_ids()
+                .iter()
+                .map(|id| (*id).to_string()),
+        )
+        .filter(|id| id != &review.agent_id)
+        .any(|id| {
+            owned_skill_directories(home, &id).iter().any(|other| {
+                current
+                    .iter()
+                    .any(|directory| directory.shares_directory(other))
+            })
+        });
+    if shared {
+        return Err(SKILL_CLEANUP_DIRECTORY_CHANGED.to_string());
+    }
+    Ok(())
+}
 
 pub struct AgentMeta {
     pub id: &'static str,

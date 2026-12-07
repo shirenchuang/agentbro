@@ -6,6 +6,7 @@ import { useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
 import { agentApi } from '../../services/agentApi'
 import { skillApiV2 } from '../../services/skillApiV2'
+import { SkillPathButton } from './SkillPathButton'
 import type {
   AgentSummary,
   ConflictBlocker,
@@ -1936,9 +1937,9 @@ function PackSyncConflictDialog({
           {blocker.existingPath && (
             <div className="sm2-distribute__path-row" style={{ marginTop: 8 }}>
               <code>{blocker.existingPath}</code>
-              <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(blocker.existingPath!)}>
+              <SkillPathButton path={blocker.existingPath} className="sm2__btn sm2__btn--ghost">
                 打开
-              </button>
+              </SkillPathButton>
             </div>
           )}
           <div className="sm2-distribute__decision-row" role="radiogroup" aria-label={`${blocker.agentId} 同步冲突处理方式`}>
@@ -2214,9 +2215,9 @@ function ApplyPackDialog({
           {blocker.existingPath && (
             <div className="sm2-distribute__path-row" style={{ marginTop: 8 }}>
               <code>{blocker.existingPath}</code>
-              <button type="button" className="sm2__btn sm2__btn--ghost" onClick={() => skillApiV2.openPath(blocker.existingPath!)}>
+              <SkillPathButton path={blocker.existingPath} className="sm2__btn sm2__btn--ghost">
                 打开
-              </button>
+              </SkillPathButton>
             </div>
           )}
           <div className="sm2-distribute__decision-row" role="radiogroup" aria-label={`${blocker.agentId} 阻止项处理方式`}>

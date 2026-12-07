@@ -39,6 +39,10 @@ pub struct EngineInstance {
     pub id: String,
     pub label: String,
     pub config_root: String,
+    /// Resolved Settings JSON file for this instance. `None` keeps the default
+    /// `<config_root>/settings.json` used by registrations from older builds.
+    #[serde(default)]
+    pub settings_file: Option<String>,
     pub enabled: bool,
 }
 
@@ -928,6 +932,7 @@ mod tests {
                     id: "work".into(),
                     label: "Work".into(),
                     config_root: "work-profile".into(),
+                    settings_file: None,
                     enabled: true,
                 }],
                 custom_hook_installs: vec![CustomHookInstall {

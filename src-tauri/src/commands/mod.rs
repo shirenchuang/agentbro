@@ -10,8 +10,9 @@ use crate::energy::{self, EnergyMode};
 use crate::hook_endpoint;
 use crate::hooks::conversation_parser::{
     all_projects_dirs, discover_antigravity_session_file, discover_codex_session_file,
-    discover_session_file_in_dirs, extract_subagents_from_transcript, ChatRole, MessageBlock,
-    ParsedMessage, TranscriptSubagentInfo,
+    discover_session_file_in_dirs, extract_subagents_from_transcript, select_chat_history_tail,
+    ChatHistorySlice, ChatRole, MessageBlock, ParsedMessage, TranscriptSubagentInfo,
+    ISLAND_DIALOG_MINIMUM, ISLAND_HISTORY_LIMIT,
 };
 use crate::hooks::diagnostics::DiagnosticRingBuffer;
 use crate::hooks::file_watcher::ConversationWatcher;
@@ -667,9 +668,7 @@ fn catalog_supported_agent_usage_providers(enabled: bool) -> Vec<UsageProviderSt
 
 fn opencode_usage_provider_status(enabled: bool) -> UsageProviderStatus {
     let home = dirs::home_dir();
-    let config_dir = home
-        .as_ref()
-        .map(|home| home.join(".config").join("opencode"));
+    let config_dir = Some(crate::skills::agent_paths::opencode_config_dir());
     let auth_path = home.as_ref().map(|home| {
         home.join(".local")
             .join("share")
@@ -2968,6 +2967,20 @@ fn open_codex_desktop_session(session: &SessionState) -> Result<(), String> {
         let _ = session;
         Err("Codex Desktop session jumping is only supported on macOS and Windows".to_string())
     }
+}
+
+#[tauri::command(async)]
+pub fn open_migrated_codex_thread(thread_id: String) -> Result<(), String> {
+    let id = uuid::Uuid::parse_str(&thread_id)
+        .map_err(|_| "Codex returned an invalid thread ID.".to_string())?
+        .to_string();
+    open_codex_desktop_session(&SessionState::new(
+        id,
+        "codex".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -5291,6 +5304,8 @@ pub async fn complete_first_run_setup(
     else {
         return Ok(state.config_store.get());
     };
+    #[cfg(target_os = "windows")]
+    crate::set_windows_first_run_settings_topmost(&app, false);
     if let Err(error) = sync_island_surface_options(
         app,
         &config,
@@ -5687,23 +5702,12 @@ pub async fn get_chat_history(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<ParsedMessage>, String> {
-    parse_session_messages_for_command(&state, &session_id, false).map(|history| history.messages)
+    parse_session_messages_for_command(&state, &session_id, false)
+        .await
+        .map(|history| history.messages)
 }
 
-/// Paginated slice of a session's chat history.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatHistorySlice {
-    pub messages: Vec<ParsedMessage>,
-    pub has_more: bool,
-    pub first_message_id: Option<String>,
-    pub total_count: usize,
-    pub transcript_path: Option<String>,
-}
-
-const DEFAULT_TAIL_LIMIT: usize = 50;
 const MAX_TAIL_LIMIT: usize = 500;
-const MAX_CONVERSATION_MINIMUM: usize = 10;
 
 #[tauri::command]
 pub async fn get_chat_history_tail(
@@ -5713,11 +5717,13 @@ pub async fn get_chat_history_tail(
     before_id: Option<String>,
     min_conversation_messages: Option<usize>,
 ) -> Result<ChatHistorySlice, String> {
-    let limit = limit.unwrap_or(DEFAULT_TAIL_LIMIT).clamp(1, MAX_TAIL_LIMIT);
+    let limit = limit
+        .unwrap_or(ISLAND_HISTORY_LIMIT)
+        .clamp(1, MAX_TAIL_LIMIT);
     let minimum = min_conversation_messages
         .unwrap_or(0)
-        .min(MAX_CONVERSATION_MINIMUM);
-    let history = parse_session_messages_for_command(&state, &session_id, minimum > 0)?;
+        .min(ISLAND_DIALOG_MINIMUM);
+    let history = parse_session_messages_for_command(&state, &session_id, minimum > 0).await?;
     let messages = &history.messages;
     let total_count = messages.len();
     let end = match before_id.as_deref() {
@@ -5741,50 +5747,6 @@ pub async fn get_chat_history_tail(
     })
 }
 
-fn select_chat_history_tail(
-    messages: &[ParsedMessage],
-    limit: usize,
-    minimum: usize,
-) -> (usize, Vec<ParsedMessage>) {
-    let start = messages.len().saturating_sub(limit);
-    let mut earlier = Vec::new();
-    if minimum > 0 && start > 0 {
-        let mut count = 0;
-        let mut newer_role = None;
-        for (index, message) in messages.iter().enumerate().rev() {
-            if count >= minimum {
-                break;
-            }
-            let has_dialog = message.blocks.iter().any(|block| match block {
-                MessageBlock::Text { text } => !text.trim().is_empty(),
-                MessageBlock::Image { source } => !source.is_empty(),
-                _ => false,
-            });
-            if !has_dialog {
-                continue;
-            }
-            // The Island folds consecutive assistant records into one bubble.
-            let starts_bubble = message.role == ChatRole::User || newer_role != Some(&message.role);
-            newer_role = Some(&message.role);
-            if starts_bubble {
-                count += 1;
-                if index < start {
-                    earlier.push((index, message));
-                }
-            }
-        }
-    }
-    let first_index = earlier.last().map_or(start, |(index, _)| *index);
-    let slice = earlier
-        .into_iter()
-        .rev()
-        .map(|(_, message)| message)
-        .chain(&messages[start..])
-        .cloned()
-        .collect();
-    (first_index, slice)
-}
-
 struct SessionMessagesResult {
     messages: Vec<ParsedMessage>,
     transcript_path: Option<PathBuf>,
@@ -5795,7 +5757,7 @@ fn resolve_transcript_path_for_session(
     session_id: &str,
 ) -> Option<PathBuf> {
     let session = state.session_store.get_session(session_id)?;
-    if session.wsl_distribution.is_some() {
+    if session.wsl_distribution.is_some() || session.agent_type == "zcode" {
         return None;
     }
     if matches!(
@@ -5834,17 +5796,35 @@ fn resolve_transcript_path_for_session(
     }
 }
 
-fn parse_session_messages_for_command(
+async fn parse_session_messages_for_command(
     state: &State<'_, AppState>,
     session_id: &str,
     include_all_history: bool,
 ) -> Result<SessionMessagesResult, String> {
     let session = state.session_store.get_session(session_id);
+    let is_zcode = session
+        .as_ref()
+        .is_some_and(|session| session.agent_type == "zcode");
+    if session.as_ref().is_some_and(|session| {
+        is_zcode
+            && session.wsl_distribution.is_none()
+            && session.remote_host_id.is_none()
+            && session.remote_host_name.is_none()
+    }) {
+        let messages = crate::hooks::zcode_history::read_local_messages(session_id).await;
+        if !messages.is_empty() {
+            return Ok(SessionMessagesResult {
+                messages,
+                transcript_path: None,
+            });
+        }
+    }
     let file_path = resolve_transcript_path_for_session(state, session_id);
 
     let Some(file_path) = file_path else {
         let raw_events = state.hook_server.raw_events_for_session(session_id);
         if raw_events.is_empty()
+            && !is_zcode
             && !session.as_ref().is_some_and(|session| {
                 session.remote_host_id.is_some() || session.remote_host_name.is_some()
             })
@@ -7035,6 +7015,7 @@ pub async fn add_engine_instance(
         id: id.clone(),
         label: label.clone(),
         config_root: config_root.clone(),
+        settings_file: None,
         enabled: true,
     };
 
@@ -7059,12 +7040,21 @@ pub async fn remove_engine_instance(state: State<'_, AppState>, id: String) -> R
     // Find the instance to remove hooks before deleting
     if let Some(inst) = config.engine_instances.iter().find(|i| i.id == id) {
         let root = crate::agents::claude_code::expand_tilde(&inst.config_root);
-        let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(
+        match crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
             root,
             inst.label.clone(),
-        );
-        if let Err(e) = adapter.remove_hooks() {
-            log::warn!("Failed to remove hooks for engine instance {}: {}", id, e);
+            inst.settings_file.as_deref(),
+        ) {
+            Ok(adapter) => {
+                if let Err(e) = adapter.remove_hooks() {
+                    log::warn!("Failed to remove hooks for engine instance {}: {}", id, e);
+                }
+            }
+            Err(e) => log::warn!(
+                "Failed to resolve Settings file for engine instance {}: {}",
+                id,
+                e
+            ),
         }
     }
 
@@ -7088,10 +7078,11 @@ pub async fn set_engine_instance_enabled(
     state.config_store.update(config)?;
 
     let root = crate::agents::claude_code::expand_tilde(&instance_snapshot.config_root);
-    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(
+    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
         root,
         instance_snapshot.label,
-    );
+        instance_snapshot.settings_file.as_deref(),
+    )?;
     let result = if enabled {
         adapter.install_hooks()
     } else {

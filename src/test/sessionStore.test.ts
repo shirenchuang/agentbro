@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useConfigStore } from '../stores/configStore'
 import { answerDisplayedPlan, answerDisplayedQuestion, useSessionStore } from '../stores/sessionStore'
 import type { SessionState } from '../types/agent'
@@ -177,6 +177,44 @@ describe('sessionStore backend overlays', () => {
     store.replaceAllSessions([stale])
     expect(getRequest(useSessionStore.getState().sessions.s1)).toBe('next')
     expect(useSessionStore.getState().activeOverlay?.type).toBe(kind)
+
+    const permission = { toolUseId: 'new-permission', toolName: 'Read', toolInput: 'notes.txt' }
+    store.replaceAllSessions([{ ...stale, phase: 'waiting_approval', pendingPermission: permission }])
+    expect(getRequest(useSessionStore.getState().sessions.s1)).toBe('next')
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toEqual(permission)
+    expect(useSessionStore.getState().overlayQueue).toContainEqual(expect.objectContaining({ data: permission }))
+  })
+
+  it('applies new and withdrawn requests alongside an acknowledged permission', () => {
+    const permission = { toolUseId: 'resolved', toolName: 'Read', toolInput: 'notes.txt' }
+    const question = { toolUseId: 'question', question: 'Continue?', options: ['Yes'] }
+    const approval = session({ phase: 'waiting_approval', pendingPermission: permission })
+    const store = useSessionStore.getState()
+    store.replaceAllSessions([approval])
+    store.clearPermission('s1', permission)
+
+    store.replaceAllSessions([{ ...approval, pendingQuestion: question, description: 'Waiting for input' }])
+    expect(useSessionStore.getState().sessions.s1).toMatchObject({
+      phase: 'waiting_input', pendingQuestion: question, description: 'Waiting for input',
+    })
+    expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
+    expect(useSessionStore.getState().activeOverlay?.data).toEqual(question)
+
+    store.replaceAllSessions([approval])
+    expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined()
+    expect(useSessionStore.getState().sessions.s1.phase).toBe('processing')
+    expect(useSessionStore.getState().activeOverlay).toBeNull()
+  })
+
+  it('keeps the waiting state when clearing a permission with a question still present', () => {
+    const permission = { toolUseId: 'permission', toolName: 'Read', toolInput: 'notes.txt' }
+    const question = { toolUseId: 'question', question: 'Continue?', options: ['Yes'] }
+    const store = useSessionStore.getState()
+    store.replaceAllSessions([session({ phase: 'waiting_approval', pendingPermission: permission, pendingQuestion: question })])
+    store.clearPermission('s1', permission)
+
+    expect(useSessionStore.getState().sessions.s1).toMatchObject({ phase: 'waiting_input', pendingQuestion: question })
+    expect(useSessionStore.getState().activeOverlay?.data).toEqual(question)
   })
 
   it('keeps acknowledged request IDs scoped to the session and interaction type', async () => {
@@ -1030,5 +1068,53 @@ describe('sessionStore backend overlays', () => {
     ])
 
     expect(useSessionStore.getState().sessionList.map((item) => item.id)).toEqual(['approval'])
+  })
+})
+
+describe('sessionStore mute expiry', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    useSessionStore.setState({ mutedSessions: {} })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('expires a single mute after the requested duration', () => {
+    useSessionStore.getState().muteSession('mute-single', 1000)
+    expect(useSessionStore.getState().mutedSessions['mute-single']).toBeDefined()
+
+    vi.advanceTimersByTime(1000)
+    expect(useSessionStore.getState().mutedSessions['mute-single']).toBeUndefined()
+  })
+
+  it('keeps a re-applied mute past the deadline of the cancelled mute', () => {
+    const { muteSession, unmuteSession } = useSessionStore.getState()
+
+    muteSession('mute-again')
+    vi.advanceTimersByTime(29 * 60 * 1000)
+    unmuteSession('mute-again')
+    muteSession('mute-again')
+
+    vi.advanceTimersByTime(5 * 60 * 1000)
+    expect(useSessionStore.getState().mutedSessions['mute-again']).toBeDefined()
+
+    vi.advanceTimersByTime(25 * 60 * 1000 + 1000)
+    expect(useSessionStore.getState().mutedSessions['mute-again']).toBeUndefined()
+  })
+
+  it('keeps a longer re-applied mute past the deadline of the cancelled mute', () => {
+    const { muteSession, unmuteSession } = useSessionStore.getState()
+
+    muteSession('mute-longer')
+    unmuteSession('mute-longer')
+    muteSession('mute-longer', 60 * 60 * 1000)
+
+    vi.advanceTimersByTime(31 * 60 * 1000)
+    expect(useSessionStore.getState().mutedSessions['mute-longer']).toBeDefined()
+
+    vi.advanceTimersByTime(30 * 60 * 1000)
+    expect(useSessionStore.getState().mutedSessions['mute-longer']).toBeUndefined()
   })
 })

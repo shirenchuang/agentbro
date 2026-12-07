@@ -1,6 +1,10 @@
 use crate::agents::{executable, AdapterStatus, AgentAdapter};
 use crate::commands::AppState;
 use crate::platform::process::background_tokio_command;
+use crate::skills::v2::{
+    agent_meta::{owned_skill_directories, AgentSkillDirectory},
+    fsutil,
+};
 use crate::skills::{agent_paths, registry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -15,6 +19,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{timeout, Duration};
 
+mod aider_installation;
 mod npm_installation;
 #[cfg(target_os = "windows")]
 mod windows_app_paths;
@@ -58,7 +63,7 @@ enum PackageOperationOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct AppUninstallTarget {
+pub struct ProgramUninstallTarget {
     path: String,
     identity: String,
 }
@@ -79,13 +84,16 @@ pub struct AgentProgramInfo {
     pub config_dir: Option<String>,
     pub app_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_uninstall: Option<AppUninstallTarget>,
+    pub app_uninstall: Option<ProgramUninstallTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aider_uninstall: Option<ProgramUninstallTarget>,
     pub download_url: Option<String>,
     pub install_command: Option<String>,
     pub update_command: Option<String>,
     pub uninstall_command: Option<String>,
     pub hooks_installed: bool,
     pub skills_dir: Option<String>,
+    pub skill_directories: Vec<AgentSkillDirectory>,
     pub is_custom: bool,
 }
 
@@ -225,9 +233,15 @@ pub async fn agent_install(
     state: State<'_, AppState>,
     agent_id: String,
 ) -> Result<(), String> {
-    run_agent_command(app, &state.adapters, &agent_id, "install", None, None)
-        .await
-        .map(|_| ())
+    run_agent_command(
+        app,
+        &state.adapters,
+        &agent_id,
+        "install",
+        ProgramOperationReview::default(),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -242,8 +256,10 @@ pub async fn agent_update(
         &state.adapters,
         &agent_id,
         "update",
-        expected_binary_path.as_deref(),
-        None,
+        ProgramOperationReview {
+            binary: expected_binary_path.as_deref(),
+            ..Default::default()
+        },
     )
     .await
     .map(|outcome| match outcome {
@@ -258,15 +274,19 @@ pub async fn agent_uninstall(
     state: State<'_, AppState>,
     agent_id: String,
     expected_binary_path: Option<String>,
-    expected_app: Option<AppUninstallTarget>,
+    expected_app: Option<ProgramUninstallTarget>,
+    expected_aider: Option<ProgramUninstallTarget>,
 ) -> Result<(), String> {
     run_agent_command(
         app,
         &state.adapters,
         &agent_id,
         "uninstall",
-        expected_binary_path.as_deref(),
-        expected_app.as_ref(),
+        ProgramOperationReview {
+            binary: expected_binary_path.as_deref(),
+            app: expected_app.as_ref(),
+            aider: expected_aider.as_ref(),
+        },
     )
     .await
     .map(|_| ())
@@ -340,10 +360,13 @@ pub async fn add_custom_agent(
 
 #[tauri::command]
 pub async fn update_custom_agent(
+    app: AppHandle,
+    state: State<'_, AppState>,
     agent_id: String,
     config: registry::UpdateCustomAgentConfig,
 ) -> Result<AgentProgramInfo, String> {
     let entry = registry::update_custom_agent(&agent_id, config)?;
+    sync_custom_claude_engine(&app, &state, &entry)?;
     Ok(info_for_custom_agent(entry))
 }
 
@@ -381,6 +404,10 @@ fn register_custom_claude_engine(
     if default_root.canonicalize().unwrap_or(default_root) == canonical_root {
         return Err("Use the built-in Claude Code agent for the default config root".to_string());
     }
+    let settings_file = crate::agents::claude_code::resolve_settings_file(
+        &config_root,
+        entry.settings_file.as_deref(),
+    )?;
     let mut config = state.config_store.get();
     if config.engine_instances.iter().any(|instance| {
         let existing = crate::agents::claude_code::expand_tilde(&instance.config_root);
@@ -391,10 +418,14 @@ fn register_custom_claude_engine(
             config_root.display()
         ));
     }
+    if let Some(conflict) = settings_file_conflict(&config, &config_root, &settings_file, None) {
+        return Err(conflict);
+    }
 
-    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(
+    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root_and_settings_file(
         config_root.clone(),
         entry.display_name.clone(),
+        Some(settings_file.clone()),
     );
     adapter.install_hooks().map_err(|error| error.to_string())?;
 
@@ -402,6 +433,7 @@ fn register_custom_claude_engine(
         id: entry.id.clone(),
         label: entry.display_name.clone(),
         config_root: config_root.display().to_string(),
+        settings_file: Some(settings_file.display().to_string()),
         enabled: true,
     });
     if let Err(error) = state.config_store.update(config) {
@@ -436,8 +468,11 @@ fn unregister_custom_claude_engine(
 
     if let Some(instance) = instance {
         let root = crate::agents::claude_code::expand_tilde(&instance.config_root);
-        let adapter =
-            crate::agents::claude_code::ClaudeCodeAdapter::with_config_root(root, instance.label);
+        let adapter = crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
+            root,
+            instance.label.clone(),
+            instance.settings_file.as_deref(),
+        )?;
         adapter.remove_hooks().map_err(|error| error.to_string())?;
         config
             .engine_instances
@@ -463,6 +498,168 @@ fn custom_claude_config_root(entry: &registry::CustomAgentEntry) -> Result<PathB
         ));
     }
     Ok(root)
+}
+
+/// Reject a Settings file that another engine instance already owns, or that
+/// another instance relies on as its default file: installing here would strip
+/// that instance's hooks while cleaning up the previous default file.
+fn settings_file_conflict(
+    config: &crate::config::AppConfig,
+    config_root: &Path,
+    settings_file: &Path,
+    ignore_id: Option<&str>,
+) -> Option<String> {
+    let own_default = config_root.join("settings.json");
+    for instance in &config.engine_instances {
+        if Some(instance.id.as_str()) == ignore_id {
+            continue;
+        }
+        let other_root = crate::agents::claude_code::expand_tilde(&instance.config_root);
+        let Ok(other_settings) = crate::agents::claude_code::resolve_settings_file(
+            &other_root,
+            instance.settings_file.as_deref(),
+        ) else {
+            continue;
+        };
+        if other_settings == settings_file {
+            return Some(format!(
+                "Claude Code Settings file {} is already used by engine {}",
+                settings_file.display(),
+                instance.label
+            ));
+        }
+        if other_root.join("settings.json") == settings_file {
+            return Some(format!(
+                "Claude Code Settings file {} is the default Settings file of engine {}",
+                settings_file.display(),
+                instance.label
+            ));
+        }
+        if settings_file != own_default && other_settings == own_default {
+            return Some(format!(
+                "Claude Code config root {} already provides the Settings file for engine {}",
+                config_root.display(),
+                instance.label
+            ));
+        }
+    }
+    None
+}
+
+/// Re-point an already registered engine instance after its registration changed,
+/// so Hook status, installation and removal keep using the same Settings file.
+fn sync_custom_claude_engine(
+    app: &AppHandle,
+    state: &AppState,
+    entry: &registry::CustomAgentEntry,
+) -> Result<(), String> {
+    if entry.category != CLAUDE_COMPATIBLE_CATEGORY {
+        return Ok(());
+    }
+
+    let mut config = state.config_store.get();
+    let Some(instance) = config
+        .engine_instances
+        .iter()
+        .find(|instance| instance.id == entry.id)
+        .cloned()
+    else {
+        return Ok(());
+    };
+
+    let config_root = custom_claude_config_root(entry)?;
+    let settings_file = crate::agents::claude_code::resolve_settings_file(
+        &config_root,
+        entry.settings_file.as_deref(),
+    )?;
+    let previous_root = crate::agents::claude_code::expand_tilde(&instance.config_root);
+    let previous_settings = crate::agents::claude_code::resolve_settings_file(
+        &previous_root,
+        instance.settings_file.as_deref(),
+    )?;
+    if previous_root == config_root
+        && previous_settings == settings_file
+        && instance.label == entry.display_name
+    {
+        return Ok(());
+    }
+    if let Some(conflict) =
+        settings_file_conflict(&config, &config_root, &settings_file, Some(&instance.id))
+    {
+        return Err(conflict);
+    }
+
+    // Install into the newly selected file first: when it cannot be written the
+    // previously working configuration stays usable.
+    let adapter = crate::agents::claude_code::ClaudeCodeAdapter::with_config_root_and_settings_file(
+        config_root.clone(),
+        entry.display_name.clone(),
+        Some(settings_file.clone()),
+    );
+    adapter.install_hooks().map_err(|error| error.to_string())?;
+
+    if previous_settings != settings_file {
+        let previous_adapter = crate::agents::claude_code::ClaudeCodeAdapter::for_engine_instance(
+            previous_root.clone(),
+            instance.label.clone(),
+            instance.settings_file.as_deref(),
+        )?;
+        if let Err(error) = previous_adapter.remove_hooks() {
+            log::warn!(
+                "Failed to remove hooks from the previous Claude Code Settings file for {}: {error}",
+                entry.display_name
+            );
+        }
+    } else {
+        let previous_default = previous_root.join("settings.json");
+        if previous_default != settings_file {
+            if let Err(error) = crate::agents::profiles::uninstall_at(
+                &crate::agents::profiles::claude_code_profile(),
+                &previous_default,
+            ) {
+                log::warn!(
+                    "Failed to remove hooks from the previous default Settings file {}: {error}",
+                    previous_default.display()
+                );
+            }
+        }
+    }
+
+    if let Some(target) = config
+        .engine_instances
+        .iter_mut()
+        .find(|engine| engine.id == instance.id)
+    {
+        target.label = entry.display_name.clone();
+        target.config_root = config_root.display().to_string();
+        target.settings_file = Some(settings_file.display().to_string());
+    }
+    state.config_store.update(config)?;
+    restart_conversation_watcher(app, state);
+    Ok(())
+}
+
+/// Resolve the Settings file a custom registration reports Hook status from.
+fn resolved_custom_settings_file(agent: &registry::CustomAgentEntry) -> Option<PathBuf> {
+    let root = agent
+        .config_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::agents::claude_code::expand_tilde);
+    match root {
+        Some(root) => {
+            crate::agents::claude_code::resolve_settings_file(&root, agent.settings_file.as_deref())
+                .ok()
+        }
+        None => agent
+            .settings_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(crate::agents::claude_code::expand_tilde)
+            .filter(|path| path.is_absolute()),
+    }
 }
 
 fn restart_conversation_watcher(app: &AppHandle, state: &AppState) {
@@ -568,6 +765,14 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
         meta.update_command = None;
         meta.uninstall_command = None;
     }
+    let aider = if let ("aider", Some(binary)) = (id.as_str(), binary_path.as_deref()) {
+        let installation = aider_installation::find(binary).await;
+        meta.package_manager = installation.as_ref().map(|owner| owner.manager_name());
+        meta.uninstall_command = None;
+        installation
+    } else {
+        None
+    };
     let app_path = match &meta.kind {
         AgentProgramKind::Cli => None,
         AgentProgramKind::App => installed_app_path(&id, &meta),
@@ -593,6 +798,7 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
     let paths = agent_paths::paths_for_agent(&id);
     let skill_path = paths.skill_dirs.first().map(PathBuf::as_path);
     let skills_dir = skill_path.map(|path| path.display().to_string());
+    let skill_directories = owned_skill_directories(&fsutil::home(), &id);
     let (installed_version, latest_version) = if let Some(launcher) = desktop_codex {
         (desktop_codex_version(launcher).await, None)
     } else if let Some(launcher) = native_claude {
@@ -603,6 +809,8 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
         })
         .await;
         (version, None)
+    } else if let Some(installation) = &aider {
+        (Some(installation.version().to_string()), None)
     } else if installed {
         version_info_for(
             &id,
@@ -619,6 +827,7 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
         versions_indicate_update(installed_version.as_deref(), latest_version.as_deref());
     let config_dir = match id.as_str() {
         "kimi" => Some(agent_paths::kimi_code_home().display().to_string()),
+        "opencode" => Some(agent_paths::opencode_config_dir().display().to_string()),
         "claude-code" | "deepseek-harness" | "qoder-cli" => skill_path
             .and_then(Path::parent)
             .map(|path| path.display().to_string()),
@@ -651,12 +860,17 @@ async fn info_for_agent_seed(seed: AgentProgramSeed, include_latest: bool) -> Ag
         config_dir,
         app_path: display_app_path,
         app_uninstall,
+        aider_uninstall: aider.as_ref().map(|owner| owner.target().clone()),
         download_url: meta.download_url.map(ToString::to_string),
         install_command: meta.install_command.map(ToString::to_string),
         update_command: meta.update_command.map(ToString::to_string),
-        uninstall_command: meta.uninstall_command.map(ToString::to_string),
+        uninstall_command: aider
+            .as_ref()
+            .map(|owner| owner.uninstall_display())
+            .or_else(|| meta.uninstall_command.map(ToString::to_string)),
         hooks_installed: seed.hooks_installed,
         skills_dir,
+        skill_directories,
         is_custom: false,
     }
 }
@@ -928,14 +1142,13 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
     let detected =
         skills_path.exists() || skills_path.parent().is_some_and(|parent| parent.exists());
     let hooks_installed = agent.category == CLAUDE_COMPATIBLE_CATEGORY
-        && agent
-            .settings_file
-            .as_deref()
-            .is_some_and(|path| crate::agents::hook_manager::has_agentbro_hooks(Path::new(path)));
+        && resolved_custom_settings_file(&agent)
+            .is_some_and(|path| crate::agents::hook_manager::has_agentbro_hooks(&path));
     let config_dir = agent
         .config_dir
         .clone()
         .unwrap_or_else(|| agent.global_skills_dir.clone());
+    let skill_directories = owned_skill_directories(&fsutil::home(), &agent.id);
     AgentProgramInfo {
         id: agent.id,
         display_name: agent.display_name,
@@ -954,12 +1167,14 @@ fn info_for_custom_agent(agent: registry::CustomAgentEntry) -> AgentProgramInfo 
         config_dir: Some(config_dir),
         app_path: None,
         app_uninstall: None,
+        aider_uninstall: None,
         download_url: None,
         install_command: None,
         update_command: None,
         uninstall_command: None,
         hooks_installed,
         skills_dir: Some(agent.global_skills_dir),
+        skill_directories,
         is_custom: true,
     }
 }
@@ -970,13 +1185,19 @@ fn claim_agent_package_operation() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|_| "agent_package_operation_in_progress".to_string())
 }
 
+#[derive(Default)]
+struct ProgramOperationReview<'a> {
+    binary: Option<&'a str>,
+    app: Option<&'a ProgramUninstallTarget>,
+    aider: Option<&'a ProgramUninstallTarget>,
+}
+
 async fn run_agent_command(
     app: AppHandle,
     _adapters: &[std::sync::Arc<dyn AgentAdapter>],
     agent_id: &str,
     operation: &str,
-    expected_binary_path: Option<&str>,
-    expected_app: Option<&AppUninstallTarget>,
+    review: ProgramOperationReview<'_>,
 ) -> Result<PackageOperationOutcome, String> {
     let meta = metadata_for(agent_id).ok_or_else(|| format!("Unknown agent: {agent_id}"))?;
     let _package_operation = claim_agent_package_operation()?;
@@ -995,8 +1216,7 @@ async fn run_agent_command(
         operation,
         &meta,
         installed_binary.as_deref(),
-        expected_binary_path,
-        expected_app,
+        review,
     )
     .await;
     let (stream, message) = match &result {
@@ -1022,19 +1242,20 @@ async fn execute_package_operation(
     operation: &str,
     meta: &ProgramMetadata,
     installed_binary: Option<&Path>,
-    expected_binary_path: Option<&str>,
-    expected_app: Option<&AppUninstallTarget>,
+    review: ProgramOperationReview<'_>,
 ) -> Result<PackageOperationOutcome, String> {
-    let npm = meta.reviewed_npm_installation(installed_binary, expected_binary_path)?;
+    let npm = meta.reviewed_npm_installation(installed_binary, review.binary)?;
+    let uninstall_aider = agent_id == "aider" && operation == "uninstall";
     if operation == "uninstall"
         && meta.kind == AgentProgramKind::App
         && meta.uninstall_command == Some(APP_TRASH_UNINSTALL_COMMAND)
     {
-        return trash_agent_app(app, agent_id, meta, expected_app)
+        return trash_agent_app(app, agent_id, meta, review.app)
             .await
             .map(PackageOperationOutcome::Completed);
     }
     if operation == "uninstall"
+        && !uninstall_aider
         && !program_is_installed_for_agent(
             agent_id,
             meta,
@@ -1053,8 +1274,16 @@ async fn execute_package_operation(
             CLAUDE_NATIVE_UPDATE_COMMAND.to_string(),
             native_claude_package_command(launcher, operation)?,
         )
-    } else if agent_id == "aider" && operation == "uninstall" {
-        aider_uninstall_command(RuntimePlatform::current(), executable::find_binary).await?
+    } else if uninstall_aider {
+        let detected = match installed_binary {
+            Some(launcher) => aider_installation::find(launcher).await,
+            None => None,
+        };
+        let installation = aider_installation::reviewed(detected, review.aider)?;
+        (
+            installation.uninstall_display(),
+            installation.uninstall_command(),
+        )
     } else {
         let mut command_line = match operation {
             "install" => meta.install_command,
@@ -1208,67 +1437,11 @@ fn native_claude_package_command(launcher: &Path, operation: &str) -> Result<Com
     Ok(command)
 }
 
-async fn aider_uninstall_command(
-    platform: RuntimePlatform,
-    find_binary: impl Fn(&str) -> Option<PathBuf>,
-) -> Result<(String, Command), String> {
-    let path = executable::augmented_path_env();
-    let python_launchers: &[&str] = if platform == RuntimePlatform::Windows {
-        &["python", "py", "python3"]
-    } else {
-        &["python3"]
-    };
-    let tool_managers = [
-        (
-            "uv",
-            &["tool", "list"][..],
-            &["tool", "uninstall", "aider-chat"][..],
-        ),
-        (
-            "pipx",
-            &["list", "--short"][..],
-            &["uninstall", "aider-chat"][..],
-        ),
-    ];
-    let pip_managers = python_launchers.iter().map(|&launcher| {
-        (
-            launcher,
-            &["-m", "pip", "show", "aider-chat"][..],
-            &["-m", "pip", "uninstall", "-y", "aider-chat"][..],
-        )
-    });
-    for (binary, probe_args, uninstall_args) in tool_managers.into_iter().chain(pip_managers) {
-        let Some(launcher) = find_binary(binary) else {
-            continue;
-        };
-        let is_pip = python_launchers.contains(&binary);
-        let command_for_launcher = || {
-            let mut command = package_command(&launcher, path.as_deref());
-            if is_pip && platform == RuntimePlatform::Windows {
-                command.env("PYTHON_MANAGER_AUTOMATIC_INSTALL", "false");
-            }
-            command
-        };
-        let mut probe = command_for_launcher();
-        let output = package_probe_output(probe.args(probe_args), Duration::from_secs(5)).await;
-        let package_found = output.is_ok_and(|output| {
-            output.status.success()
-                && (is_pip || String::from_utf8_lossy(&output.stdout).contains("aider-chat"))
-        });
-        if package_found {
-            let mut command = command_for_launcher();
-            command.args(uninstall_args);
-            return Ok((format!("{binary} {}", uninstall_args.join(" ")), command));
-        }
-    }
-    Err("Aider is present, but its package manager could not be determined".to_string())
-}
-
 async fn trash_agent_app(
     app: &AppHandle,
     agent_id: &str,
     meta: &ProgramMetadata,
-    expected_app: Option<&AppUninstallTarget>,
+    expected_app: Option<&ProgramUninstallTarget>,
 ) -> Result<&'static str, String> {
     let detected = installed_app_path(agent_id, meta)
         .as_deref()
@@ -1309,15 +1482,15 @@ async fn trash_agent_app(
 }
 
 fn reviewed_app_uninstall_target(
-    detected: Option<AppUninstallTarget>,
-    expected: Option<&AppUninstallTarget>,
-) -> Result<AppUninstallTarget, String> {
+    detected: Option<ProgramUninstallTarget>,
+    expected: Option<&ProgramUninstallTarget>,
+) -> Result<ProgramUninstallTarget, String> {
     detected.filter(|target| Some(target) == expected).ok_or_else(|| {
         "The desktop Agent application changed. Refresh Agent Management and review the installation again.".to_string()
     })
 }
 
-fn app_uninstall_target(path: &str) -> Option<AppUninstallTarget> {
+fn app_uninstall_target(path: &str) -> Option<ProgramUninstallTarget> {
     #[cfg(target_os = "macos")]
     {
         let user_apps = dirs::home_dir().map(|home| home.join("Applications"));
@@ -1331,7 +1504,10 @@ fn app_uninstall_target(path: &str) -> Option<AppUninstallTarget> {
 }
 
 #[cfg(target_os = "macos")]
-fn app_uninstall_target_at(app_path: &str, user_apps: Option<&Path>) -> Option<AppUninstallTarget> {
+fn app_uninstall_target_at(
+    app_path: &str,
+    user_apps: Option<&Path>,
+) -> Option<ProgramUninstallTarget> {
     use std::os::unix::fs::MetadataExt;
 
     let path = Path::new(app_path);
@@ -1358,7 +1534,7 @@ fn app_uninstall_target_at(app_path: &str, user_apps: Option<&Path>) -> Option<A
             )
         })
         .join("/");
-    Some(AppUninstallTarget {
+    Some(ProgramUninstallTarget {
         path: app_path.to_string(),
         identity,
     })
@@ -1686,10 +1862,12 @@ pub(crate) fn installed_app_path_for_agent(agent_id: &str) -> Option<String> {
 
 fn installed_app_path(agent_id: &str, meta: &ProgramMetadata) -> Option<String> {
     #[cfg(target_os = "windows")]
-    if agent_id == super::gemini_desktop::ID {
-        if let Some(path) = windows_app_paths::gemini_install_location() {
-            return Some(path);
-        }
+    if let Some(path) = match agent_id {
+        super::gemini_desktop::ID => windows_app_paths::gemini_install_location(),
+        "deepseek-harness" => windows_app_paths::harness_install_location(),
+        _ => None,
+    } {
+        return Some(path);
     }
     let existing = app_path_candidates(agent_id, meta)
         .into_iter()
@@ -1738,6 +1916,11 @@ fn macos_agent_bundle_ids(agent_id: &str) -> &[&str] {
 }
 
 fn app_path_matches_agent(agent_id: &str, path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    if agent_id == "deepseek-harness" {
+        return super::deepseek_harness::DeepSeekHarnessAdapter::windows_desktop_cli(path)
+            .is_some();
+    }
     if agent_id == super::gemini_desktop::ID {
         #[cfg(target_os = "macos")]
         return super::gemini_desktop::is_macos_bundle(path);
@@ -1969,6 +2152,7 @@ fn windows_registration_names(agent_id: &str, meta: &ProgramMetadata) -> Vec<Str
         .into_iter()
         .filter(|name| !name.eq_ignore_ascii_case("Launcher.exe"))
         .filter(|name| match agent_id {
+            "deepseek-harness" => name.eq_ignore_ascii_case("DeepSeek Harness.exe"),
             "codebuddycn" | "codybuddycn" => !name.eq_ignore_ascii_case("CodeBuddy.exe"),
             "easyclaw-v2" => !name.eq_ignore_ascii_case("EasyClaw.exe"),
             "antigravity" => !name.eq_ignore_ascii_case("agy.exe"),
@@ -2898,6 +3082,65 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn skill_cleanup_rejects_a_new_shared_alias_or_a_retargeted_directory() {
+        use crate::skills::v2::agent_meta::{verify_skill_cleanup_review, AgentSkillCleanupReview};
+
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let home = fixture.path();
+        let primary = home.join(".claude").join("skills");
+        let alias = home.join(".codex").join("skills");
+        let alternate = home.join("Different Skills 技能");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        let review = AgentSkillCleanupReview {
+            agent_id: "claude-code".to_string(),
+            directories: owned_skill_directories(home, "claude-code"),
+        };
+        verify_skill_cleanup_review(home, &review).unwrap();
+
+        link_cleanup_test_directory(&primary, &alias);
+        assert_eq!(
+            review.directories[0].resolved_path,
+            owned_skill_directories(home, "codex")[0].resolved_path,
+        );
+        assert!(verify_skill_cleanup_review(home, &review).is_err());
+
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir(&primary).unwrap();
+        link_cleanup_test_directory(&alternate, &primary);
+        assert!(verify_skill_cleanup_review(home, &review).is_err());
+    }
+
+    #[cfg(unix)]
+    fn link_cleanup_test_directory(target: &Path, alias: &Path) {
+        std::os::unix::fs::symlink(target, alias).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn link_cleanup_test_directory(target: &Path, alias: &Path) {
+        let command = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let output = std::process::Command::new(command)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(alias)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn custom_claude_entry(config_root: String) -> registry::CustomAgentEntry {
         registry::CustomAgentEntry {
             id: "custom-codefuse".to_string(),
@@ -3169,61 +3412,6 @@ mod tests {
         ));
     }
 
-    #[cfg(any(unix, windows))]
-    #[tokio::test]
-    async fn windows_aider_uninstall_reuses_the_detected_python_launcher() {
-        let directory =
-            std::env::temp_dir().join(format!("agentbro aider {}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&directory).unwrap();
-        #[cfg(windows)]
-        let (launcher, script) = (
-            directory.join("python launcher.cmd"),
-            concat!(
-                "@echo off\r\n",
-                "if not \"%PYTHON_MANAGER_AUTOMATIC_INSTALL%\"==\"false\" exit /b 1\r\n",
-                "if \"%*\"==\"-m pip show aider-chat\" exit /b 0\r\n",
-                "if not \"%*\"==\"-m pip uninstall -y aider-chat\" exit /b 1\r\n",
-                "echo removed aider-chat\r\n",
-            ),
-        );
-        #[cfg(unix)]
-        let (launcher, script) = (
-            directory.join("python launcher"),
-            r#"#!/bin/sh
-[ "$PYTHON_MANAGER_AUTOMATIC_INSTALL" = false ] || exit 1
-case "$*" in
-    "-m pip show aider-chat") exit 0 ;;
-    "-m pip uninstall -y aider-chat") echo "removed aider-chat" ;;
-    *) exit 1 ;;
-esac
-"#,
-        );
-        std::fs::write(&launcher, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        for binary in ["python", "py", "python3"] {
-            let (line, mut command) =
-                super::aider_uninstall_command(RuntimePlatform::Windows, |name| {
-                    (name == binary).then(|| launcher.clone())
-                })
-                .await
-                .unwrap();
-            assert_eq!(line, format!("{binary} -m pip uninstall -y aider-chat"));
-            assert_eq!(command.as_std().get_program(), launcher.as_os_str());
-            let result = command.output().await.unwrap();
-            assert!(result.status.success());
-            assert_eq!(
-                String::from_utf8_lossy(&result.stdout).trim(),
-                "removed aider-chat"
-            );
-        }
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn npm_operations_and_versions_use_the_detected_toolchain() {
@@ -3492,6 +3680,7 @@ esac
         assert!(names("cline").is_empty());
         assert!(names("qwenwork-cn").contains(&"QwenWorkCN.exe".to_string()));
         assert!(!names("qwenwork-cn").contains(&"Launcher.exe".to_string()));
+        assert_eq!(names("deepseek-harness"), ["DeepSeek Harness.exe"]);
         assert_eq!(names("easyclaw-v2"), ["EasyClaw V2.exe"]);
         assert!(!names("codebuddycn")
             .iter()

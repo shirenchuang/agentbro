@@ -247,6 +247,7 @@ pub const SNAKE_SESSION_TOOL_EVENTS: &[HookEventDescriptor] = &[
 pub const OPENCODE_EVENTS: &[HookEventDescriptor] = &[
     plain_event("SessionStart"),
     plain_event("SessionEnd"),
+    plain_event("TaskStart"),
     plain_event("UserPromptSubmit"),
     plain_event("PreToolUse"),
     plain_event("PostToolUse"),
@@ -258,6 +259,7 @@ pub const OPENCODE_EVENTS: &[HookEventDescriptor] = &[
     plain_event("ShellExecutionStart"),
     plain_event("ShellExecutionEnd"),
     plain_event("Error"),
+    plain_event("Interrupt"),
     plain_event("TokenUsage"),
     plain_event("AgentThought"),
     plain_event("Notification"),
@@ -873,7 +875,7 @@ pub fn opencode_profile() -> AgentIntegrationProfile {
     AgentIntegrationProfile {
         id: "opencode",
         installation_kind: InstallationKind::PluginFile,
-        configuration_path: ".config/opencode/plugins/agentbro.js",
+        configuration_path: ".config/opencode/agentbro-hook",
         activation_path: Some(".config/opencode/opencode.json"),
         source: "opencode",
         extra_args: &[],
@@ -927,12 +929,16 @@ pub fn configuration_url(profile: &AgentIntegrationProfile) -> PathBuf {
         "claude-code" => crate::agents::claude_code::default_config_root().join("settings.json"),
         "kimi" => crate::skills::agent_paths::kimi_code_home().join("config.toml"),
         "qoder-cli" => crate::skills::agent_paths::qoder_cli_home().join("settings.json"),
+        "opencode" => crate::skills::agent_paths::opencode_config_dir().join("agentbro-hook"),
         "deepseek-harness" => DeepSeekHarnessAdapter::profile().join("package.json"),
         _ => resolve_home_path(profile.configuration_path),
     }
 }
 
 pub fn activation_url(profile: &AgentIntegrationProfile) -> Option<PathBuf> {
+    if matches!(profile.installation_kind, InstallationKind::PluginFile) {
+        return plugin_activation_path(profile, &configuration_url(profile));
+    }
     profile.activation_path.map(resolve_home_path)
 }
 
@@ -1084,10 +1090,7 @@ pub fn install_at(
             write_executable_hook_files(profile, path)?;
         }
         InstallationKind::PluginFile => {
-            write_plugin_file(profile, path)?;
-            if let Some(activation_path) = activation_url(profile) {
-                set_plugin_enabled(&activation_path, path, true)?;
-            }
+            update_plugin_file(profile, path, Some(&opencode_plugin_source(profile)?))?;
         }
         InstallationKind::PluginDirectory => {
             write_plugin_directory(profile, path)?;
@@ -1150,14 +1153,8 @@ pub fn install_custom_at_labeled(
     let has_label = engine_label.is_some() || config_root.is_some();
     if matches!(profile.installation_kind, InstallationKind::PluginFile) {
         hook_manager::ensure_bridge_binary()?;
-        if has_label {
-            write_plugin_file_labeled(profile, &target, engine_label, config_root)?;
-        } else {
-            write_plugin_file(profile, &target)?;
-        }
-        if let Some(activation_path) = custom_activation_path(profile, base_directory) {
-            set_plugin_enabled(&activation_path, &target, true)?;
-        }
+        let source = opencode_plugin_source_labeled(profile, engine_label, config_root)?;
+        update_plugin_file(profile, &target, Some(&source))?;
     } else if has_label {
         install_at_labeled(profile, &target, engine_label, config_root)?;
     } else {
@@ -1176,6 +1173,16 @@ pub fn custom_installation_path(
         .unwrap_or_else(|| std::ffi::OsString::from(profile.id));
 
     match profile.installation_kind {
+        InstallationKind::PluginFile
+            if base_directory
+                .file_name()
+                .is_some_and(|name| name == "plugins") =>
+        {
+            base_directory
+                .parent()
+                .unwrap_or(base_directory)
+                .join(file_name)
+        }
         InstallationKind::PluginDirectory => {
             if base_directory
                 .file_name()
@@ -1197,25 +1204,9 @@ pub fn custom_installation_path(
     }
 }
 
-fn custom_activation_path(
-    profile: &AgentIntegrationProfile,
-    base_directory: &Path,
-) -> Option<PathBuf> {
-    profile.activation_path?;
-    if matches!(profile.installation_kind, InstallationKind::PluginFile) {
-        let activation_file = Path::new(profile.activation_path?).file_name()?.to_owned();
-        if base_directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "plugins")
-        {
-            return base_directory
-                .parent()
-                .map(|parent| parent.join(activation_file));
-        }
-        return Some(base_directory.join(activation_file));
-    }
-    None
+fn plugin_activation_path(profile: &AgentIntegrationProfile, path: &Path) -> Option<PathBuf> {
+    let file_name = Path::new(profile.activation_path?).file_name()?;
+    Some(path.parent()?.join(file_name))
 }
 
 pub fn uninstall(profile: &AgentIntegrationProfile) -> Result<(), Box<dyn std::error::Error>> {
@@ -1251,12 +1242,7 @@ pub fn uninstall_at(
             remove_executable_hook_files(profile, path)?;
         }
         InstallationKind::PluginFile => {
-            if contains_marker(path, profile) {
-                let _ = std::fs::remove_file(path);
-            }
-            if let Some(activation_path) = activation_url(profile) {
-                set_plugin_enabled(&activation_path, path, false)?;
-            }
+            update_plugin_file(profile, path, None)?;
         }
         InstallationKind::PluginDirectory => {
             if contains_marker(path, profile) {
@@ -1297,13 +1283,9 @@ pub fn is_installed_at(profile: &AgentIntegrationProfile, path: &Path) -> bool {
         InstallationKind::ZcodeJsonHooks => zcode_json_hooks_contain_profile(profile, path),
         InstallationKind::ExecutableHookFiles => executable_hook_files_installed(profile, path),
         InstallationKind::CursorSettings => cursor_settings_enabled(path),
-        InstallationKind::PluginFile => {
-            let has_plugin = contains_marker(path, profile);
-            let enabled = activation_url(profile)
-                .map(|activation_path| is_plugin_enabled(&activation_path, path))
-                .unwrap_or(true);
-            has_plugin && enabled
-        }
+        InstallationKind::PluginFile => active_opencode_plugin(profile, path)
+            .unwrap_or(None)
+            .is_some(),
         InstallationKind::PluginDirectory => contains_marker(path, profile),
         InstallationKind::DeepSeekHarnessPlugin => DeepSeekHarnessAdapter::plugin_enabled(path),
         InstallationKind::TomlHooks => std::fs::read_to_string(path)
@@ -1315,6 +1297,7 @@ pub fn is_installed_at(profile: &AgentIntegrationProfile, path: &Path) -> bool {
 pub fn install_health(profile: &AgentIntegrationProfile, path: &Path) -> HookInstallHealth {
     match profile.installation_kind {
         InstallationKind::JsonHooks { nested, .. } => json_hooks_health(profile, path, nested),
+        InstallationKind::PluginFile => plugin_file_health(profile, path),
         _ if !path.exists() => HookInstallHealth::NotInstalled,
         InstallationKind::AntigravityJsonHooks => antigravity_json_hooks_health(profile, path),
         InstallationKind::ZcodeJsonHooks => zcode_json_hooks_health(profile, path),
@@ -1324,12 +1307,8 @@ pub fn install_health(profile: &AgentIntegrationProfile, path: &Path) -> HookIns
         InstallationKind::CursorSettings => cursor_settings_health(profile, path),
         InstallationKind::KiroAgentFile => kiro_agent_file_health(profile, path),
         InstallationKind::ExecutableHookFiles => executable_hook_files_health(profile, path),
-        InstallationKind::PluginFile => plugin_file_health(profile, path),
         InstallationKind::PluginDirectory => plugin_directory_health(profile, path),
-        InstallationKind::DeepSeekHarnessPlugin if is_installed_at(profile, path) => {
-            HookInstallHealth::Installed
-        }
-        InstallationKind::DeepSeekHarnessPlugin => HookInstallHealth::NotInstalled,
+        InstallationKind::DeepSeekHarnessPlugin => DeepSeekHarnessAdapter::plugin_health(path),
     }
 }
 
@@ -1661,12 +1640,35 @@ fn kiro_agent_file_health(profile: &AgentIntegrationProfile, path: &Path) -> Hoo
 }
 
 fn plugin_file_health(profile: &AgentIntegrationProfile, path: &Path) -> HookInstallHealth {
-    let current = match std::fs::read_to_string(path) {
-        Ok(content) => content,
+    let Some(config) = plugin_activation_path(profile, path) else {
+        return HookInstallHealth::Error;
+    };
+    let entry = path.join("index.js");
+    let current = read_managed_opencode_plugin(profile, &entry);
+    if current.is_none()
+        && !legacy_opencode_plugins(path)
+            .iter()
+            .any(|old| read_managed_opencode_plugin(profile, old).is_some())
+    {
+        return HookInstallHealth::NotInstalled;
+    }
+    let settings = match read_json_config_for_update(&config) {
+        Ok(settings) => settings,
         Err(_) => return HookInstallHealth::SettingsCorrupted,
     };
-    if !current.contains(&marker(profile)) {
-        return HookInstallHealth::NotInstalled;
+    let registrations = match opencode_registrations(&settings, &config) {
+        Ok(registrations) => registrations,
+        Err(_) => return HookInstallHealth::SettingsCorrupted,
+    };
+    let Some(current) = current else {
+        return HookInstallHealth::NeedsReinstall;
+    };
+    if !registrations
+        .into_iter()
+        .flatten()
+        .any(|candidate| registered_plugin_matches(candidate, path, &config))
+    {
+        return HookInstallHealth::NeedsReinstall;
     }
     if let Some(status) = bridge_health() {
         return status;
@@ -2781,36 +2783,101 @@ fn event_names(events: &[HookEventDescriptor]) -> Vec<&'static str> {
     events.iter().map(|event| event.name).collect()
 }
 
-fn write_plugin_file(
+fn update_plugin_file(
     profile: &AgentIntegrationProfile,
     path: &Path,
+    source: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(parent) = path.parent() else {
-        return Err("Plugin path has no parent directory".into());
-    };
-    std::fs::create_dir_all(parent)?;
-    std::fs::write(path, opencode_plugin_source(profile)?)?;
+    let _guard = super::opencode_config::lock()?;
+    let config =
+        plugin_activation_path(profile, path).ok_or("Missing OpenCode configuration path")?;
+    let entry = path.join("index.js");
+    let previous = read_managed_opencode_plugin(profile, &entry);
+    if let Ok(metadata) = path.symlink_metadata() {
+        if !metadata.is_dir() || (previous.is_none() && std::fs::read_dir(path)?.next().is_some()) {
+            return if source.is_some() {
+                Err(format!(
+                    "An existing OpenCode plugin already uses {}",
+                    path.display()
+                )
+                .into())
+            } else {
+                Ok(())
+            };
+        }
+    }
+
+    let mut managed_paths = vec![path.to_owned()];
+    let mut changes = Vec::new();
+    if previous.as_deref() != source {
+        changes.push((entry, previous, source));
+    }
+    for old in legacy_opencode_plugins(path) {
+        if let Some(content) = read_managed_opencode_plugin(profile, &old) {
+            managed_paths.push(old.clone());
+            changes.push((old, Some(content), None));
+        } else if matches!(old.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            managed_paths.push(old);
+        }
+    }
+    let registration = plugin_registration_update(&config, &managed_paths, source.is_some())?;
+
+    let mut applied = 0;
+    let result = (|| {
+        for (file, _, next) in &changes {
+            write_plugin_content(file, *next)?;
+            applied += 1;
+        }
+        if let Some(settings) = registration {
+            crate::data_dir::replace_config_file(&config, &settings)?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })();
+    if let Err(error) = result {
+        for (file, previous, _) in changes[..applied].iter().rev() {
+            if let Err(rollback) = write_plugin_content(file, previous.as_deref()) {
+                return Err(
+                    format!("{error}. Could not restore {}: {rollback}", file.display()).into(),
+                );
+            }
+        }
+        return Err(error);
+    }
+    if source.is_none() {
+        let _ = std::fs::remove_dir(path);
+    }
     Ok(())
 }
 
-fn write_plugin_file_labeled(
-    profile: &AgentIntegrationProfile,
-    path: &Path,
-    engine_label: Option<&str>,
-    config_root: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(parent) = path.parent() else {
-        return Err("Plugin path has no parent directory".into());
+fn legacy_opencode_plugins(package: &Path) -> Vec<PathBuf> {
+    let Some(root) = package.parent() else {
+        return Vec::new();
     };
-    std::fs::create_dir_all(parent)?;
-    let marker = marker(profile);
-    let args_json = bridge_args_json(profile)?;
-    let env_json = bridge_env_json_labeled(engine_label, config_root)?;
-    let enabled_events_json = enabled_event_names_json(profile)?;
-    let source =
-        opencode_plugin_source_from_parts(&marker, &args_json, &env_json, &enabled_events_json)?;
-    std::fs::write(path, source)?;
-    Ok(())
+    vec![root.join("plugins/agentbro.js"), root.join("agentbro.js")]
+}
+
+fn read_managed_opencode_plugin(profile: &AgentIntegrationProfile, path: &Path) -> Option<String> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    content.contains(&marker(profile)).then_some(content)
+}
+
+fn write_plugin_content(
+    path: &Path,
+    source: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(content) = source {
+        Ok(crate::data_dir::replace_config_file(
+            path,
+            content.as_bytes(),
+        )?)
+    } else {
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }
 
 fn write_plugin_directory(
@@ -2824,60 +2891,126 @@ fn write_plugin_directory(
     Ok(())
 }
 
-fn set_plugin_enabled(
-    activation_path: &Path,
-    plugin_path: &Path,
+fn plugin_registration_update(
+    config: &Path,
+    paths: &[PathBuf],
     enabled: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut json = hook_manager::read_json_config(activation_path);
-    let plugin_specifier = format!("file://{}", plugin_path.display());
-    let plugin_path_string = plugin_path.display().to_string();
-    let existing = json
-        .get("plugin")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut plugins: Vec<Value> = existing
-        .into_iter()
-        .filter(|entry| {
-            let Some(value) = entry.as_str() else {
-                return true;
-            };
-            value != plugin_specifier && value != plugin_path_string
-        })
-        .collect();
-
-    if enabled {
-        plugins.push(Value::String(plugin_specifier));
-    }
-
-    if plugins.is_empty() {
-        if let Some(object) = json.as_object_mut() {
-            object.remove("plugin");
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let mut settings = read_json_config_for_update(config)?;
+    let registrations = opencode_registrations(&settings, config)?;
+    let modern = settings.get("plugins").is_some();
+    let is_managed = |entry: &Value| {
+        paths
+            .iter()
+            .any(|path| registered_plugin_matches(entry, path, config))
+    };
+    let mut updated = registrations.map(<[Value]>::to_vec);
+    let preferred = registrations[usize::from(modern)];
+    let target = &paths[0];
+    let specifier = reqwest::Url::from_directory_path(target)
+        .map_err(|_| format!("Invalid OpenCode plugin path: {}", target.display()))?
+        .to_string();
+    let options = preferred
+        .iter()
+        .chain(registrations[usize::from(!modern)])
+        .filter(|entry| is_managed(entry))
+        .find_map(|entry| entry.get("options").or_else(|| entry.get(1)))
+        .cloned();
+    let registration = match (modern, options) {
+        (true, Some(options)) => serde_json::json!({ "package": specifier, "options": options }),
+        (false, Some(options)) => serde_json::json!([specifier, options]),
+        (_, None) => Value::String(specifier),
+    };
+    for (index, entries) in updated.iter_mut().enumerate() {
+        let position = entries.iter().position(is_managed);
+        entries.retain(|entry| !is_managed(entry));
+        if enabled && index == usize::from(modern) {
+            entries.insert(position.unwrap_or(entries.len()), registration.clone());
         }
-    } else {
-        json["plugin"] = Value::Array(plugins);
     }
-
-    hook_manager::write_json_config(activation_path, &json)
+    let changed = [
+        updated[0] != registrations[0],
+        updated[1] != registrations[1],
+    ];
+    if changed == [false, false] {
+        return Ok(None);
+    }
+    for ((key, entries), changed) in ["plugin", "plugins"].into_iter().zip(updated).zip(changed) {
+        if !changed {
+            continue;
+        }
+        if entries.is_empty() {
+            if let Some(object) = settings.as_object_mut() {
+                object.remove(key);
+            }
+        } else {
+            settings[key] = Value::Array(entries);
+        }
+    }
+    Ok(Some(serde_json::to_vec_pretty(&settings)?))
 }
 
-fn is_plugin_enabled(activation_path: &Path, plugin_path: &Path) -> bool {
-    let json = hook_manager::read_json_config(activation_path);
-    let plugin_specifier = format!("file://{}", plugin_path.display());
-    let plugin_path_string = plugin_path.display().to_string();
-    json.get("plugin")
-        .and_then(Value::as_array)
-        .map(|plugins| {
-            plugins.iter().any(|entry| {
-                entry
-                    .as_str()
-                    .map(|value| value == plugin_specifier || value == plugin_path_string)
-                    .unwrap_or(false)
-            })
+fn opencode_registrations<'a>(
+    settings: &'a Value,
+    path: &Path,
+) -> Result<[&'a [Value]; 2], Box<dyn std::error::Error>> {
+    let entries = |key| match settings.get(key) {
+        Some(Value::Array(entries)) => Ok(entries.as_slice()),
+        None => Ok(&[] as &[Value]),
+        _ => Err(invalid_json_config(
+            path,
+            format!("the {key} setting must be an array"),
+        )),
+    };
+    Ok([entries("plugin")?, entries("plugins")?])
+}
+
+fn registered_plugin_matches(entry: &Value, plugin: &Path, config: &Path) -> bool {
+    let Some(specifier) = entry
+        .as_str()
+        .or_else(|| entry.get("package").and_then(Value::as_str))
+        .or_else(|| entry.get(0).and_then(Value::as_str))
+    else {
+        return false;
+    };
+    if let Some(legacy) = specifier.strip_prefix("file://") {
+        return Path::new(legacy) == plugin
+            || reqwest::Url::parse(specifier)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .is_some_and(|path| path == plugin);
+    }
+    let path = Path::new(specifier);
+    path == plugin
+        || (specifier.starts_with('.')
+            && config
+                .parent()
+                .is_some_and(|root| root.join(path) == plugin))
+}
+
+fn active_opencode_plugin(
+    profile: &AgentIntegrationProfile,
+    package: &Path,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let Some(config) = plugin_activation_path(profile, package) else {
+        return Ok(None);
+    };
+    let settings = read_json_config_for_update(&config)?;
+    let registrations = opencode_registrations(&settings, &config)?;
+    let candidates = std::iter::once((package.to_owned(), package.join("index.js"))).chain(
+        legacy_opencode_plugins(package)
+            .into_iter()
+            .map(|old| (old.clone(), old)),
+    );
+    Ok(candidates
+        .filter(|(_, file)| read_managed_opencode_plugin(profile, file).is_some())
+        .find(|(registered, _)| {
+            registrations
+                .into_iter()
+                .flatten()
+                .any(|entry| registered_plugin_matches(entry, registered, &config))
         })
-        .unwrap_or(false)
+        .map(|(_, file)| file))
 }
 
 fn build_managed_hook_entries(
@@ -3205,9 +3338,17 @@ def register(ctx):
 fn opencode_plugin_source(
     profile: &AgentIntegrationProfile,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    opencode_plugin_source_labeled(profile, None, None)
+}
+
+fn opencode_plugin_source_labeled(
+    profile: &AgentIntegrationProfile,
+    engine_label: Option<&str>,
+    config_root: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let marker = marker(profile);
     let args_json = bridge_args_json(profile)?;
-    let env_json = bridge_env_json()?;
+    let env_json = bridge_env_json_labeled(engine_label, config_root)?;
     let enabled_events_json = enabled_event_names_json(profile)?;
     opencode_plugin_source_from_parts(&marker, &args_json, &env_json, &enabled_events_json)
 }
@@ -3219,458 +3360,213 @@ fn opencode_plugin_source_from_parts(
     enabled_events_json: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     Ok(format!(
-        r#"// {marker}
-// Generated by AgentBro. Reinstall from settings if you need to refresh it.
-
-const BRIDGE_ARGS = {args_json};
-const BRIDGE_ENV = {env_json};
-const ENABLED_EVENTS = new Set({enabled_events_json});
-const ENV_KEYS = ["TERM_PROGRAM", "ITERM_SESSION_ID", "TERM_SESSION_ID", "TMUX", "TMUX_PANE", "KITTY_WINDOW_ID", "__CFBundleIdentifier", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "CMUX_SOCKET_PATH"];
-
-function isObject(value) {{
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}}
-function stableString(value) {{
-  if (value == null) return undefined;
-  if (typeof value === "string") {{
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }}
-  try {{ return JSON.stringify(value); }} catch {{ return undefined; }}
-}}
-function capitalize(value) {{
-  if (typeof value !== "string" || value.length === 0) return undefined;
-  return value.charAt(0).toUpperCase() + value.slice(1);
-}}
-function collectBridgeEnv() {{
-  const collected = {{}};
-  for (const key of ENV_KEYS) {{
-    const value = process.env[key];
-    if (typeof value === "string" && value.length > 0) collected[key] = value;
-  }}
-  return collected;
-}}
-function detectTTY() {{
-  try {{
-    const {{ execSync }} = require("child_process");
-    let walkPid = process.pid;
-    for (let index = 0; index < 8; index += 1) {{
-      const info = execSync(`ps -o tty=,ppid= -p ${{walkPid}}`, {{ timeout: 1000 }}).toString().trim();
-      if (!info) break;
-      const parts = info.split(/\s+/);
-      const tty = parts[0];
-      const ppid = Number.parseInt(parts[1] || "", 10);
-      if (tty && tty !== "??" && tty !== "?") return tty.startsWith("/dev/") ? tty : `/dev/${{tty}}`;
-      if (!Number.isFinite(ppid) || ppid <= 1) break;
-      walkPid = ppid;
-    }}
-  }} catch {{}}
-  return undefined;
-}}
-function makeBasePayload(sessionId, extra = {{}}) {{
-  return {{ session_id: sessionId, agent: "opencode", _source: "opencode", _env: collectBridgeEnv(), _tty: detectedTTY, pid: process.pid, ...extra }};
-}}
-function normalizeQuestions(questions) {{
-  if (!Array.isArray(questions)) return [];
-  return questions.map((question) => ({{
-    id: stableString(question?.id),
-    header: stableString(question?.header),
-    question: stableString(question?.question),
-    options: Array.isArray(question?.options) ? question.options.map((option) => typeof option === "string" ? {{ label: option }} : option).filter(Boolean) : [],
-    multiple: question?.multiple === true
-  }})).filter((question) => question.question);
-}}
-function questionAnswerArrays(questions, answers) {{
-  if (!isObject(answers)) return [];
-  return Object.values(answers).map((value) => Array.isArray(value) ? value.map(stableString).filter(Boolean) : [stableString(value)].filter(Boolean)).filter((entry) => entry.length > 0);
-}}
-function toolNameForPermission(permission) {{
-  if (permission === "bash") return "Bash";
-  if (permission === "edit" || permission === "write") return "Write";
-  return capitalize(permission) ?? "Permission";
-}}
-function permissionToolInput(properties) {{
-  const patterns = Array.isArray(properties?.patterns) ? properties.patterns.map(stableString).filter(Boolean) : [];
-  const input = {{}};
-  if (patterns.length > 0) input.patterns = patterns;
-  if (isObject(properties?.metadata)) input.metadata = properties.metadata;
-  if (properties?.permission === "bash" && patterns.length > 0) {{
-    input.command = patterns.join(" && ");
-  }} else if ((properties?.permission === "edit" || properties?.permission === "write") && patterns.length > 0) {{
-    input.file_path = patterns[0];
-  }} else if (properties?.permission) {{
-    input.permission_type = properties.permission;
-  }}
-  return Object.keys(input).length > 0 ? input : {{ permission_type: properties?.permission ?? "unknown" }};
-}}
-
-const detectedTTY = detectTTY();
-const sessions = new Map();
-const messageRoles = new Map();
-function getSession(sessionID) {{
-  return sessions.get(sessionID);
-}}
-function ensureSession(sessionID) {{
-  if (!sessions.has(sessionID)) sessions.set(sessionID, {{ cwd: undefined, lastAssistantText: "", pendingTitle: undefined, parentID: undefined, _started: false, _lastAssistantNotifyAt: 0 }});
-  return sessions.get(sessionID);
-}}
-function resolveSessionId(rawSessionID) {{
-  const session = sessions.get(rawSessionID);
-  if (!session) return null;
-  return session.parentID ? `opencode-${{session.parentID}}` : `opencode-${{rawSessionID}}`;
-}}
-
-function mapEvent(event) {{
-  const type = event?.type;
-  const properties = isObject(event?.properties) ? event.properties : {{}};
-  if (typeof type !== "string") return undefined;
-
-  if (type === "session.created" && isObject(properties.info) && stableString(properties.info.id)) {{
-    const rawSessionID = stableString(properties.info.id);
-    const cwd = stableString(properties.info.directory);
-    const parentID = stableString(properties.info.parentID);
-    const session = ensureSession(rawSessionID);
-    session.cwd = cwd;
-    session.parentID = parentID;
-    session._started = true;
-    if (parentID) {{
-      return makeBasePayload(`opencode-${{parentID}}`, {{ hook_event_name: "SubagentStart", agent_name: `subagent-${{rawSessionID}}`, description: "Subagent started" }});
-    }}
-    return makeBasePayload(`opencode-${{rawSessionID}}`, {{ hook_event_name: "SessionStart", cwd }});
-  }}
-  if (type === "session.deleted" && isObject(properties.info) && stableString(properties.info.id)) {{
-    const rawSessionID = stableString(properties.info.id);
-    const session = getSession(rawSessionID);
-    const hadParent = !!session?.parentID;
-    const parentID = session?.parentID;
-    sessions.delete(rawSessionID);
-    if (hadParent && parentID) {{
-      return makeBasePayload(`opencode-${{parentID}}`, {{ hook_event_name: "SubagentStop", cwd: session?.cwd, agent_name: `subagent-${{rawSessionID}}`, description: "Subagent removed" }});
-    }}
-    if (!hadParent) {{
-      return makeBasePayload(`opencode-${{rawSessionID}}`, {{ hook_event_name: "SessionEnd" }});
-    }}
-    return undefined;
-  }}
-  if (type === "session.updated" && isObject(properties.info) && stableString(properties.info.id)) {{
-    const rawSessionID = stableString(properties.info.id);
-    const session = ensureSession(rawSessionID);
-    const isNew = !session._started;
-    const cwd = stableString(properties.info.directory) ?? session.cwd;
-    if (cwd) session.cwd = cwd;
-    const title = stableString(properties.info.title);
-    if (title && !title.startsWith("New session")) session.pendingTitle = title;
-    const parentID = stableString(properties.info.parentID);
-    if (parentID !== undefined) session.parentID = parentID;
-    if (properties.info.time?.archived && !session.parentID) return makeBasePayload(`opencode-${{rawSessionID}}`, {{ hook_event_name: "SessionEnd", cwd }});
-    if (isNew) {{
-      session._started = true;
-      if (parentID) {{
-        return makeBasePayload(`opencode-${{parentID}}`, {{ hook_event_name: "SubagentStart", agent_name: `subagent-${{rawSessionID}}`, description: "Subagent started" }});
-      }}
-      return makeBasePayload(`opencode-${{rawSessionID}}`, {{ hook_event_name: "SessionStart", cwd }});
-    }}
-    return undefined;
-  }}
-  if (type === "session.status" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    if (properties.status?.type === "idle") {{
-      const session = getSession(rawSessionID);
-      if (!session) return undefined;
-      if (session.parentID) {{
-        const parentSessionId = `opencode-${{session.parentID}}`;
-        sessions.delete(rawSessionID);
-        return makeBasePayload(parentSessionId, {{ hook_event_name: "SubagentStop", cwd: session.cwd, agent_name: `subagent-${{rawSessionID}}`, description: "Subagent completed" }});
-      }}
-      return makeBasePayload(`opencode-${{rawSessionID}}`, {{ hook_event_name: "Stop", cwd: session.cwd, last_assistant_message: session.lastAssistantText || undefined, session_title: session.pendingTitle || undefined }});
-    }}
-    return undefined;
-  }}
-  if (type === "message.updated" && isObject(properties.info) && stableString(properties.info.id) && stableString(properties.info.sessionID)) {{
-    messageRoles.set(stableString(properties.info.id), {{ role: stableString(properties.info.role), sessionID: stableString(properties.info.sessionID) }});
-    return undefined;
-  }}
-  if (type === "message.part.updated" && isObject(properties.part) && stableString(properties.part.sessionID)) {{
-    const rawSessionID = stableString(properties.part.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    if (properties.part.type === "text" && stableString(properties.part.messageID)) {{
-      const meta = messageRoles.get(stableString(properties.part.messageID));
-      const text = stableString(properties.part.text);
-      if (!meta || !text) return undefined;
-      if (meta.role === "user") return makeBasePayload(sessionId, {{ hook_event_name: "UserPromptSubmit", cwd: session.cwd, prompt: text }});
-      if (meta.role === "assistant") {{
-        if (text !== session.lastAssistantText) {{
-          session.lastAssistantText = text;
-          const now = Date.now();
-          if (!session._lastAssistantNotifyAt || now - session._lastAssistantNotifyAt >= 1000) {{
-            session._lastAssistantNotifyAt = now;
-            return makeBasePayload(sessionId, {{ hook_event_name: "Notification", cwd: session.cwd, notification_type: "assistant_message", message: text }});
-          }}
-        }}
-      }}
-      return undefined;
-    }}
-    if (properties.part.type === "tool") {{
-      const toolName = capitalize(stableString(properties.part.tool)) ?? "Tool";
-      const toolInput = properties.part.state?.input;
-      const state = stableString(properties.part.state?.status);
-      if (state === "running" || state === "pending") return makeBasePayload(sessionId, {{ hook_event_name: "PreToolUse", cwd: session.cwd, tool_name: toolName, tool_input: isObject(toolInput) || Array.isArray(toolInput) ? toolInput : undefined, tool_state: state }});
-      if (state === "completed" || state === "error") return makeBasePayload(sessionId, {{ hook_event_name: "PostToolUse", cwd: session.cwd, tool_name: toolName, tool_input: isObject(toolInput) || Array.isArray(toolInput) ? toolInput : undefined, tool_state: state }});
-    }}
-  }}
-  if (type === "permission.asked" && stableString(properties.id) && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "PermissionRequest", cwd: session.cwd, tool_name: toolNameForPermission(properties.permission), tool_input: permissionToolInput(properties), _opencode_request_id: stableString(properties.id) }});
-  }}
-  if (type === "question.asked" && stableString(properties.id) && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "PermissionRequest", cwd: session.cwd, tool_name: "AskUserQuestion", tool_input: {{ questions: normalizeQuestions(properties.questions) }}, _opencode_request_id: stableString(properties.id) }});
-  }}
-  if (type === "session.error" && isObject(properties) && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    const errorMsg = stableString(properties.error?.message) ?? stableString(properties.error) ?? "Session error";
-    return makeBasePayload(sessionId, {{ hook_event_name: "Error", cwd: session.cwd, message: errorMsg }});
-  }}
-  if (type === "session.compacted" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "Notification", cwd: session.cwd, message: "Context compacted" }});
-  }}
-
-  if (type === "session.next.step.ended" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    const tokens = isObject(properties.tokens) ? properties.tokens : {{}};
-    return makeBasePayload(sessionId, {{ hook_event_name: "TokenUsage", cwd: session.cwd, input_tokens: tokens.input, output_tokens: tokens.output, cost: properties.cost }});
-  }}
-  if (type === "session.next.step.failed" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    const errorMsg = stableString(properties.error?.message) ?? "Step failed";
-    return makeBasePayload(sessionId, {{ hook_event_name: "Error", cwd: session.cwd, message: errorMsg }});
-  }}
-  if (type === "session.next.shell.started" && stableString(properties.sessionID) && stableString(properties.command)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "ShellExecutionStart", cwd: session.cwd, command: properties.command }});
-  }}
-  if (type === "session.next.shell.ended" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "ShellExecutionEnd", cwd: session.cwd, command: "", output: stableString(properties.output) }});
-  }}
-  if (type === "session.next.compaction.started" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    const reason = stableString(properties.reason);
-    const reasonText = (reason && reason.length > 0) ? reason : "auto";
-    return makeBasePayload(sessionId, {{ hook_event_name: "Notification", cwd: session.cwd, message: `Compacting context (${{reasonText}})` }});
-  }}
-  if (type === "session.next.compaction.ended" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "Notification", cwd: session.cwd, message: "Context compaction complete" }});
-  }}
-  if (type === "session.next.tool.failed" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    const errorMsg = stableString(properties.error?.message) ?? "Tool failed";
-    const callID = stableString(properties.callID) ?? "unknown";
-    return makeBasePayload(sessionId, {{ hook_event_name: "PostToolUseFailure", cwd: session.cwd, tool_name: `tool:${{callID}}`, message: errorMsg }});
-  }}
-  if (type === "session.next.reasoning.ended" && stableString(properties.sessionID) && stableString(properties.text)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "AgentThought", cwd: session.cwd, thought: properties.text }});
-  }}
-  if (type === "session.next.retried" && stableString(properties.sessionID)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    const attempt = properties.attempt ?? "?";
-    return makeBasePayload(sessionId, {{ hook_event_name: "Notification", cwd: session.cwd, message: `Retrying (attempt ${{attempt}})` }});
-  }}
-  if (type === "todo.updated" && stableString(properties.sessionID) && Array.isArray(properties.todos)) {{
-    const rawSessionID = stableString(properties.sessionID);
-    const session = getSession(rawSessionID);
-    if (!session) return undefined;
-    const sessionId = resolveSessionId(rawSessionID);
-    if (!sessionId) return undefined;
-    return makeBasePayload(sessionId, {{ hook_event_name: "Notification", cwd: session.cwd, message: `Todo updated: ${{properties.todos.length}} items` }});
-  }}
-  return undefined;
-}}
-
-async function runBridge(payload, captureResponse = false) {{
-  const env = {{ ...(globalThis.process?.env ?? {{}}) }};
-  Object.assign(env, BRIDGE_ENV);
-  if (isObject(payload?._env)) Object.assign(env, payload._env);
-  if (typeof payload?._tty === "string" && payload._tty.length > 0) env.TTY = payload._tty;
-  const input = JSON.stringify(payload);
-  try {{
-    if (globalThis.Bun?.spawn) {{
-      const subprocess = Bun.spawn(BRIDGE_ARGS, {{ stdin: new Response(input), stdout: captureResponse ? "pipe" : "ignore", stderr: "pipe", env }});
-      const exitCode = await subprocess.exited;
-      const stderr = subprocess.stderr ? (await new Response(subprocess.stderr).text()).trim() : "";
-      if (exitCode !== 0) {{
-        if (stderr) console.warn(`[AgentBro] bridge exited ${{exitCode}}: ${{stderr}}`);
-        return null;
-      }}
-      if (!captureResponse || !subprocess.stdout) return null;
-      const stdout = (await new Response(subprocess.stdout).text()).trim();
-      if (!stdout) return null;
-      try {{ return JSON.parse(stdout); }} catch {{ return null; }}
-    }}
-  }} catch (error) {{
-    console.warn(`[AgentBro] Bun bridge spawn failed: ${{error?.message ?? error}}`);
-  }}
-  try {{
-    const childProcess = await import("node:child_process");
-    const {{ Buffer }} = await import("node:buffer");
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    const subprocess = childProcess.spawn(BRIDGE_ARGS[0], BRIDGE_ARGS.slice(1), {{
-      env,
-      windowsHide: true,
-      stdio: ["pipe", captureResponse ? "pipe" : "ignore", "pipe"]
-    }});
-    if (captureResponse && subprocess.stdout) {{
-      subprocess.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
-    }}
-    if (subprocess.stderr) {{
-      subprocess.stderr.on("data", (chunk) => stderrChunks.push(chunk));
-    }}
-    subprocess.stdin.end(input);
-    const exitCode = await new Promise((resolve) => {{
-      subprocess.on("error", (error) => {{
-        console.warn(`[AgentBro] node bridge spawn failed: ${{error?.message ?? error}}`);
-        resolve(-1);
-      }});
-      subprocess.on("close", resolve);
-    }});
-    if (exitCode !== 0) {{
-      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
-      if (stderr) console.warn(`[AgentBro] node bridge exited ${{exitCode}}: ${{stderr}}`);
-      return null;
-    }}
-    if (!captureResponse) return null;
-    const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
-    if (!stdout) return null;
-    try {{ return JSON.parse(stdout); }} catch {{ return null; }}
-  }} catch (error) {{
-    console.warn(`[AgentBro] bridge fallback failed: ${{error?.message ?? error}}`);
-    return null;
-  }}
-}}
-
-export const server = async ({{ client, serverUrl }}) => {{
-  const internalFetch = client?._client?.getConfig?.()?.fetch ?? globalThis.fetch ?? null;
-  const serverPort = Number.parseInt(serverUrl?.port || "", 10) || 4096;
-  return {{
-    name: "AgentBro",
-    description: "Forward OpenCode hook events to AgentBro.",
-    dispose: async () => {{
-      for (const [rawSessionID, session] of sessions.entries()) {{
-        if (session._started) {{
-          const sessionId = session.parentID ? `opencode-${{session.parentID}}` : `opencode-${{rawSessionID}}`;
-          const eventName = session.parentID ? "SubagentStop" : "SessionEnd";
-          const payload = makeBasePayload(sessionId, {{
-            hook_event_name: eventName,
-            cwd: session.cwd,
-            agent_name: session.parentID ? `subagent-${{rawSessionID}}` : undefined,
-            last_assistant_message: session.lastAssistantText || undefined,
-            session_title: session.pendingTitle || undefined
-          }});
-          await runBridge(payload, false);
-        }}
-      }}
-      sessions.clear();
-    }},
-    event: async ({{ event }}) => {{
-      const payload = mapEvent(event);
-      if (!payload) return;
-      if (!ENABLED_EVENTS.has(payload.hook_event_name)) return;
-      const requestId = stableString(payload._opencode_request_id);
-      if (payload.hook_event_name === "PermissionRequest" && payload.tool_name === "AskUserQuestion" && requestId && internalFetch) {{
-        const response = await runBridge(payload, true);
-        const answers = response?.hookSpecificOutput?.decision?.updatedInput?.answers ?? response?.hookSpecificOutput?.updatedInput?.answers;
-        const answerArray = questionAnswerArrays(payload.tool_input?.questions ?? [], answers);
-        if (answerArray.length === 0) return;
-        await internalFetch(new Request(`http://localhost:${{serverPort}}/question/${{requestId}}/reply`, {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ answers: answerArray }}) }})).catch(() => {{}});
-        return;
-      }}
-      if (payload.hook_event_name === "PermissionRequest" && requestId && internalFetch) {{
-        const response = await runBridge(payload, true);
-        const behavior = stableString(response?.hookSpecificOutput?.decision?.behavior) ?? stableString(response?.hookSpecificOutput?.permissionDecision);
-        if (!behavior) return;
-        const reply = behavior === "allow" ? "once" : behavior === "allow_for_session" || behavior === "always" ? "always" : "reject";
-        await internalFetch(new Request(`http://localhost:${{serverPort}}/permission/${{requestId}}/reply`, {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ reply }}) }})).catch(() => {{}});
-        return;
-      }}
-      await runBridge(payload, false);
-    }},
-    "shell.env": async (_input, output) => {{
-      for (const key of ENV_KEYS) {{
-        const value = process.env[key];
-        if (typeof value === "string" && value.length > 0) output.env[key] = value;
-      }}
-      if (detectedTTY) output.env.TTY = detectedTTY;
-    }}
-  }};
-}};
-
-export default server;
-"#
+        "// {marker}\nconst BRIDGE_ARGS = {args_json};\nconst BRIDGE_ENV = {env_json};\nconst ENABLED_EVENTS = new Set({enabled_events_json});\n{}",
+        include_str!("opencode_hook.js")
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_registration_refuses_to_replace_malformed_settings() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let config = fixture.path().join("opencode.json");
+        let plugin = fixture.path().join("agentbro-hook");
+        let old = fixture.path().join("plugins/agentbro.js");
+        let profile = opencode_profile();
+        let original = format!("// {}\nconst previous = true;", marker(&profile));
+        std::fs::create_dir(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, &original).unwrap();
+        for invalid in [
+            r#"{"plugin":["my-plugin"],"mcp":{ "#,
+            r#"{"plugin":"keep this value","theme":"my-preset"}"#,
+        ] {
+            std::fs::write(&config, invalid).unwrap();
+            assert!(update_plugin_file(&profile, &plugin, Some("// new source")).is_err());
+            assert!(uninstall_at(&profile, &plugin).is_err());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), invalid);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), original);
+            assert!(!plugin.exists());
+            assert_eq!(
+                install_health(&profile, &plugin),
+                HookInstallHealth::SettingsCorrupted
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_registration_repairs_legacy_urls_and_keeps_plugin_options() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let directory = fixture.path().join("配置 #");
+        let config = directory.join("opencode.json");
+        let plugin = directory.join("agentbro-hook");
+        let old = directory.join("plugins/agentbro.js");
+        let profile = opencode_profile();
+        let source = format!("// {}", marker(&profile));
+        let legacy = format!("file://{}", old.display());
+        let url = reqwest::Url::from_directory_path(&plugin)
+            .unwrap()
+            .to_string();
+        assert!(url.contains("%20%23"), "{url}");
+        let settings = serde_json::json!({
+            "plugin": ["unrelated-agentbro-helper", [legacy, {"example": true}], old],
+            "theme": "existing",
+        });
+        hook_manager::write_json_config(&config, &settings).unwrap();
+        std::fs::create_dir(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, &source).unwrap();
+        assert_eq!(
+            install_health(&profile, &plugin),
+            HookInstallHealth::NeedsReinstall
+        );
+        update_plugin_file(&profile, &plugin, Some(&source)).unwrap();
+        assert!(!old.exists());
+        let repaired = hook_manager::read_json_config(&config);
+        assert_eq!(
+            repaired["plugin"],
+            serde_json::json!(["unrelated-agentbro-helper", [url, {"example": true}]])
+        );
+        assert_eq!(repaired["theme"], "existing");
+        assert!(is_installed_at(&profile, &plugin));
+        uninstall_at(&profile, &plugin).unwrap();
+        assert!(!plugin.exists());
+        assert_eq!(
+            hook_manager::read_json_config(&config)["plugin"],
+            serde_json::json!(["unrelated-agentbro-helper"])
+        );
+    }
+
+    #[test]
+    fn opencode_registration_keeps_unmanaged_plugin_and_settings_bytes() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let config = fixture.path().join("opencode.json");
+        let plugin = fixture.path().join("agentbro-hook");
+        let entry = plugin.join("index.js");
+        let profile = opencode_profile();
+        let existing = r#"{ "theme" : "example", "plugin" : ["agentbro-helper"] }"#;
+        std::fs::write(&config, existing).unwrap();
+        std::fs::create_dir(&plugin).unwrap();
+        std::fs::write(&entry, "// local plugin").unwrap();
+        assert!(update_plugin_file(&profile, &plugin, Some("// new Hook")).is_err());
+        uninstall_at(&profile, &plugin).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), existing);
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), "// local plugin");
+    }
+
+    #[test]
+    fn opencode_registration_preserves_native_v2_plugin_settings() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let root = fixture.path();
+        let config = root.join("opencode.json");
+        let package = root.join("agentbro-hook");
+        let old = root.join("agentbro.js");
+        let profile = opencode_profile();
+        let source = format!("// {}", marker(&profile));
+        std::fs::write(&old, &source).unwrap();
+        let settings = serde_json::json!({
+            "plugin": [["./agentbro.js", {"preserved": true}], "other-legacy"],
+            "plugins": [{"package":"other-modern", "options":{"custom":42}}],
+        });
+        hook_manager::write_json_config(&config, &settings).unwrap();
+        update_plugin_file(&profile, &package, Some(&source)).unwrap();
+        let repaired = hook_manager::read_json_config(&config);
+        assert_eq!(repaired["plugin"], serde_json::json!(["other-legacy"]));
+        assert_eq!(repaired["plugins"][0], settings["plugins"][0]);
+        assert_eq!(repaired["plugins"][1]["options"]["preserved"], true);
+        assert!(is_installed_at(&profile, &package));
+        assert!(!old.exists());
+        uninstall_at(&profile, &package).unwrap();
+        assert_eq!(
+            hook_manager::read_json_config(&config)["plugins"],
+            settings["plugins"]
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked by the native OpenCode fixture runner"]
+    fn install_opencode_hook_for_native_fixture() {
+        let config = crate::skills::agent_paths::opencode_config_dir();
+        let profile = opencode_profile();
+        let bridge = std::env::var("AGENTBRO_OPENCODE_TEST_BRIDGE").unwrap();
+        let args = serde_json::to_string(&[bridge, "--source".into(), "opencode".into()]).unwrap();
+        let enabled = serde_json::to_string(&event_names(profile.events)).unwrap();
+        let source =
+            opencode_plugin_source_from_parts(&marker(&profile), &args, "{}", &enabled).unwrap();
+        let path = config.join("agentbro-hook");
+        update_plugin_file(&profile, &path, Some(&source)).unwrap();
+        assert!(is_installed_at(&profile, &path));
+    }
+
+    #[test]
+    fn harness_hook_health_detects_an_outdated_installed_bridge() {
+        let fixture =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let manifest = fixture.path().join("package.json");
+        let profile = deepseek_harness_profile();
+        let bridge = fixture
+            .path()
+            .join("node_modules/agentbro-bridge-deepseek-harness/index.js");
+        std::fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            r#"{"dsh":{"profile":{"bundles":["agentbro-bridge-deepseek-harness"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NotInstalled
+        );
+
+        std::fs::write(&bridge, b"export function apply() {}").unwrap();
+        assert!(is_installed_at(&profile, &manifest));
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NeedsReinstall
+        );
+
+        std::fs::write(&bridge, include_bytes!("deepseek_harness_bridge.js")).unwrap();
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NeedsReinstall
+        );
+
+        let endpoint = crate::hook_endpoint::current();
+        let package_manifest = bridge.with_file_name("package.json");
+        std::fs::write(
+            &package_manifest,
+            serde_json::to_vec(&serde_json::json!({
+                "agentbroHookPort": if endpoint.tcp_port == 12345 { 12346 } else { 12345 },
+                "agentbroHookSocket": format!("{}.other", endpoint.socket_path)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(is_installed_at(&profile, &manifest));
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::NeedsReinstall
+        );
+
+        std::fs::write(
+            package_manifest,
+            serde_json::to_vec(&serde_json::json!({
+                "agentbroHookPort": endpoint.tcp_port,
+                "agentbroHookSocket": endpoint.socket_path
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            install_health(&profile, &manifest),
+            HookInstallHealth::Installed
+        );
+    }
 
     #[test]
     fn json_hook_install_preserves_malformed_settings() {

@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { isTauri as isTauriRuntime } from './tauriApi'
+import type { AgentSkillCleanupReview } from './agentApi'
 import {
   LOCAL_RUNTIME_ENVIRONMENT_ID,
   useRuntimeEnvironmentStore,
@@ -23,6 +24,31 @@ async function invoke<T>(
   })
 }
 
+function invokeNativePath(
+  command: 'open_skill_path' | 'reveal_skill_path',
+  path: string,
+  environmentId = useRuntimeEnvironmentStore.getState().selectedEnvironmentId,
+): Promise<void> {
+  if (environmentId !== LOCAL_RUNTIME_ENVIRONMENT_ID) {
+    return Promise.reject(new Error('This path belongs to an SSH host. Use Copy path to access it.'))
+  }
+  return isTauriRuntime() ? invoke<void>(command, { path }, environmentId) : Promise.resolve()
+}
+
+// The remote Skill Manager script implements no source-update command, so
+// forwarding these to an SSH host would only surface its raw
+// "Unsupported remote Skill Manager command" traceback.
+function invokeSourceUpdate<T>(
+  command: 'check_skill_source_update' | 'apply_skill_source_update',
+  args: Record<string, unknown>,
+  environmentId = useRuntimeEnvironmentStore.getState().selectedEnvironmentId,
+): Promise<T> {
+  if (environmentId !== LOCAL_RUNTIME_ENVIRONMENT_ID) {
+    return Promise.reject(new Error('Skill source updates are not available on an SSH host.'))
+  }
+  return invoke<T>(command, args, environmentId)
+}
+
 // ── Skill Manager v2 DTO types ────────────────────────────────────
 
 export interface SkillManagerMetrics {
@@ -30,6 +56,89 @@ export interface SkillManagerMetrics {
   targetCount: number
   unmanagedCount: number
   issueCount: number
+}
+
+export interface ProjectConversationSummary {
+  id: string
+  title: string
+  cwd: string
+  archived: boolean
+  updatedAt: string | null
+  directoryExists: boolean
+}
+
+export type ProjectDiscoverySource = 'codex' | 'claude-code' | 'zcode' | 'antigravity'
+
+export interface ProjectCandidate {
+  path: string
+  name: string
+  sources: ProjectDiscoverySource[]
+  lastUsedAt: string | null
+  directoryAvailable: boolean
+  registeredProjectId: string | null
+  git: { worktree: string; commonDirectory: string; branch: string | null; commit: string | null } | null
+}
+
+export interface ProjectDiscovery {
+  candidates: ProjectCandidate[]
+  unavailableSources: ProjectDiscoverySource[]
+}
+
+export interface ProjectRecentConversation extends ProjectConversationSummary {
+  source: ProjectDiscoverySource
+}
+
+export interface ProjectActivity {
+  git: ProjectCandidate['git']
+  conversations: ProjectRecentConversation[]
+  unavailableSources: ProjectDiscoverySource[]
+}
+
+export interface ConversationMigrationSelection {
+  projectId: string
+  sessionIds: string[]
+  targetDirectory: string
+  direction: ConversationMigrationDirection
+}
+
+export type ConversationMigrationDirection =
+  | 'zcodeToCodex' | 'codexToZcode'
+  | 'claudeCodeToCodex' | 'codexToClaudeCode'
+  | 'claudeCodeToZcode' | 'zcodeToClaudeCode'
+  | 'antigravityToCodex' | 'codexToAntigravity'
+  | 'antigravityToClaudeCode' | 'claudeCodeToAntigravity'
+  | 'antigravityToZcode' | 'zcodeToAntigravity'
+  | 'opencodeToCodex' | 'codexToOpencode'
+  | 'opencodeToClaudeCode' | 'claudeCodeToOpencode'
+  | 'opencodeToZcode' | 'zcodeToOpencode'
+  | 'opencodeToAntigravity' | 'antigravityToOpencode'
+
+export interface ConversationMigrationPreview {
+  revision: string
+  bundle: {
+    projectRoot: string
+    targetDirectory: string
+    conversations: Array<ProjectConversationSummary & {
+      messages: Array<{ id: string; role: 'user' | 'assistant'; timestamp: string | null; text: string }>
+      readIssue: 'empty' | 'unavailable' | 'partial' | null
+      git: ProjectCandidate['git']
+      returnContext?: {
+        originalAgent: 'codex' | 'zcode' | 'claude-code' | 'antigravity'
+        originalSessionId: string
+        matchingMessages: number
+      }
+    }>
+  }
+}
+
+export type ProjectConversationHistory = ConversationMigrationPreview['bundle']['conversations'][number] & {
+  earlierMessages: number
+}
+
+export interface MigratedConversation {
+  sourceId: string
+  targetId: string
+  reused: boolean
 }
 
 export interface SkillManagerSettings {
@@ -506,6 +615,8 @@ export interface ProjectSummary {
   createdAt: string
   updatedAt: string
   lastScannedAt: string | null
+  pinned: boolean
+  detectedAgents: Record<string, string>
   detectedAgentCount: number
   skillCount: number
   mcpCount: number
@@ -1188,10 +1299,10 @@ export const skillApiV2 = {
     isTauriRuntime() ? invoke<SkillSummary[]>('list_center_skills_v2') : Promise.resolve([]),
   getSkillDetail: (skillId: string, environmentId?: string) =>
     isTauriRuntime() ? invoke<SkillDetail>('get_skill_detail_v2', { skillId }, environmentId) : Promise.resolve(null as unknown as SkillDetail),
-  checkSkillSourceUpdate: (skillId: string, githubToken?: string) =>
-    invoke<SkillSourceUpdateCheck>('check_skill_source_update', { skillId, githubToken }),
-  applySkillSourceUpdate: (skillId: string, expected: SkillSourceUpdateCheck, githubToken?: string) =>
-    invoke<SkillDetail>('apply_skill_source_update', { skillId, expected, githubToken }),
+  checkSkillSourceUpdate: (skillId: string, githubToken?: string, environmentId?: string) =>
+    invokeSourceUpdate<SkillSourceUpdateCheck>('check_skill_source_update', { skillId, githubToken }, environmentId),
+  applySkillSourceUpdate: (skillId: string, expected: SkillSourceUpdateCheck, githubToken?: string, environmentId?: string) =>
+    invokeSourceUpdate<SkillDetail>('apply_skill_source_update', { skillId, expected, githubToken }, environmentId),
   readFileTree: (skillPath: string, environmentId?: string) =>
     isTauriRuntime()
       ? invoke<FileTreeNode>('read_skill_files', { skillPath }, environmentId)
@@ -1346,8 +1457,10 @@ export const skillApiV2 = {
         items: unmanagedIds.map((unmanagedId) => ({ unmanagedId, skillId: '', error: null })),
         finalizationError: null,
       }),
-  deleteUnmanagedAgentSkill: (agentId: string, unmanagedId: string, environmentId?: string) =>
-    isTauriRuntime() ? invoke<void>('delete_unmanaged_agent_skill', { agentId, unmanagedId }, environmentId) : Promise.resolve(),
+  deleteUnmanagedAgentSkill: (agentId: string, unmanagedId: string, environmentId?: string, cleanupReview?: AgentSkillCleanupReview) =>
+    isTauriRuntime()
+      ? invoke<void>('delete_unmanaged_agent_skill', { agentId, unmanagedId, ...(cleanupReview ? { cleanupReview } : {}) }, environmentId)
+      : Promise.resolve(),
   deleteUnmanagedAgentSkills: (agentId: string, unmanagedIds: string[], environmentId?: string) =>
     isTauriRuntime()
       ? invoke<DeleteUnmanagedAgentSkillsResult>('delete_unmanaged_agent_skills', { agentId, unmanagedIds }, environmentId)
@@ -1361,9 +1474,9 @@ export const skillApiV2 = {
     isTauriRuntime() ? invoke<CopySyncPreview>('execute_sync_copy_target', { targetId, action }) : Promise.resolve(null as unknown as CopySyncPreview),
   deleteSkillTargetDistribution: (targetId: string, environmentId?: string) =>
     isTauriRuntime() ? invoke<void>('delete_skill_target_distribution', { targetId }, environmentId) : Promise.resolve(),
-  deleteSkillTargetDistributions: (targetIds: string[], environmentId?: string) =>
+  deleteSkillTargetDistributions: (targetIds: string[], environmentId?: string, cleanupReview?: AgentSkillCleanupReview) =>
     isTauriRuntime()
-      ? invoke<DeleteSkillTargetDistributionsResult>('delete_skill_target_distributions', { targetIds }, environmentId)
+      ? invoke<DeleteSkillTargetDistributionsResult>('delete_skill_target_distributions', { targetIds, ...(cleanupReview ? { cleanupReview } : {}) }, environmentId)
       : Promise.resolve({ deleted: targetIds.length, failures: [] }),
 
   listPacks: () => (isTauriRuntime() ? invoke<SkillPackSummary[]>('list_skill_packs_v2') : Promise.resolve([])),
@@ -1621,12 +1734,33 @@ export const skillApiV2 = {
     isTauriRuntime() ? invoke<AgentSkillInventoryAgent[]>('list_agent_skill_inventory_v2') : Promise.resolve(demoAgentInventory()),
   listProjects: () =>
     isTauriRuntime() ? invoke<ProjectSummary[]>('list_skill_projects_v2') : Promise.resolve(demoProjectSummaries()),
+  discoverProjects: () => invoke<ProjectDiscovery>('discover_skill_projects_v2', undefined, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  getProjectActivity: (projectId: string) =>
+    invoke<ProjectActivity>('get_project_activity_v2', { projectId }, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  readProjectConversation: (projectId: string, source: ProjectDiscoverySource, sessionId: string) =>
+    invoke<ProjectConversationHistory>('read_project_conversation_v2', { projectId, source, sessionId }, LOCAL_RUNTIME_ENVIRONMENT_ID),
   addProject: (rootPath: string) =>
     isTauriRuntime() ? invoke<ProjectDetail>('add_skill_project_v2', { rootPath }) : Promise.resolve(demoProjectDetail(rootPath)),
-  removeProject: (projectId: string) =>
-    isTauriRuntime() ? invoke<void>('remove_skill_project_v2', { projectId }) : Promise.resolve(),
+  updateProjectPath: (projectId: string, expectedRootPath: string, rootPath: string) =>
+    isTauriRuntime()
+      ? invoke<ProjectDetail>('update_skill_project_path_v2', { projectId, expectedRootPath, rootPath })
+      : Promise.resolve({ ...demoProjectDetail(rootPath), id: projectId }),
+  removeProject: (projectId: string, expectedRootPath: string, environmentId: string) =>
+    isTauriRuntime() ? invoke<void>('remove_skill_project_v2', { projectId, expectedRootPath }, environmentId) : Promise.resolve(),
+  setProjectPinned: (projectId: string, pinned: boolean) =>
+    isTauriRuntime() ? invoke<void>('set_skill_project_pinned_v2', { projectId, pinned }) : Promise.resolve(),
   getProjectDetail: (projectId: string) =>
     isTauriRuntime() ? invoke<ProjectDetail>('get_skill_project_detail_v2', { projectId }) : Promise.resolve(demoProjectDetail(projectId)),
+  listProjectConversations: (projectId: string, direction: ConversationMigrationDirection) =>
+    invoke<ProjectConversationSummary[]>('list_project_conversations', { projectId, direction }, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  previewProjectConversationMigration: (selection: ConversationMigrationSelection) =>
+    invoke<ConversationMigrationPreview>('preview_project_conversation_migration', { selection }, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  exportProjectConversationHandoff: (selection: ConversationMigrationSelection, revision: string, destination: string) =>
+    invoke<void>('export_project_conversation_handoff', { selection, revision, destination }, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  migrateProjectConversations: (selection: ConversationMigrationSelection, revision: string) =>
+    invoke<MigratedConversation[]>('migrate_project_conversations', { selection, revision }, LOCAL_RUNTIME_ENVIRONMENT_ID),
+  openMigratedCodexThread: (threadId: string) =>
+    invoke<void>('open_migrated_codex_thread', { threadId }, LOCAL_RUNTIME_ENVIRONMENT_ID),
   scanProject: (projectId: string) =>
     isTauriRuntime() ? invoke<ProjectDetail>('scan_skill_project_v2', { projectId }) : Promise.resolve(demoProjectDetail(projectId)),
   restoreProjectSkillLock: (projectId: string, revision: string, skillNames: string[]) =>
@@ -1637,14 +1771,14 @@ export const skillApiV2 = {
     isTauriRuntime()
       ? invoke<Record<string, ProjectLockedSkill['status']>>('verify_project_skill_lock_v2', { projectId, revision })
       : Promise.resolve<Record<string, ProjectLockedSkill['status']>>({}),
-  installCenterSkillsToProject: (projectId: string, agentId: string, skillIds: string[], requestedMode: 'link' | 'copy') =>
+  installCenterSkillsToProject: (projectId: string, expectedRootPath: string, agentId: string, skillIds: string[], requestedMode: 'link' | 'copy') =>
     isTauriRuntime()
-      ? invoke<ProjectDetail>('install_center_skills_to_project_v2', { projectId, agentId, skillIds, requestedMode })
-      : Promise.resolve(demoProjectDetail(projectId)),
-  installSkillPackToProject: (projectId: string, agentId: string, packId: string, requestedMode: 'link' | 'copy') =>
+      ? invoke<ProjectDetail>('install_center_skills_to_project_v2', { projectId, expectedRootPath, agentId, skillIds, requestedMode })
+      : Promise.resolve(demoProjectDetail(expectedRootPath)),
+  installSkillPackToProject: (projectId: string, expectedRootPath: string, agentId: string, packId: string, requestedMode: 'link' | 'copy') =>
     isTauriRuntime()
-      ? invoke<ProjectDetail>('install_skill_pack_to_project_v2', { projectId, agentId, packId, requestedMode })
-      : Promise.resolve(demoProjectDetail(projectId)),
+      ? invoke<ProjectDetail>('install_skill_pack_to_project_v2', { projectId, expectedRootPath, agentId, packId, requestedMode })
+      : Promise.resolve(demoProjectDetail(expectedRootPath)),
 
   runDiagnosis: () => (isTauriRuntime() ? invoke<DiagnosisIssue[]>('run_skill_manager_diagnosis') : Promise.resolve([])),
   listDiagnosisIssues: () => (isTauriRuntime() ? invoke<DiagnosisIssue[]>('list_diagnosis_issues') : Promise.resolve([])),
@@ -1655,8 +1789,8 @@ export const skillApiV2 = {
   executeSafeFixes: () => (isTauriRuntime() ? invoke<number>('execute_safe_fixes') : Promise.resolve(0)),
 
   exportSnapshot: () => (isTauriRuntime() ? invoke<string>('skill_manager_export_snapshot') : Promise.resolve('')),
-  openPath: (path: string) => (isTauriRuntime() ? invoke<void>('open_skill_path', { path }) : Promise.resolve()),
-  revealPath: (path: string) => (isTauriRuntime() ? invoke<void>('reveal_skill_path', { path }) : Promise.resolve()),
+  openPath: (path: string, environmentId?: string) => invokeNativePath('open_skill_path', path, environmentId),
+  revealPath: (path: string) => invokeNativePath('reveal_skill_path', path),
   searchMarketplaceSkills: (registryId?: string | null, query?: string | null, board?: string | null) =>
     isTauriRuntime()
       ? invoke<MarketplaceSkill[]>('search_marketplace_skills', { registryId: registryId ?? null, query: query ?? null, board: board ?? null })
@@ -1857,6 +1991,8 @@ function demoProjectSummaries(): ProjectSummary[] {
     createdAt: detail.createdAt,
     updatedAt: detail.updatedAt,
     lastScannedAt: detail.lastScannedAt,
+    pinned: detail.pinned,
+    detectedAgents: detail.detectedAgents,
     detectedAgentCount: detail.detectedAgentCount,
     skillCount: detail.skillCount,
     mcpCount: detail.mcpCount,
@@ -1875,6 +2011,8 @@ function demoProjectDetail(rootPath: string): ProjectDetail {
     createdAt: now,
     updatedAt: now,
     lastScannedAt: now,
+    pinned: false,
+    detectedAgents: { codex: 'Codex', 'claude-code': 'Claude Code' },
     detectedAgentCount: 2,
     skillCount: 3,
     mcpCount: 2,

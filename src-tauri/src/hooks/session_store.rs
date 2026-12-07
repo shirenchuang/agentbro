@@ -309,6 +309,8 @@ pub struct SessionState {
     pub terminal: String,
     pub phase: SessionPhase,
     pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
     pub duration: i64,
     pub tokens: TokenUsage,
     pub rate_limits: Option<RateLimitInfo>,
@@ -372,6 +374,7 @@ impl SessionState {
             terminal,
             phase: SessionPhase::Ready,
             started_at: Utc::now().timestamp(),
+            last_activity_at: None,
             duration: 0,
             tokens: TokenUsage::default(),
             rate_limits: None,
@@ -595,6 +598,7 @@ impl SessionStore {
                 Entry::Occupied(mut entry) => {
                     let current = entry.get_mut();
                     current.phase = observed.phase;
+                    current.last_activity_at = observed.last_activity_at;
                     current.description = observed.description;
                     current.session_title = observed.session_title;
                     current.term_bundle_id = observed.term_bundle_id;
@@ -661,7 +665,8 @@ impl SessionStore {
                 if session.phase == SessionPhase::WaitingApproval && session.pending_plan.is_none()
                 {
                     session.permission_in_host_app = permission_in_host_app;
-                    session.phase = if permission_in_host_app {
+                    session.phase = if permission_in_host_app || session.pending_question.is_some()
+                    {
                         SessionPhase::WaitingInput
                     } else {
                         SessionPhase::Processing
@@ -1346,6 +1351,45 @@ mod tests {
         let session = store.get_session("s1").expect("session should exist");
         assert_eq!(session.phase, SessionPhase::Processing);
         assert!(session.pending_permission.is_none());
+    }
+
+    #[test]
+    fn clearing_a_permission_keeps_the_separate_question_waiting() {
+        let store = seeded_store();
+        store.set_pending_question(
+            "s1",
+            Some(PendingQuestion {
+                question: "Continue?".to_string(),
+                options: vec!["Yes".to_string()],
+                descriptions: vec![],
+                header: None,
+                multi_select: false,
+                questions: vec![],
+                tool_use_id: Some("question".to_string()),
+                source: None,
+                response_mode: None,
+            }),
+        );
+        store.set_pending_permission(
+            "s1",
+            Some(PendingPermission {
+                tool_use_id: Some("permission".to_string()),
+                tool_name: "Read".to_string(),
+                tool_input: "notes.txt".to_string(),
+                diff: None,
+                options: None,
+            }),
+        );
+
+        store.clear_matching_permission("s1", Some("permission"));
+
+        let session = store.get_session("s1").unwrap();
+        assert_eq!(session.phase, SessionPhase::WaitingInput);
+        assert!(session.pending_permission.is_none());
+        assert_eq!(
+            session.pending_question.unwrap().tool_use_id.as_deref(),
+            Some("question")
+        );
     }
 
     #[test]

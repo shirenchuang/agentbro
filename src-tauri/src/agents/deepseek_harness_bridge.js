@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 
 const agent = 'deepseek-harness'
+const config = createRequire(import.meta.url)('./package.json')
 const endpoint = process.platform === 'win32'
-  ? { host: '127.0.0.1', port: createRequire(import.meta.url)('./package.json').agentbroHookPort }
-  : { path: process.env.AGENTBRO_HOOK_SOCKET ?? '/tmp/agentbro-' + process.getuid?.() + '.sock' }
+  ? { host: '127.0.0.1', port: config.agentbroHookPort }
+  : { path: config.agentbroHookSocket ?? process.env.AGENTBRO_HOOK_SOCKET ?? '/tmp/agentbro-' + process.getuid?.() + '.sock' }
 
 function send(payload, timeout, signal) {
   if (signal?.aborted) return Promise.resolve(null)
@@ -58,7 +59,7 @@ export function apply(ctx) {
   const lifetime = new AbortController()
   ctx.effect(() => () => lifetime.abort())
   const updates = new Map()
-  const pending = new Set()
+  const pending = new Map()
   const responses = new WeakMap()
 
   ctx.on('session/event', (session, event) => {
@@ -81,6 +82,8 @@ export function apply(ctx) {
         return
       }
       case 'turn/end':
+        pending.get(session.id)?.abort()
+        pending.delete(session.id)
         payload = {
           ...envelope(session, 'turn_end'),
           outcome: event.data.reason.kind,
@@ -103,10 +106,11 @@ export function apply(ctx) {
     const session = request.agent.session
     const reason = request.displayReason?.zh ?? request.reason ?? request.displayReason?.en
     if (!reason?.trim() || pending.has(session.id)) return next()
-    pending.add(session.id)
-    const signal = request.signal
-      ? AbortSignal.any([request.signal, lifetime.signal])
-      : lifetime.signal
+    const approval = new AbortController()
+    pending.set(session.id, approval)
+    const signals = [lifetime.signal, approval.signal]
+    if (request.signal) signals.push(request.signal)
+    const signal = AbortSignal.any(signals)
     try {
       await updates.get(session.id)
       const reply = await send({
@@ -115,12 +119,12 @@ export function apply(ctx) {
         tool_name: request.toolName,
         tool_input: { description: reason },
       }, 300000, signal)
-      if (request.signal?.aborted) return 'cancelled'
+      if (approval.signal.aborted || request.signal?.aborted) return 'cancelled'
       if (reply?.decision === 'allow' && reply.always !== true) return 'allowed-once'
       if (reply?.decision === 'deny') return 'rejected'
       return next()
     } finally {
-      pending.delete(session.id)
+      if (pending.get(session.id) === approval) pending.delete(session.id)
     }
   }, { prepend: true })
 }

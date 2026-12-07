@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Profiler } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,6 +7,9 @@ import { OverlayCard } from '../components/overlay/OverlayCard'
 import { useConfigStore } from '../stores/configStore'
 import { answerDisplayedPermission, useSessionStore } from '../stores/sessionStore'
 import { useThemeStore } from '../stores/themeStore'
+import { mapParsedMessages, useConversationUpdates } from '../hooks/useTauri'
+import type { ChatHistorySlice, ParsedMessage } from '../services/tauriApi'
+import type { EventCallback } from '@tauri-apps/api/event'
 import type { OverlayItem, SessionState } from '../types/agent'
 import { MATCH_NOTCH_HEIGHT } from '../utils/islandLayout'
 import { isApplePlatform } from '../utils/platform'
@@ -14,7 +17,7 @@ import { isApplePlatform } from '../utils/platform'
 const tauriMocks = vi.hoisted(() => ({
   listen: vi.fn<typeof import('@tauri-apps/api/event').listen>(() => Promise.resolve(() => {})),
   getChatHistory: vi.fn(() => Promise.resolve([])),
-  getChatHistoryTail: vi.fn(() => Promise.resolve({ messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null })),
+  getChatHistoryTail: vi.fn<typeof import('../services/tauriApi').getChatHistoryTail>(),
   isTerminalFocused: vi.fn((sessionId?: string) => Promise.resolve(Boolean(sessionId && false))),
   jumpToTerminal: vi.fn(() => Promise.resolve()),
   respondPermission: vi.fn(() => Promise.resolve()),
@@ -70,8 +73,9 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, fallback?: string | { defaultValue?: string }) => {
+    t: (key: string, fallback?: string | { defaultValue?: string; tool?: string }) => {
       if (typeof fallback === 'string') return fallback
+      if (key === 'notch.needsApprovalTool') return `Needs approval: ${fallback?.tool}`
       return fallback?.defaultValue ?? key
     },
   }),
@@ -109,6 +113,7 @@ function mountIsland(activeOverlay: OverlayItem | null = null, sessionOverrides:
     permissionReplies: new Map(),
     questionReplies: new Map(),
     planReplies: new Map(),
+    followUpDrafts: new Map(),
     rateLimits: undefined,
     hookNotification: null,
     wakeSilencedUntil: 0,
@@ -136,6 +141,13 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
+function assistantHistory(text: string): ChatHistorySlice {
+  return {
+    messages: [{ id: 'reply', role: 'assistant', timestamp: '2026-11-01T00:00:00Z', blocks: [{ type: 'text', text }] }],
+    hasMore: false, firstMessageId: 'reply', totalCount: 1, transcriptPath: null,
+  }
+}
+
 it('opens the notification session list once per keyboard or pointer activation', async () => {
   const onShowSessions = vi.fn()
   render(
@@ -158,6 +170,9 @@ describe('NotchPanel island shell', () => {
     vi.clearAllMocks()
     useSessionStore.setState({ acknowledgedInteractionIds: new Map() })
     tauriMocks.getChatHistory.mockResolvedValue([])
+    tauriMocks.getChatHistoryTail.mockReset().mockResolvedValue({
+      messages: [], hasMore: false, firstMessageId: null, totalCount: 0, transcriptPath: null,
+    })
     tauriMocks.isTerminalFocused.mockResolvedValue(false)
     tauriMocks.jumpToTerminal.mockResolvedValue(undefined)
     tauriMocks.respondPermission.mockResolvedValue(undefined)
@@ -188,6 +203,7 @@ describe('NotchPanel island shell', () => {
       islandAnimationScale: 1,
       islandSurfaceMode: 'island',
       maxPanelHeight: 600,
+      maxVisibleSessions: useConfigStore.getInitialState().maxVisibleSessions,
       collapsedWidthScale: 100,
       compactPillWidth: useConfigStore.getInitialState().compactPillWidth,
       customNotchHeight: useConfigStore.getInitialState().customNotchHeight,
@@ -1123,13 +1139,172 @@ describe('NotchPanel island shell', () => {
     mountIsland()
 
     fireEvent.click(screen.getByText('agentbro · Port dynamic island'))
-    await waitFor(() => expect(useSessionStore.getState().panelState).toBe('expanded'))
+    await screen.findByRole('button', { name: 'notch.back' })
 
     fireEvent.keyDown(document.body, { key: 'Escape' })
 
     expect(useSessionStore.getState().panelState).toBe('hover')
     expect(useSessionStore.getState().wakeSilencedUntil).toBe(0)
-    expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'agentbro · Port dynamic island' })).toHaveFocus()
+  })
+
+  it('reads the detail once on open and keeps a newer transcript when the first read finishes late', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail
+      .mockReturnValueOnce(firstRead.promise)
+      .mockResolvedValueOnce(assistantHistory('Current reply from the transcript'))
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledExactlyOnceWith('s1', { limit: 50, minConversationMessages: 10 })
+
+    act(() => {
+      const current = { ...useSessionStore.getState().sessions.s1, lastActivityAt: Date.now() }
+      useSessionStore.setState({ sessions: { s1: current }, sessionList: [current] })
+    })
+    expect(await screen.findByText('Current reply from the transcript')).toBeInTheDocument()
+
+    await act(async () => { firstRead.resolve(assistantHistory('Earlier transcript reply')) })
+    expect(screen.queryByText('Earlier transcript reply')).not.toBeInTheDocument()
+    expect(screen.getByText('Current reply from the transcript')).toBeInTheDocument()
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a transcript pushed by the file watcher while a detail read is pending', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(firstRead.promise)
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    act(() => useSessionStore.getState().setChatHistory('s1', [
+      { role: 'assistant', content: 'Reply from the live watcher', timestamp: Date.now() },
+    ]))
+
+    await act(async () => { firstRead.resolve(assistantHistory('Older disk snapshot')) })
+    expect(screen.getByText('Reply from the live watcher')).toBeInTheDocument()
+    expect(screen.queryByText('Older disk snapshot')).not.toBeInTheDocument()
+    expect(tauriMocks.getChatHistoryTail).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps same-time replies and updates existing tools in a bounded live transcript', async () => {
+    const timestamp = '2026-11-01T00:00:00Z'
+    const prompt: ParsedMessage = { id: 'prompt', role: 'user', timestamp, blocks: [{ type: 'text', text: 'Check the file' }] }
+    const tool: ParsedMessage = {
+      id: 'tool', role: 'assistant', timestamp, blocks: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }],
+    }
+    const result: ParsedMessage = {
+      id: 'result', role: 'user', timestamp,
+      blocks: [{ type: 'tool_result', toolUseId: 'read', content: 'Missing file', isError: true }],
+    }
+    const reply: ParsedMessage = {
+      id: 'reply', role: 'assistant', timestamp, blocks: [{ type: 'text', text: 'The file is missing' }],
+    }
+    const allMessages = [prompt, tool, result, reply]
+    const update = {
+      sessionId: 's1',
+      history: { messages: allMessages, hasMore: true, totalCount: 612, firstMessageId: 'prompt', transcriptPath: null },
+    }
+    const pendingRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(pendingRead.promise)
+    tauriMocks.isTauri.mockReturnValue(true)
+    renderHook(() => useConversationUpdates())
+    await waitFor(() => expect(tauriMocks.listen).toHaveBeenCalledWith('conversation-update', expect.any(Function)))
+    const emit = tauriMocks.listen.mock.calls.find(([name]) => name === 'conversation-update')?.[1] as EventCallback<typeof update>
+    tauriMocks.isTauri.mockReturnValue(false)
+    mountIsland(null, {
+      chatHistory: [
+        { role: 'user', content: 'An old parsed prompt', timestamp: Date.parse(timestamp) },
+        ...mapParsedMessages([prompt, tool]),
+        { role: 'user', content: 'An unsynced follow-up', timestamp: Date.parse(timestamp) + 1, optimistic: true },
+      ],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    await screen.findByRole('button', { name: 'notch.back' })
+    act(() => emit({ event: 'conversation-update', id: 1, payload: update }))
+
+    expect(await screen.findByText('The file is missing')).toBeInTheDocument()
+    expect(screen.getByText('An unsynced follow-up')).toBeInTheDocument()
+    expect(screen.queryByText('An old parsed prompt')).not.toBeInTheDocument()
+    const readTool = useSessionStore.getState().sessions.s1.chatHistory.find((message) => message.role === 'assistant')
+    expect(readTool?.toolCalls).toMatchObject([{ toolUseId: 'read', status: 'error', result: 'Missing file' }])
+    act(() => emit({ event: 'conversation-update', id: 2, payload: update }))
+    await act(async () => { pendingRead.resolve(assistantHistory('Earlier disk snapshot')) })
+    expect(screen.getAllByText('The file is missing')).toHaveLength(1)
+    expect(screen.queryByText('Earlier disk snapshot')).not.toBeInTheDocument()
+  })
+
+  it('discards a late detail read after Escape or a keyboard session switch', async () => {
+    const firstRead = deferred<ChatHistorySlice>()
+    const nextRead = deferred<ChatHistorySlice>()
+    tauriMocks.getChatHistoryTail.mockReturnValueOnce(firstRead.promise).mockReturnValueOnce(nextRead.promise)
+    useConfigStore.setState({
+      shortcuts: [{ action: 'next-session', label: 'Next Session', keys: 'CommandOrControl+]' }],
+    })
+    mountIsland()
+    const second = session({ id: 's2', sessionTitle: 'Second workspace' })
+    act(() => {
+      const first = useSessionStore.getState().sessions.s1
+      useSessionStore.setState({ sessions: { s1: first, s2: second }, sessionList: [first, second] })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    fireEvent.keyDown(back, { key: ']', ...primaryModifierKeyEvent() })
+    await waitFor(() => expect(tauriMocks.getChatHistoryTail).toHaveBeenLastCalledWith(
+      's2', { limit: 50, minConversationMessages: 10 },
+    ))
+    await act(async () => { firstRead.resolve(assistantHistory('Late first session reply')) })
+    expect(useSessionStore.getState().sessions.s1.chatHistory).toEqual([])
+
+    fireEvent.keyDown(back, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+    await act(async () => { nextRead.resolve(assistantHistory('Late closed session reply')) })
+    expect(useSessionStore.getState().sessions.s2.chatHistory).toEqual([])
+  })
+
+  it.each(['Escape', 'Back'])('restores the original session title after a keyboard %s and list reordering', async (exit) => {
+    const keyboard = userEvent.setup()
+    useConfigStore.setState({ maxVisibleSessions: 1 })
+    mountIsland(null, { sessionTitle: 'Keyboard workspace' })
+    const title = 'agentbro · Keyboard workspace'
+    screen.getByRole('button', { name: title }).focus()
+    await keyboard.keyboard('{Enter}')
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    expect(back).toHaveFocus()
+    expect(fireEvent.keyDown(back, { key: 'Enter', repeat: true })).toBe(false)
+
+    const current = useSessionStore.getState().sessions.s1
+    const next = session({
+      id: 's2', sessionTitle: 'New approval', phase: 'waiting_approval',
+      pendingPermission: { toolName: 'Read', toolUseId: 'reorder-test', toolInput: '{}' },
+    })
+    act(() => useSessionStore.setState({ sessions: { s1: current, s2: next }, sessionList: [next, current] }))
+    expect(back).toHaveFocus()
+    tauriMocks.setNotchFocusable.mockClear()
+    await keyboard.keyboard(exit === 'Escape' ? '{Escape}' : '[Space]')
+
+    expect(await screen.findByRole('button', { name: title })).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'agentbro · New approval' })).toBeInTheDocument()
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(tauriMocks.setNotchFocusable).not.toHaveBeenCalledWith(false)
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+  })
+
+  it('moves focus to a remaining session when the open detail disappears', async () => {
+    mountIsland(null, { sessionTitle: 'Closing session' })
+    const keyboard = userEvent.setup()
+    screen.getByRole('button', { name: 'agentbro · Closing session' }).focus()
+    await keyboard.keyboard('{Enter}')
+    expect(await screen.findByRole('button', { name: 'notch.back' })).toHaveFocus()
+
+    const remaining = session({ id: 's2', sessionTitle: 'Remaining session' })
+    act(() => useSessionStore.setState({
+      sessions: { s2: remaining }, sessionList: [remaining], activeSessionId: null,
+    }))
+    expect(await screen.findByRole('button', { name: 'agentbro · Remaining session' })).toHaveFocus()
   })
 
   it('renders task-completion feedback as an AgentBro-style panel', () => {
@@ -1392,6 +1567,100 @@ describe('NotchPanel island shell', () => {
     await waitFor(() => expect(tauriMocks.sendMessage).toHaveBeenCalledWith('s1', 'continue please'))
   })
 
+  it('keeps a failed follow-up draft and blocks duplicate sends while waiting', async () => {
+    const firstSend = deferred()
+    tauriMocks.sendMessage.mockReturnValueOnce(firstSend.promise)
+    mountIsland()
+
+    const title = 'agentbro · Port dynamic island'
+    fireEvent.click(screen.getByRole('button', { name: title }))
+    const input = await screen.findByPlaceholderText('notch.typeMessage')
+    const send = screen.getByRole('button', { name: 'notch.send' })
+    fireEvent.change(input, { target: { value: 'Check the test output' } })
+    fireEvent.mouseDown(send)
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(tauriMocks.sendMessage).toHaveBeenCalledExactlyOnceWith('s1', 'Check the test output')
+    expect(input).toHaveValue('Check the test output')
+    expect(send).toBeDisabled()
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    await waitFor(() => expect(input).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: title }))
+    const reopened = await screen.findByPlaceholderText('notch.typeMessage')
+    expect(reopened).toHaveValue('Check the test output')
+    expect(screen.getByRole('button', { name: 'notch.send' })).toBeDisabled()
+
+    await act(async () => { firstSend.reject(new Error('Terminal disconnected')) })
+    expect(screen.getByRole('alert')).toHaveTextContent('Terminal disconnected')
+    expect(reopened).toHaveValue('Check the test output')
+    expect(screen.getByRole('button', { name: 'notch.send' })).not.toBeDisabled()
+
+    fireEvent.keyDown(reopened, { key: 'Enter' })
+    await waitFor(() => expect(reopened).toHaveValue(''))
+    expect(tauriMocks.sendMessage).toHaveBeenNthCalledWith(2, 's1', 'Check the test output')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByText('Check the test output')).toBeInTheDocument()
+  })
+
+  it('keeps follow-up errors and newer edits with the session that owns them', async () => {
+    const firstSend = deferred()
+    const secondSend = deferred()
+    tauriMocks.sendMessage.mockReturnValueOnce(firstSend.promise).mockReturnValueOnce(secondSend.promise)
+    useConfigStore.setState({
+      shortcuts: [{ action: 'next-session', label: 'Next Session', keys: 'CommandOrControl+]' }],
+    })
+    mountIsland()
+    const second = session({ id: 's2', sessionTitle: 'Second workspace' })
+    act(() => {
+      const first = useSessionStore.getState().sessions.s1
+      useSessionStore.setState({ sessions: { s1: first, s2: second }, sessionList: [first, second] })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const input = await screen.findByPlaceholderText('notch.typeMessage')
+    const nextSession = () => fireEvent.keyDown(input, { key: ']', ...primaryModifierKeyEvent() })
+
+    fireEvent.change(input, { target: { value: 'First follow-up' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    nextSession()
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+    expect(input).toHaveValue('')
+
+    fireEvent.change(input, { target: { value: 'Second follow-up' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.change(input, { target: { value: 'Newer draft in the second session' } })
+    await act(async () => { firstSend.reject(new Error('First session disconnected')) })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await act(async () => { secondSend.resolve() })
+    expect(input).toHaveValue('Newer draft in the second session')
+    expect(tauriMocks.sendMessage).toHaveBeenNthCalledWith(2, 's2', 'Second follow-up')
+
+    nextSession()
+    expect(input).toHaveValue('First follow-up')
+    expect(screen.getByRole('alert')).toHaveTextContent('First session disconnected')
+  })
+
+  it('keeps a permission that arrives while the follow-up command is pending', async () => {
+    const sending = deferred()
+    tauriMocks.sendMessage.mockReturnValueOnce(sending.promise)
+    mountIsland()
+
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const input = await screen.findByPlaceholderText('notch.typeMessage')
+    fireEvent.change(input, { target: { value: 'Read the project status' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    act(() => useSessionStore.getState().replaceAllSessions([{
+      ...useSessionStore.getState().sessions.s1,
+      phase: 'waiting_approval',
+      pendingPermission: { toolUseId: 'new-approval', toolName: 'Read', toolInput: '{}' },
+    }]))
+
+    await act(async () => { sending.resolve() })
+    const current = useSessionStore.getState().sessions.s1
+    expect(current.phase).toBe('waiting_approval')
+    expect(current.pendingPermission?.toolUseId).toBe('new-approval')
+  })
+
   it('keeps a failed detail reply and its draft available for retry', async () => {
     tauriMocks.respondQuestion.mockRejectedValueOnce(new Error('Hook disconnected'))
     mountIsland(null, {
@@ -1416,10 +1685,23 @@ describe('NotchPanel island shell', () => {
     await waitFor(() => expect(useSessionStore.getState().sessions.s1.pendingQuestion).toBeUndefined())
   })
 
-  it('routes detail approval bar actions on mouse down', async () => {
+  it('shows the pending tool and routes detail approval actions on mouse down', async () => {
+    const toolInput = '{"command":"pnpm test"}'
     mountIsland(null, {
       phase: 'waiting_approval',
-      pendingPermission: { toolName: 'Bash', toolInput: '{"command":"pnpm test"}' },
+      pendingPermission: { toolUseId: 'pending-bash', toolName: 'Bash', toolInput },
+      chatHistory: [
+        { role: 'permission', toolName: 'Bash', toolInput, timestamp: 1 },
+        { role: 'tool_use', toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running', timestamp: 2 },
+        {
+          role: 'assistant', content: '', trailingContent: 'Waiting for confirmation', timestamp: 3,
+          toolCalls: [{ toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running' }],
+        },
+      ],
+      activeTools: [
+        { toolUseId: 'pending-bash', toolName: 'Bash', toolInput, status: 'running', startedAt: 2 },
+        { toolUseId: 'other-bash', toolName: 'Bash', toolInput: 'echo background', status: 'running', startedAt: 3 },
+      ],
     })
 
     act(() => {
@@ -1427,11 +1709,21 @@ describe('NotchPanel island shell', () => {
     })
     await waitFor(() => expect(document.querySelector('.chat-view')).toBeInTheDocument())
 
+    expect(document.querySelector('.approval-bar__warning-text')).toHaveTextContent('notch.needsApproval')
+    expect(document.querySelector('.approval-bar__tool-name')).toHaveTextContent('Bash')
+    expect(document.querySelector('.approval-bar__tool-input')).toHaveTextContent('pnpm test')
+    expect(document.querySelector('.msg__perm-header')).toHaveTextContent('notch.permissionRequest')
+    expect(screen.getByText('Waiting for confirmation')).toBeInTheDocument()
+    expect(document.querySelector('.msg__process')).not.toBeInTheDocument()
+    const runningTools = document.querySelectorAll('.msg--tool')
+    expect(runningTools).toHaveLength(1)
+    fireEvent.click(runningTools[0])
+    expect(runningTools[0]).toHaveTextContent('echo background')
     const allowButton = document.querySelector('.approval-bar__btn--allow') as HTMLElement
     expect(allowButton).toBeInTheDocument()
     fireEvent.mouseDown(allowButton)
 
-    expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, false, undefined)
+    expect(tauriMocks.respondPermission).toHaveBeenCalledWith('s1', true, false, 'pending-bash')
     await waitFor(() => {
       expect(useSessionStore.getState().sessions.s1.pendingPermission).toBeUndefined()
     })
@@ -1986,6 +2278,7 @@ describe('NotchPanel island shell', () => {
     const scrollRegion = document.querySelector('.perm-card__scroll')
     const actions = document.querySelector('.perm-card__actions')
     expect(scrollRegion).toBeInTheDocument()
+    expect(scrollRegion).toHaveTextContent('Needs approval: Bash')
     expect(actions).toBeInTheDocument()
     expect(scrollRegion).not.toContainElement(actions as HTMLElement)
   })
@@ -2000,10 +2293,13 @@ describe('NotchPanel island shell', () => {
     }, {
       phase: 'waiting_approval',
       pendingPermission: { toolName: 'Bash', toolInput: '{"command":"pnpm test"}' },
+      lastToolName: 'Bash',
+      lastToolTarget: 'pnpm test',
     })
 
     fireEvent.keyDown(document.body, { key: 'Escape' })
     expect(useSessionStore.getState().panelState).toBe('collapsed')
+    expect(document.querySelector('.collapsed-bar__waiting-label')).toHaveTextContent('Needs approval: Bash')
 
     fireEvent.pointerEnter(screen.getByRole('region', { name: 'AgentBro' }).parentElement!)
     await waitFor(() => expect(useSessionStore.getState().panelState).toBe('hover'))
@@ -2013,7 +2309,11 @@ describe('NotchPanel island shell', () => {
       expect(document.querySelector('.notch-panel__alert-content')).not.toBeInTheDocument()
       expect(document.querySelector('.hover-list')).toBeInTheDocument()
       expect(screen.getByText('agentbro · Port dynamic island')).toBeInTheDocument()
-      expect(document.querySelector('.hover-list__inline-perm')).toBeInTheDocument()
+      const permission = document.querySelector('.hover-list__inline-perm')
+      expect(permission).toHaveTextContent('notch.needsApproval')
+      expect(permission).toHaveTextContent('Bash')
+      expect(permission).toHaveTextContent('pnpm test')
+      expect(screen.queryByText('notch.tool.running')).not.toBeInTheDocument()
     })
   })
 

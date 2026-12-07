@@ -67,15 +67,21 @@ pub fn get_provider(
     app_type: &SwitchAppType,
     id: &str,
 ) -> anyhow::Result<Option<SwitchProvider>> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT * FROM providers WHERE id = ?1 AND app_type = ?2")?;
-        let mut rows = stmt.query_map(params![id, app_type.as_str()], SwitchProvider::from_row)?;
-        match rows.next() {
-            Some(Ok(p)) => Ok(Some(p)),
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(None),
-        }
-    })
+    db.with_conn(|conn| get_provider_on(conn, app_type, id))
+}
+
+pub(super) fn get_provider_on(
+    conn: &Connection,
+    app_type: &SwitchAppType,
+    id: &str,
+) -> anyhow::Result<Option<SwitchProvider>> {
+    let mut stmt = conn.prepare("SELECT * FROM providers WHERE id = ?1 AND app_type = ?2")?;
+    let mut rows = stmt.query_map(params![id, app_type.as_str()], SwitchProvider::from_row)?;
+    match rows.next() {
+        Some(Ok(p)) => Ok(Some(p)),
+        Some(Err(e)) => Err(e.into()),
+        None => Ok(None),
+    }
 }
 
 pub fn create_provider(db: &SwitchDatabase, provider: &SwitchProvider) -> anyhow::Result<()> {
@@ -151,20 +157,29 @@ pub fn delete_provider(
 pub fn set_current(db: &SwitchDatabase, app_type: &SwitchAppType, id: &str) -> anyhow::Result<()> {
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
-            params![app_type.as_str()],
-        )?;
-        let affected = tx.execute(
-            "UPDATE providers SET is_current = 1 WHERE id = ?1 AND app_type = ?2",
-            params![id, app_type.as_str()],
-        )?;
-        if affected == 0 {
-            anyhow::bail!("provider not found: {id}");
-        }
+        select_current_on(&tx, app_type, id)?;
         tx.commit()?;
         Ok(())
     })
+}
+
+pub(super) fn select_current_on(
+    conn: &Connection,
+    app_type: &SwitchAppType,
+    id: &str,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
+        params![app_type.as_str()],
+    )?;
+    let affected = conn.execute(
+        "UPDATE providers SET is_current = 1 WHERE id = ?1 AND app_type = ?2",
+        params![id, app_type.as_str()],
+    )?;
+    if affected == 0 {
+        anyhow::bail!("provider not found: {id}");
+    }
+    Ok(())
 }
 
 pub fn duplicate_provider(
@@ -187,14 +202,19 @@ pub fn get_current(
     db: &SwitchDatabase,
     app_type: &SwitchAppType,
 ) -> anyhow::Result<Option<SwitchProvider>> {
-    db.with_conn(|conn| {
-        let mut stmt =
-            conn.prepare("SELECT * FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")?;
-        let mut rows = stmt.query_map(params![app_type.as_str()], SwitchProvider::from_row)?;
-        match rows.next() {
-            Some(Ok(p)) => Ok(Some(p)),
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(None),
-        }
-    })
+    db.with_conn(|conn| get_current_on(conn, app_type))
+}
+
+pub(super) fn get_current_on(
+    conn: &Connection,
+    app_type: &SwitchAppType,
+) -> anyhow::Result<Option<SwitchProvider>> {
+    let mut stmt =
+        conn.prepare("SELECT * FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")?;
+    let mut rows = stmt.query_map(params![app_type.as_str()], SwitchProvider::from_row)?;
+    match rows.next() {
+        Some(Ok(p)) => Ok(Some(p)),
+        Some(Err(e)) => Err(e.into()),
+        None => Ok(None),
+    }
 }

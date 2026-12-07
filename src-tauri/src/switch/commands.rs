@@ -8,7 +8,7 @@ use super::presets::{self, ProviderPreset};
 use super::pricing::{self, ModelPricing};
 use super::prompts::{self, SwitchPrompt};
 use super::providers::{self, SwitchProvider};
-use super::usage::{self, DailyCost, ModelUsage, ProviderUsage, UsageSummary};
+use super::usage::{self, UsageReport};
 use crate::commands::AppState;
 
 #[tauri::command]
@@ -53,13 +53,7 @@ pub async fn switch_set_current(
     id: String,
 ) -> Result<(), String> {
     let at: SwitchAppType = app_type.parse().map_err(|e: String| e)?;
-    providers::set_current(&state.switch_db, &at, &id).map_err(|e| e.to_string())?;
-    if let Some(provider) =
-        providers::get_provider(&state.switch_db, &at, &id).map_err(|e| e.to_string())?
-    {
-        live_writer::write_provider_to_agent_config(&provider).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    live_writer::activate_provider(&state.switch_db, &at, &id).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -168,42 +162,40 @@ pub async fn switch_list_presets() -> Result<Vec<ProviderPreset>, String> {
     Ok(presets::list_presets())
 }
 
+#[tauri::command]
+pub(crate) fn switch_pending_provider_link(
+    window: tauri::WebviewWindow,
+    imports: State<'_, super::deeplink::ProviderLinkImports>,
+) -> Result<Option<super::deeplink::ProviderLinkPreview>, String> {
+    if window.label() != "settings" {
+        return Err("providerLinkUnavailable".into());
+    }
+    Ok(imports.preview())
+}
+
+#[tauri::command]
+pub(crate) fn switch_resolve_provider_link(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    imports: State<'_, super::deeplink::ProviderLinkImports>,
+    id: String,
+    import: bool,
+) -> Result<Option<&'static str>, String> {
+    if window.label() != "settings" {
+        return Err("providerLinkUnavailable".into());
+    }
+    imports.resolve(&state.switch_db, &id, import)
+}
+
 // --- Usage commands ---
 
 #[tauri::command]
-pub async fn switch_get_usage_summary(
+pub async fn switch_get_usage_report(
     state: State<'_, AppState>,
     app_type: String,
     days: u32,
-) -> Result<UsageSummary, String> {
-    usage::get_usage_summary(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn switch_get_usage_by_provider(
-    state: State<'_, AppState>,
-    app_type: String,
-    days: u32,
-) -> Result<Vec<ProviderUsage>, String> {
-    usage::get_usage_by_provider(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn switch_get_usage_by_model(
-    state: State<'_, AppState>,
-    app_type: String,
-    days: u32,
-) -> Result<Vec<ModelUsage>, String> {
-    usage::get_usage_by_model(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn switch_get_daily_cost(
-    state: State<'_, AppState>,
-    app_type: String,
-    days: u32,
-) -> Result<Vec<DailyCost>, String> {
-    usage::get_daily_cost(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
+) -> Result<UsageReport, String> {
+    usage::get_usage_report(&state.switch_db, &app_type, days).map_err(|e| e.to_string())
 }
 
 // --- Pricing commands ---

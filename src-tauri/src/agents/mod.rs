@@ -21,6 +21,7 @@ pub mod hook_manager;
 pub mod kimi;
 pub mod kiro;
 pub mod opencode;
+pub(crate) mod opencode_config;
 pub mod pi;
 pub mod profiles;
 pub mod programs;
@@ -44,6 +45,184 @@ pub fn project_name_from_path(path: &str) -> String {
         .find(|part| !part.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+pub fn post_tool_status(raw: &serde_json::Value) -> String {
+    let failed = match raw.get("tool_error") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    if failed {
+        "error".to_string()
+    } else {
+        "success".to_string()
+    }
+}
+
+/// Parse the Cursor-shaped execution hooks the bridge forwards with its own key
+/// names (`command`, `tool_result`, `mcp_*`, `response_content`,
+/// `thought_content`). Shared by every adapter that can receive Cursor hooks so
+/// the key priorities stay identical; returns `None` for any other event.
+pub fn parse_cursor_execution_event(
+    raw: &serde_json::Value,
+    event: &str,
+    session_id: &str,
+    cwd: &str,
+) -> Option<AgentEvent> {
+    match event {
+        "beforeShellExecution" => {
+            let command = raw
+                .get("command")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    raw.get("tool_input")
+                        .and_then(|v| v.get("command"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            Some(AgentEvent::ShellExecutionStart {
+                session_id: session_id.to_string(),
+                command,
+                cwd: cwd.to_string(),
+            })
+        }
+        "afterShellExecution" => {
+            let command = raw
+                .get("command")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    raw.get("tool_input")
+                        .and_then(|v| v.get("command"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            let exit_code = raw
+                .get("exit_code")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    raw.get("tool_result")
+                        .and_then(|r| r.get("exit_code"))
+                        .and_then(|v| v.as_i64())
+                })
+                .map(|v| v as i32);
+            let stdout = raw
+                .get("stdout")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    raw.get("tool_result")
+                        .and_then(|r| r.get("stdout"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(|s| s.to_string());
+            let stderr = raw
+                .get("stderr")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    raw.get("tool_result")
+                        .and_then(|r| r.get("stderr"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(|s| s.to_string());
+            let duration_ms = raw.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some(AgentEvent::ShellExecutionEnd {
+                session_id: session_id.to_string(),
+                command,
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms,
+            })
+        }
+        "beforeMCPExecution" => {
+            let server_name = raw
+                .get("mcp_server")
+                .or_else(|| raw.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mcp_tool_name = raw
+                .get("mcp_tool")
+                .or_else(|| raw.get("tool_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = raw
+                .get("mcp_arguments")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            Some(AgentEvent::MCPExecutionStart {
+                session_id: session_id.to_string(),
+                server_name,
+                tool_name: mcp_tool_name,
+                arguments,
+            })
+        }
+        "afterMCPExecution" => {
+            let server_name = raw
+                .get("mcp_server")
+                .or_else(|| raw.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mcp_tool_name = raw
+                .get("mcp_tool")
+                .or_else(|| raw.get("tool_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let result = raw.get("mcp_result").map(|v| v.to_string());
+            let error = raw
+                .get("mcp_error")
+                .or_else(|| raw.get("error"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let duration_ms = raw.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some(AgentEvent::MCPExecutionEnd {
+                session_id: session_id.to_string(),
+                server_name,
+                tool_name: mcp_tool_name,
+                result,
+                error,
+                duration_ms,
+            })
+        }
+        "afterAgentResponse" => {
+            let content = raw
+                .get("response_content")
+                .or_else(|| raw.get("text"))
+                .or_else(|| raw.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ct = raw
+                .get("content_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text")
+                .to_string();
+            Some(AgentEvent::AgentResponse {
+                session_id: session_id.to_string(),
+                content,
+                content_type: ct,
+            })
+        }
+        "afterAgentThought" => {
+            let thought = raw
+                .get("thought_content")
+                .or_else(|| raw.get("thought"))
+                .or_else(|| raw.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(AgentEvent::AgentThought {
+                session_id: session_id.to_string(),
+                thought,
+            })
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -122,10 +301,10 @@ pub enum AgentEvent {
     },
     RateLimitUpdate {
         session_id: String,
-        five_hour_usage: f64,
-        five_hour_remaining: String,
-        seven_day_usage: f64,
-        seven_day_remaining: String,
+        five_hour_usage: Option<f64>,
+        five_hour_remaining: Option<String>,
+        seven_day_usage: Option<f64>,
+        seven_day_remaining: Option<String>,
         status_line_text: Option<String>,
         total_input_tokens: Option<u64>,
         total_output_tokens: Option<u64>,
@@ -299,6 +478,7 @@ impl_default_adapter!(
 
 #[cfg(test)]
 mod tests {
+    use super::post_tool_status;
     use super::project_name_from_path;
 
     #[test]
@@ -321,5 +501,42 @@ mod tests {
         );
         assert_eq!(project_name_from_path("agentbro"), "agentbro");
         assert_eq!(project_name_from_path(""), "");
+    }
+
+    #[test]
+    fn post_tool_status_reports_error_when_tool_error_is_present() {
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": "exit status 1" })),
+            "error"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": { "message": "boom" } })),
+            "error"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": true })),
+            "error"
+        );
+    }
+
+    #[test]
+    fn post_tool_status_reports_success_without_a_usable_tool_error() {
+        assert_eq!(post_tool_status(&serde_json::json!({})), "success");
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": null })),
+            "success"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": "" })),
+            "success"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_error": "   " })),
+            "success"
+        );
+        assert_eq!(
+            post_tool_status(&serde_json::json!({ "tool_response": { "exit_code": 0 } })),
+            "success"
+        );
     }
 }

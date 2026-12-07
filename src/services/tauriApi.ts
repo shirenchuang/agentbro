@@ -78,6 +78,7 @@ export interface BackendSession {
   terminal: string
   phase: string
   startedAt: number
+  lastActivityAt?: number | null
   duration: number
   tokens: { input: number; output: number; cacheRead: number; cacheCreate: number }
   rateLimits: {

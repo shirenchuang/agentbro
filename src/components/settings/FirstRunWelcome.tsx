@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useConfigStore } from '../../stores/configStore'
 import { completeFirstRunSetup } from '../../services/tauriApi'
+import { ModalDialog } from '../skills-v2/PreviewDialog'
 
 type SurfaceMode = 'island' | 'pet'
 
@@ -14,6 +16,7 @@ export function FirstRunWelcome() {
   const { t } = useTranslation()
   const initialSurfaceMode = useConfigStore((s) => s.islandSurfaceMode)
   const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(initialSurfaceMode)
+  const initialSurfaceRef = useRef<HTMLButtonElement>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -39,15 +42,20 @@ export function FirstRunWelcome() {
     }
   }
 
+  const wrapTab = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Tab') return
+    const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')
+    const first = buttons[0]
+    const last = buttons[buttons.length - 1]
+    if (!first || document.activeElement !== (event.shiftKey ? first : last)) return
+    event.preventDefault()
+    const next = event.shiftKey ? last : first
+    next.focus()
+  }
+
   return (
-    <div className="first-run-overlay">
-      <section
-        className="first-run-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-busy={saving}
-        aria-labelledby="first-run-title"
-      >
+    <ModalDialog titleId="first-run-title" overlayClassName="first-run-overlay" busy={saving} initialFocusRef={initialSurfaceRef}>
+      <section className="first-run-dialog" onKeyDown={wrapTab}>
         <div className="first-run-dialog__brand">
           <img src="/agentbro-app-icon.png" alt="" />
           <span>AgentBro</span>
@@ -67,6 +75,7 @@ export function FirstRunWelcome() {
             {surfaceOptions.map((option) => (
               <button
                 key={option.value}
+                ref={option.value === initialSurfaceMode ? initialSurfaceRef : undefined}
                 className={`first-run-surface__option${surfaceMode === option.value ? ' first-run-surface__option--active' : ''}`}
                 type="button"
                 role="radio"
@@ -98,6 +107,6 @@ export function FirstRunWelcome() {
           </button>
         </div>
       </section>
-    </div>
+    </ModalDialog>
   )
 }
