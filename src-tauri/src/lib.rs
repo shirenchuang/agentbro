@@ -3371,7 +3371,7 @@ async fn preview_github_repo_import(
     github_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let repo = normalize_github_repo_ref(&repo_url)?;
-    let previews =
+    let preview =
         skills::installer::preview_github_skills_with_token(&repo.spec, github_token.as_deref())?;
     let manager = skills::v2::service()?;
     manager.scan_center_into_db()?;
@@ -3380,7 +3380,8 @@ async fn preview_github_repo_import(
         .into_iter()
         .map(|skill| skill.id)
         .collect::<std::collections::HashSet<_>>();
-    let skills = previews
+    let skills = preview
+        .skills
         .into_iter()
         .map(|preview| {
             let skill_id = preview.name.clone();
@@ -3413,6 +3414,7 @@ async fn preview_github_repo_import(
             "owner": repo.owner,
             "repo": repo.repo,
             "branch": repo.branch,
+            "revision": preview.revision,
             "normalizedUrl": repo.normalized_url,
         },
         "skills": skills,
@@ -3424,10 +3426,32 @@ async fn import_github_repo_skills(
     repo_url: String,
     selections: Vec<serde_json::Value>,
     github_token: Option<String>,
+    expected_commit: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let repo = normalize_github_repo_ref(&repo_url)?;
+    if expected_commit
+        .as_deref()
+        .is_some_and(|commit| !skills::installer::is_full_git_object_id(commit))
+    {
+        return Err("Invalid reviewed Git commit".to_string());
+    }
     let manager = skills::v2::service()?;
-    let center_path = manager.center_path()?;
+    import_github_selections(
+        &manager,
+        repo,
+        &selections,
+        github_token.as_deref(),
+        expected_commit.as_deref(),
+    )
+}
+
+fn import_github_selections(
+    manager: &skills::v2::service::Service,
+    repo: GithubRepoRefCompat,
+    selections: &[serde_json::Value],
+    github_token: Option<&str>,
+    expected_commit: Option<&str>,
+) -> Result<serde_json::Value, String> {
     let skipped = selections
         .iter()
         .filter(|selection| {
@@ -3463,13 +3487,21 @@ async fn import_github_repo_skills(
         skipped.len()
     );
     let mut imported = Vec::new();
+    let mut checkout_commit = None;
     if !active_selections.is_empty() {
-        let clone_source = github_repo_clone_source(&repo);
-        let (repo_root, _temp_root) = skills::installer::resolve_external_skill_source_with_token(
-            &clone_source,
-            github_token.as_deref(),
+        let branch = (repo.branch != "HEAD").then_some(repo.branch.as_str());
+        let revision = expected_commit.map(str::to_ascii_lowercase);
+        let (repo_root, _temp_root) = skills::installer::clone_repo(
+            &format!("{}.git", repo.normalized_url),
+            revision.as_deref().or(branch),
+            None,
+            github_token,
         )?;
-        let checkout_commit = skills::installer::read_checkout_commit(&repo_root);
+        checkout_commit = skills::installer::read_checkout_commit(&repo_root);
+        if revision.is_some() && checkout_commit != revision {
+            return Err("The checked out Git commit differs from the preview".to_string());
+        }
+        let center_path = manager.center_path()?;
         let install_result = (|| {
             for selection in active_selections {
                 let source_path = selection
@@ -3492,7 +3524,7 @@ async fn import_github_repo_skills(
                 let local_source =
                     resolve_github_import_skill_path(&repo_root, &repo.spec, &source_path)?;
                 let (original_skill_id, imported_skill_id) = install_github_skill_into_center(
-                    &manager,
+                    manager,
                     &local_source,
                     &source,
                     resolution,
@@ -3526,6 +3558,7 @@ async fn import_github_repo_skills(
             "owner": repo.owner,
             "repo": repo.repo,
             "branch": repo.branch,
+            "revision": checkout_commit,
             "normalizedUrl": repo.normalized_url,
         },
         "importedSkills": imported,
@@ -3609,7 +3642,7 @@ fn normalize_github_repo_ref(input: &str) -> Result<GithubRepoRefCompat, String>
     }
     let owner = parts[0].to_string();
     let repo = parts[1].trim_end_matches(".git").to_string();
-    let tree_branch = (parts.len() >= 4 && parts[2] == "tree").then_some(parts[3]);
+    let tree_branch = (parts.len() >= 4 && parts[2] == "tree").then(|| parts[3]);
     let branch = tree_branch.unwrap_or("HEAD").to_string();
     let spec = if parts.len() >= 5 && parts[2] == "tree" {
         format!("{owner}/{repo}/tree/{branch}/{}", parts[4..].join("/"))
@@ -3627,14 +3660,6 @@ fn normalize_github_repo_ref(input: &str) -> Result<GithubRepoRefCompat, String>
         normalized_url: format!("https://github.com/{owner}/{repo}"),
         spec,
     })
-}
-
-fn github_repo_clone_source(repo: &GithubRepoRefCompat) -> String {
-    if repo.branch == "HEAD" {
-        format!("github:{}/{}", repo.owner, repo.repo)
-    } else {
-        format!("github:{}/{}/tree/{}", repo.owner, repo.repo, repo.branch)
-    }
 }
 
 fn resolve_github_import_skill_path(
@@ -3762,6 +3787,120 @@ mod github_import_source_tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn short_repositories_do_not_require_a_tree_reference() {
+        for input in [
+            "owner/repo",
+            "https://github.com/owner/repo.git",
+            "owner/repo/skills",
+        ] {
+            let repo = super::normalize_github_repo_ref(input).unwrap();
+            assert_eq!(repo.branch, "HEAD");
+            assert_eq!(repo.normalized_url, "https://github.com/owner/repo");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_reviewed_commit_is_rejected_before_import() {
+        for invalid in [
+            "main",
+            "",
+            &"a".repeat(39),
+            &"g".repeat(40),
+            &"f".repeat(65),
+        ] {
+            let error = super::import_github_repo_skills(
+                "owner/repo".into(),
+                vec![serde_json::json!({"sourcePath":"demo"})],
+                None,
+                Some(invalid.to_string()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, "Invalid reviewed Git commit");
+        }
+    }
+
+    #[test]
+    fn local_import_keeps_the_reviewed_skill_after_the_branch_moves() {
+        use crate::skills::installer::{preview_github_checkout, TempInstallDir};
+
+        let _lock = crate::skills::lock_shared_test_home();
+        let home = TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let remote = home.path().join("skills.git");
+        let skill = remote.join("skills/demo/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&remote)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        let commit = |description: &str| {
+            fs::write(
+                &skill,
+                format!("---\nname: demo\ndescription: {description}\n---\n"),
+            )
+            .unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-m", description]);
+        };
+        commit("Reviewed");
+        let preview = preview_github_checkout(&remote, &remote.join("skills")).unwrap();
+        assert_eq!(preview.skills[0].description, "Reviewed");
+        commit("Later");
+
+        let manager =
+            Service::new(&home.path().join("skills.db"), home.path().to_path_buf()).unwrap();
+        let installed = manager.center_path().unwrap().join("demo/SKILL.md");
+        let import = |expected_commit: Option<&str>| {
+            let mut repo =
+                super::normalize_github_repo_ref("owner/skills/tree/main/skills").unwrap();
+            repo.normalized_url = home.path().join("skills").display().to_string();
+            super::import_github_selections(
+                &manager,
+                repo,
+                &[serde_json::json!({"sourcePath": preview.skills[0].source_path})],
+                None,
+                expected_commit,
+            )
+        };
+
+        assert!(import(Some(&"1".repeat(40))).is_err());
+        assert!(!installed.exists());
+        let result = import(Some(&preview.revision.to_ascii_uppercase())).unwrap();
+        assert_eq!(result["repo"]["revision"], preview.revision);
+        assert!(fs::read_to_string(&installed).unwrap().contains("Reviewed"));
+        assert_eq!(
+            manager
+                .get_skill_detail("demo")
+                .unwrap()
+                .source
+                .unwrap()
+                .source_ref,
+            Some(preview.revision.clone())
+        );
+
+        let latest = import(None).unwrap();
+        assert_ne!(latest["repo"]["revision"], preview.revision);
+        assert!(fs::read_to_string(installed).unwrap().contains("Later"));
+    }
 
     #[test]
     fn specific_tree_skill_path_is_not_appended_twice() {
