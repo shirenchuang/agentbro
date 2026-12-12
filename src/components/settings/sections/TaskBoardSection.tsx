@@ -1,0 +1,289 @@
+import { useEffect, useRef, useState, type Ref } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useSessionEvents, type SessionSyncStatus } from '../../../hooks/useTauri'
+import { isTauri, jumpToTerminal } from '../../../services/tauriApi'
+import { useConfigStore } from '../../../stores/configStore'
+import { selectSessionList, useSessionStore } from '../../../stores/sessionStore'
+import { getSessionAppLabel, getSessionTerminalLabel, isSessionPastDisplayTimeout, timestampToMs } from '../../../utils/sessionDisplay'
+import { formatDurationShort } from '../../../utils/time'
+import { formatTokens } from '../../../utils/tokens'
+import { PlatformIcon } from '../../platform/PlatformIcon'
+import { boardItem, lanes, type BoardItem } from './taskBoard'
+import './TaskBoardSection.css'
+
+const paths = {
+  attention: 'M10 6v5m0 3h.01M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+  running: 'M10 2a8 8 0 1 0 8 8M14 3l3 3m-7 4 5-5',
+  done: 'm6 10 3 3 5-6M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+  idle: 'M8 7v6m4-6v6m6-3a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+  jump: 'M5 15 15 5M6 5h9v9',
+  refresh: 'M17 4v5h-5M16.7 9a7 7 0 1 0-.7 4',
+  folder: 'M2 6V4h6l2 2h8v10H2V6Z',
+  branch: 'M4 3v10q0 3 3 3h5M4 6h8m4 0a2 2 0 1 1-4 0 2 2 0 0 1 4 0m0 10a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
+  close: 'm5 5 10 10M5 15 15 5',
+}
+
+function Icon({ name }: { name: keyof typeof paths }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d={paths[name]} />
+    </svg>
+  )
+}
+
+function projectOptions(items: BoardItem[]) {
+  const projects = new Map(items.map(item => [item.projectId, item]))
+  const names = new Set<string>()
+  const repeated = new Set<string>()
+  for (const { project } of projects.values()) {
+    if (names.has(project)) repeated.add(project)
+    names.add(project)
+  }
+  return new Map(Array.from(projects, ([id, item]) => {
+    const path = repeated.has(item.project) ? item.session.cwd : null
+    return [id, [item.project, item.source, path].filter(Boolean).join(' · ')] as const
+  }).sort((a, b) => a[1].localeCompare(b[1])))
+}
+
+export function TaskBoardSection() {
+  const { t } = useTranslation()
+  const [sync, setSync] = useState<SessionSyncStatus>(() => isTauri() ? 'loading' : 'manual')
+  const refresh = useSessionEvents('events', setSync)
+  const sessions = useSessionStore(selectSessionList)
+  const timeout = useConfigStore(s => s.sessionTimeoutMinutes)
+  const [project, setProject] = useState('')
+  const [agent, setAgent] = useState('')
+  const [focus, setFocus] = useState(false)
+  const [selected, setSelected] = useState<string | null>(null)
+  const selectedCard = useRef<HTMLButtonElement>(null)
+  const focusFilter = useRef<HTMLButtonElement>(null)
+  const [jumping, setJumping] = useState<string | null>(null)
+  const [jumpError, setJumpError] = useState<string | null>(null)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!sessions.length) return
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [sessions.length])
+
+  const items = sessions.filter(session => !isSessionPastDisplayTimeout(session, timeout, now)).map(boardItem)
+    .sort((a, b) => b.activity - a.activity || a.session.id.localeCompare(b.session.id))
+  const projects = projectOptions(items)
+  const agents = [...new Set(items.map(item => item.agent))].sort()
+  if (project && !projects.has(project)) setProject('')
+  if (agent && !agents.includes(agent)) setAgent('')
+  const matching = items.filter(item => (!project || item.projectId === project) && (!agent || item.agent === agent))
+  const visible = focus ? matching.filter(item => item.lane === 'attention') : matching
+  const detail = items.find(item => item.session.id === selected)
+  if (selected && !detail) setSelected(null)
+  const filtered = Boolean(project || agent || focus)
+
+  const jump = async (id: string) => {
+    if (jumping) return
+    setJumpError(null)
+    setJumping(id)
+    try {
+      await jumpToTerminal(id)
+    } catch {
+      setJumpError(id)
+    } finally {
+      setJumping(null)
+    }
+  }
+
+  const closeDetails = () => {
+    const target = selectedCard.current ?? focusFilter.current
+    target?.focus()
+    setSelected(null)
+  }
+
+  const reset = () => {
+    setProject('')
+    setAgent('')
+    setFocus(false)
+  }
+
+  return (
+    <section className="task-board" aria-labelledby="task-board-title">
+      <header className="task-board__heading">
+        <div>
+          <h2 id="task-board-title">{t('taskBoard.title')}</h2>
+          <p>{t('taskBoard.summary', { total: visible.length, agents: new Set(visible.map(item => item.agent)).size, projects: new Set(visible.map(item => item.projectId)).size })}</p>
+        </div>
+        <div className="task-board__sync">
+          <span role="status" data-sync={sync}>{t(`taskBoard.sync.${sync}`)}</span>
+          {isTauri() && (
+            <button type="button" onClick={refresh} disabled={sync === 'loading'} title={t('taskBoard.refresh')} aria-label={t('taskBoard.refresh')}>
+              <Icon name="refresh" />
+            </button>
+          )}
+        </div>
+      </header>
+
+      {sync === 'error' && <p role="alert" className="task-board__error">{t('taskBoard.readError')}</p>}
+      {items.length > 0 ? (
+        <>
+          <div className="task-board__filters">
+            <select value={project} aria-label={t('taskBoard.project')} onChange={e => setProject(e.target.value)}>
+              <option value="">{t('taskBoard.allProjects')}</option>
+              {[...projects].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select>
+            <select value={agent} aria-label="Agent" onChange={e => setAgent(e.target.value)}>
+              <option value="">{t('taskBoard.allAgents')}</option>
+              {agents.map(name => <option key={name}>{name}</option>)}
+            </select>
+            <button type="button" className="task-board__focus" ref={focusFilter} aria-pressed={focus} onClick={() => setFocus(!focus)}>
+              <Icon name="attention" />{t('taskBoard.focus')}
+            </button>
+            {filtered && <button type="button" className="task-board__reset" onClick={reset}>{t('taskBoard.reset')}</button>}
+          </div>
+          {visible.length > 0 ? (
+            <div className={focus ? 'task-board__lanes task-board__lanes--focus' : 'task-board__lanes'}>
+              {lanes.map(lane => {
+                if (focus && lane !== 'attention') return null
+                const group = visible.filter(item => item.lane === lane)
+                const heading = t(`taskBoard.lanes.${lane}`)
+                return (
+                  <section key={lane} data-lane={lane} className="task-board__lane" aria-label={heading}>
+                    <h3><Icon name={lane} />{heading}<span>{group.length}</span></h3>
+                    <div className="task-board__stack">
+                      {group.length === 0 && <p className="task-board__vacant">{t(`taskBoard.vacant.${lane}`)}</p>}
+                      {group.map(item => (
+                        <TaskCard key={item.session.id} item={item} now={now} onOpen={() => setSelected(item.session.id)}
+                          openRef={selected === item.session.id ? selectedCard : undefined}
+                          onJump={() => jump(item.session.id)} busy={Boolean(jumping)} failed={jumpError === item.session.id} />
+                      ))}
+                    </div>
+                  </section>
+                )
+              })}
+            </div>
+          ) : <p className="task-board__empty">{t(focus ? 'taskBoard.clear' : 'taskBoard.noMatches')}</p>}
+        </>
+      ) : sync !== 'error' && sync !== 'loading' && <p className="task-board__empty">{t('taskBoard.empty')}</p>}
+      {detail && (
+        <TaskDetails item={detail} onClose={closeDetails} onJump={() => jump(detail.session.id)}
+          busy={Boolean(jumping)} failed={jumpError === detail.session.id} />
+      )}
+    </section>
+  )
+}
+
+interface CardActions {
+  item: BoardItem
+  onJump: () => void
+  busy: boolean
+  failed: boolean
+}
+
+interface TaskCardProps extends CardActions {
+  now: number
+  openRef?: Ref<HTMLButtonElement>
+  onOpen: () => void
+}
+
+function TaskCard({ item, now, openRef, onOpen, onJump, busy, failed }: TaskCardProps) {
+  const { t } = useTranslation()
+  const { session, agent, label, project, source, status, note, runningChildren, tasks, completed } = item
+  const elapsed = Math.floor((now - (timestampToMs(session.startedAt) || now)) / 1000)
+  const jumpLabel = t('taskBoard.jumpTo', { name: label })
+  return (
+    <article className="task-card" data-state={status}>
+      <button type="button" className="task-card__open" ref={openRef} onClick={onOpen}
+        aria-label={[t('taskBoard.details', { name: label, agent }), project, t(`taskBoard.status.${status}`)].join(' · ')}>
+        <span className="task-card__agent">
+          <PlatformIcon agentId={session.agentType} displayName={agent} size={22} />
+          <strong>{agent}</strong>
+          <span title={t('taskBoard.duration')}>{formatDurationShort(Math.max(elapsed, session.duration))}</span>
+        </span>
+        <strong className="task-card__title" title={label}>{label}</strong>
+        <span className="task-card__project" title={session.cwd}>
+          <Icon name="folder" /><span>{[project, source].filter(Boolean).join(' · ')}</span>
+        </span>
+        {tasks.length > 0 && (
+          <span className="task-card__progress">
+            <progress value={completed} max={tasks.length} aria-label={t('taskBoard.tasks')} />
+            <span>{completed}/{tasks.length}</span>
+          </span>
+        )}
+        <span className="task-card__state">
+          <strong>{t(`taskBoard.status.${status}`)}</strong>
+          {note && note !== label && <span title={note}>{note}</span>}
+          {runningChildren > 0 && <span className="task-card__children" title={t('taskBoard.activeChildren')}><Icon name="branch" />{runningChildren}</span>}
+        </span>
+      </button>
+      <button type="button" className="task-card__jump" title={jumpLabel} aria-label={jumpLabel} disabled={busy} onClick={onJump}>
+        <Icon name="jump" />
+      </button>
+      {failed && <p className="task-board__error" role="alert">{t('notch.jumpFailed')}</p>}
+    </article>
+  )
+}
+
+function TaskDetails({ item, onClose, onJump, busy, failed }: CardActions & { onClose: () => void }) {
+  const { t } = useTranslation()
+  const dialog = useRef<HTMLDialogElement>(null)
+  const { session, label, agent, status, tasks, source, activeTools, project } = item
+  const host = getSessionAppLabel(session) || getSessionTerminalLabel(session)
+  const tokens = session.tokens.input + session.tokens.output + session.tokens.cacheRead + session.tokens.cacheCreate
+
+  useEffect(() => {
+    const element = dialog.current
+    element?.showModal()
+    return () => { if (element?.open) element.close() }
+  }, [])
+
+  const close = () => {
+    dialog.current?.close()
+    onClose()
+  }
+
+  return (
+    <dialog className="task-details" ref={dialog} aria-labelledby="task-details-title"
+      onCancel={event => { event.preventDefault(); close() }}>
+      <header>
+        <PlatformIcon agentId={session.agentType} displayName={agent} size={26} />
+        <strong>{agent}</strong>
+        <span>{t(`taskBoard.status.${status}`)}</span>
+        <button type="button" onClick={close} aria-label={t('settings.close')}><Icon name="close" /></button>
+      </header>
+      <div className="task-details__body settings-scroll selectable">
+        <h3 id="task-details-title">{label}</h3>
+        <p>{[project, source, host, session.model, tokens > 0 && `${formatTokens(tokens)} tok`].filter(Boolean).join(' · ')}</p>
+        {session.cwd && <code>{session.cwd}</code>}
+        <code>{session.id}</code>
+        {item.note && item.note !== label && item.lane === 'attention' && <p className="task-details__prompt">{item.note}</p>}
+        {session.phase === 'done' && session.responseText && <p className="task-details__summary">{session.responseText}</p>}
+        {tasks.length > 0 && (
+          <section>
+            <h4>{t('taskBoard.tasks')} · {item.completed}/{tasks.length}</h4>
+            {tasks.map(task => (
+              <div key={task.id}><span>{task.name}</span><em>{t(`taskBoard.steps.${task.status}`)}</em></div>
+            ))}
+          </section>
+        )}
+        {session.subagents.length > 0 && (
+          <section>
+            <h4>{t('taskBoard.children')} · {session.subagents.length}</h4>
+            {session.subagents.map(child => (
+              <div key={child.agentId}>
+                <span>{[child.name || child.agentType, child.description].filter(Boolean).join(' · ') || child.agentId}</span>
+                <em>{t(`taskBoard.steps.${child.status}`)}</em>
+              </div>
+            ))}
+          </section>
+        )}
+        {(activeTools.length > 0 || session.lastToolName) && (
+          <section>
+            <h4>{t(activeTools.length ? 'taskBoard.tools' : 'taskBoard.lastTool')}</h4>
+            <p>{activeTools.length ? activeTools.map(tool => tool.toolName).join(' · ') : session.lastToolName}</p>
+          </section>
+        )}
+      </div>
+      <footer>
+        {failed && <p role="alert" className="task-board__error">{t('notch.jumpFailed')}</p>}
+        <button type="button" onClick={onJump} disabled={busy}>{t('taskBoard.jump')}<Icon name="jump" /></button>
+      </footer>
+    </dialog>
+  )
+}

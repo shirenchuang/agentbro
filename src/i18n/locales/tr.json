@@ -165,6 +165,66 @@
     "chatAboutThis": "Bu konuda sohbet et",
     "skipInterview": "Görüşmeyi atla"
   },
+  "taskBoard": {
+    "title": "Görev panosu",
+    "summary": "{{total}} oturum · {{agents}} ajan türü · {{projects}} proje",
+    "refresh": "Oturumları yenile",
+    "readError": "Oturumlar yüklenemedi. Panodaki bilgiler güncel olmayabilir. Yeniden denemek için yenileyin.",
+    "project": "Proje",
+    "allProjects": "Tüm projeler",
+    "allAgents": "Tüm ajanlar",
+    "focus": "Yalnızca ilgi bekleyenler",
+    "reset": "Filtreleri temizle",
+    "clear": "Bu görünümde ilgi bekleyen görev yok.",
+    "noMatches": "Bu filtrelere uygun oturum yok.",
+    "empty": "Görünür oturum yok. Bağlı bir ajanda görev başlattığınızda burada görünür.",
+    "duration": "Oturum süresi",
+    "activeChildren": "Çalışan alt ajanlar",
+    "jumpTo": "{{name}} penceresine geç",
+    "details": "{{agent}} için {{name}} ayrıntılarını göster",
+    "jump": "Asıl pencereye geç",
+    "tasks": "Görevler",
+    "children": "Alt ajanlar",
+    "tools": "Çalışan araçlar",
+    "lastTool": "Son araç",
+    "sync": {
+      "loading": "Eşitleniyor…",
+      "live": "Canlı güncelleme",
+      "manual": "Elle yenileme",
+      "error": "Eşitleme başarısız"
+    },
+    "lanes": {
+      "attention": "İlgi bekleyenler",
+      "running": "Çalışıyor",
+      "done": "Tamamlandı",
+      "idle": "Boşta"
+    },
+    "vacant": {
+      "attention": "İlgi bekleyen görev yok",
+      "running": "Çalışan görev yok",
+      "done": "Tamamlanan görev yok",
+      "idle": "Boşta oturum yok"
+    },
+    "status": {
+      "plan": "Plan incelemesi",
+      "question": "Yanıt bekliyor",
+      "permission": "Onay bekliyor",
+      "error": "Hata",
+      "interrupted": "Kesildi",
+      "processing": "Çalışıyor",
+      "compacting": "Sıkıştırılıyor",
+      "done": "Tamamlandı",
+      "idle": "Boşta",
+      "ready": "Hazır"
+    },
+    "steps": {
+      "pending": "Bekliyor",
+      "in_progress": "Devam ediyor",
+      "completed": "Tamamlandı",
+      "running": "Çalışıyor",
+      "error": "Hata"
+    }
+  },
   "settings": {
     "providerLinkImport": {
       "title": "Sağlayıcıyı içe aktar",

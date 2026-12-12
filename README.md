@@ -103,6 +103,14 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
   </tr>
 </table>
 
+### 多 Agent 任务看板
+
+打开 **设置 → 任务看板**，就能看到哪些会话正在等你、哪些还在运行、哪些已经完成或空闲。按项目和 Agent 筛选，或点「只看待处理」集中查看审批、计划确认、提问、错误和中断。
+
+每张卡片对应一个当前可见的会话，状态变化时自动换列。点开卡片可查看 Agent 上报的任务清单、子代理和工具，点右上角的箭头可跳回原窗口。看板沿用灵动岛的会话可见规则，无需开启网络监控。
+
+<img src="docs/assets/screenshots/task-board.png" alt="任务看板示例，五种 Agent 的九个会话按状态分列" width="100%" />
+
 ### Agent Monitor：看清 Agent 到底在做什么
 
 Agent Monitor 汇总当前和历史会话，可以按项目查看运行阶段、工具时间线、审批、问题、对话与原始 Hook 事件。手动开启 Claude Code 网络监控后，还能在本地 Inspector 中检查 system prompt、messages、tools、response、Token 用量和 KV cache，并按模型与项目汇总统计。网络监控默认关闭。

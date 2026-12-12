@@ -165,6 +165,66 @@
     "chatAboutThis": "Chat about this",
     "skipInterview": "Skip interview"
   },
+  "taskBoard": {
+    "title": "Task board",
+    "summary": "Sessions {{total}} · Agent types {{agents}} · Projects {{projects}}",
+    "refresh": "Refresh sessions",
+    "readError": "Could not load sessions. The board may be out of date. Refresh to retry.",
+    "project": "Project",
+    "allProjects": "All projects",
+    "allAgents": "All agents",
+    "focus": "Needs attention only",
+    "reset": "Clear filters",
+    "clear": "Nothing needs attention in this view.",
+    "noMatches": "No sessions match these filters.",
+    "empty": "No visible sessions. Start a task in a connected agent to see it here.",
+    "duration": "Session duration",
+    "activeChildren": "Running subagents",
+    "jumpTo": "Switch to {{name}}",
+    "details": "View {{agent}} details for {{name}}",
+    "jump": "Switch to window",
+    "tasks": "Tasks",
+    "children": "Subagents",
+    "tools": "Running tools",
+    "lastTool": "Last tool",
+    "sync": {
+      "loading": "Syncing…",
+      "live": "Live updates",
+      "manual": "Manual refresh",
+      "error": "Sync failed"
+    },
+    "lanes": {
+      "attention": "Needs attention",
+      "running": "Running",
+      "done": "Completed",
+      "idle": "Idle"
+    },
+    "vacant": {
+      "attention": "Nothing needs attention",
+      "running": "No tasks running",
+      "done": "No completed tasks",
+      "idle": "No idle sessions"
+    },
+    "status": {
+      "plan": "Review plan",
+      "question": "Needs a reply",
+      "permission": "Approval needed",
+      "error": "Error",
+      "interrupted": "Interrupted",
+      "processing": "Working",
+      "compacting": "Compacting",
+      "done": "Completed",
+      "idle": "Idle",
+      "ready": "Ready"
+    },
+    "steps": {
+      "pending": "Pending",
+      "in_progress": "In progress",
+      "completed": "Completed",
+      "running": "Running",
+      "error": "Error"
+    }
+  },
   "settings": {
     "wslHooks": {
       "title": "WSL Hooks",
