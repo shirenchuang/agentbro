@@ -1170,6 +1170,7 @@ function Send-BackgroundToolFixture([string]$ToolUseId) {
 
 function Test-InstalledQuestionReply(
     [Windows.Automation.AutomationElement]$Island,
+    [IntPtr]$WindowHandle,
     [switch]$Disconnect,
     [switch]$VerifyFooterHandoff
 ) {
@@ -1239,6 +1240,8 @@ function Test-InstalledQuestionReply(
             $response = $reply.GetAwaiter().GetResult() | ConvertFrom-Json
             if ($response.answer -ne $answer) { throw "Unexpected Hook question answer: $($response.answer)" }
         }
+        # Closing the question can leave the pointer outside the smaller Island.
+        Move-ToIslandHoverPoint $WindowHandle $Island
         $null = Wait-IslandValue 'the closed question to disappear from the session list' {
             $group = Find-IslandSessionGroup $Island { param($Name) $Name.Contains($ProjectName) }
             $group -and -not (Find-IslandButton $group { param($Name) $Name.EndsWith($answer) })
@@ -1627,8 +1630,8 @@ try {
     $questionAttempts = if ($VerifyQuestionReconnect) { 8 } else { 1 }
     for ($attempt = 1; $attempt -le $questionAttempts; $attempt++) {
         Write-Output "Windows question reconnect attempt $attempt of $questionAttempts."
-        Test-InstalledQuestionReply $island -Disconnect
-        Test-InstalledQuestionReply $island -VerifyFooterHandoff:($VerifyQuestionReconnect -and $attempt -eq 1)
+        Test-InstalledQuestionReply $island $islandWindow.Handle -Disconnect
+        Test-InstalledQuestionReply $island $islandWindow.Handle -VerifyFooterHandoff:($VerifyQuestionReconnect -and $attempt -eq 1)
     }
     Test-InstalledPlanReview $island -Disconnect
     Test-InstalledPlanReview $island
