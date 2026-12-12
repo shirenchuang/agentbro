@@ -84,6 +84,10 @@ function scaleTransitionDuration<T extends { duration?: number }>(transition: T,
     : transition
 }
 
+function sessionSearchFocused() {
+  return document.activeElement?.matches('.hover-list__search input') && document.hasFocus()
+}
+
 function isDragIgnoredTarget(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(
     target.closest('button, a, input, select, textarea, [role="button"], [data-no-drag]'),
@@ -613,6 +617,7 @@ export function NotchPanel() {
         const current = useSessionStore.getState()
         if (current.panelState === 'hover'
           && !hasInputDraftRef.current
+          && !sessionSearchFocused()
           && !current.sessionList.some(sessionNeedsAttention)
           && !isBlockingOverlay(current.activeOverlay)) {
           setPanelState('collapsed')
@@ -920,7 +925,7 @@ export function NotchPanel() {
   const handleMouseLeave = useCallback(() => {
     if (previousBlockingHitboxRef.current) return
     if (Date.now() < interactionLockUntilRef.current) return
-    if (openedQuestionFromKeyboardRef.current && document.hasFocus()) return
+    if (sessionSearchFocused() || (openedQuestionFromKeyboardRef.current && document.hasFocus())) return
     openedQuestionFromKeyboardRef.current = false
     nativeHoverInsideRef.current = false
     if (isDragging) return
@@ -953,6 +958,10 @@ export function NotchPanel() {
       const delay = collapseDelay > 0 ? collapseDelay : dwellDuration
       leaveTimerRef.current = setTimeout(() => {
         leaveTimerRef.current = undefined
+        if (sessionSearchFocused()) {
+          nativeHoverInsideRef.current = true
+          return
+        }
         if (Date.now() < interactionLockUntilRef.current || hasInputDraftRef.current) return
         const current = useSessionStore.getState().panelState
         if (current === 'hover' || current === 'expanded') {
@@ -1515,7 +1524,8 @@ export function NotchPanel() {
     const sorted = [...displayedSessions].sort((a, b) => computePriority(b) - computePriority(a))
     return maxVisibleSessions > 0 ? sorted.slice(0, maxVisibleSessions) : sorted
   }, [displayedSessions, maxVisibleSessions])
-  const hoverListHeight = 22 + Math.max(visibleHoverSessions.length, 1) * 74 + visibleHoverSessions.reduce((extra, session) => {
+  const filterHeight = displayedSessions.length > 1 ? 38 : 0
+  const hoverListHeight = 22 + filterHeight + Math.max(visibleHoverSessions.length, 1) * 74 + visibleHoverSessions.reduce((extra, session) => {
     if (session.pendingPermission || (activeOverlay?.type === 'permission' && activeOverlay.sessionId === session.id)) return extra + 260
     if (session.pendingQuestion) return extra + 120
     if (session.planTitle || session.planContent) return extra + 260
@@ -1656,9 +1666,9 @@ export function NotchPanel() {
     const element = hoverContentRef.current
     if (!element) return
 
+    const list = element.querySelector<HTMLElement>('.hover-list')
     const measure = () => {
-      const visibleHeight = element.getBoundingClientRect().height
-      const nextHeight = Math.ceil(Math.max(visibleHeight, element.scrollHeight))
+      const nextHeight = list?.offsetHeight || Math.ceil(Math.max(element.getBoundingClientRect().height, element.scrollHeight))
       if (nextHeight > 0) setMeasuredHoverContentHeight(nextHeight)
     }
 
@@ -1670,6 +1680,7 @@ export function NotchPanel() {
 
     const observer = new ResizeObserver(measure)
     observer.observe(element)
+    if (list) observer.observe(list)
     return () => {
       window.cancelAnimationFrame(frame)
       observer.disconnect()

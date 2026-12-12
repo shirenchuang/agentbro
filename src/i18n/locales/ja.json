@@ -1,5 +1,15 @@
 {
   "notch": {
+    "sessionSearch": {
+      "label": "セッションを検索",
+      "placeholder": "プロジェクト、エージェント、会話",
+      "clear": "検索をクリア",
+      "pending": "要対応",
+      "attention": "対応が必要なセッション {{count}} 件",
+      "noMatches": "一致するセッションはありません",
+      "caughtUp": "対応が必要なセッションはありません",
+      "reset": "すべて表示"
+    },
     "waitingForSessions": "セッションを待機中...",
     "slogan": "Agentをもっと使いやすく",
     "noSessionInFocus": "フォーカス中のターミナルにセッションがありません。",
