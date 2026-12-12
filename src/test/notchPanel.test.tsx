@@ -1265,6 +1265,42 @@ describe('NotchPanel island shell', () => {
     expect(useSessionStore.getState().sessions.s2.chatHistory).toEqual([])
   })
 
+  it('keeps the unsent reply separate from conversation search', async () => {
+    mountIsland()
+    fireEvent.click(screen.getByText('agentbro · Port dynamic island'))
+    const reply = await screen.findByPlaceholderText('notch.typeMessage')
+    fireEvent.change(reply, { target: { value: 'keep my draft' } })
+    fireEvent.keyDown(reply, { key: 'f', metaKey: true })
+    const input = screen.getByRole('searchbox')
+    fireEvent.change(input, { target: { value: 'keep my draft' } })
+    expect(screen.getByText('0 / 0')).toBeInTheDocument()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(reply).toHaveValue('keep my draft')
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('uses Ctrl+F and Escape inside conversation search without acting on the pending approval', async () => {
+    mountIsland(null, { phase: 'waiting_approval', pendingPermission: { toolName: 'Read', toolInput: '{}' },
+      chatHistory: [{ role: 'user', content: 'retry payment', timestamp: 1234 }] })
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    fireEvent.keyDown(back, { key: 'f', ctrlKey: true })
+    const input = screen.getByRole('searchbox', { name: 'notch.chatSearch.label' })
+    expect(input).toHaveFocus()
+    fireEvent.change(input, { target: { value: 'retry' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true })
+    expect(input).toHaveFocus()
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(useSessionStore.getState().panelState).toBe('expanded')
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+    fireEvent.keyDown(back, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+  })
+
   it('keeps search keys inside the list and opens the matching session without answering the pending request', async () => {
     mountIsland(null, { sessionTitle: 'Waiting task', phase: 'waiting_approval', pendingPermission: { toolName: 'Read', toolInput: '{}' } })
     const current = useSessionStore.getState().sessions.s1

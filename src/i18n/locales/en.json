@@ -1,5 +1,22 @@
 {
   "notch": {
+    "chatSearch": {
+      "label": "Find in conversation",
+      "placeholder": "Search messages, code and tools",
+      "previous": "Previous match",
+      "next": "Next match",
+      "earlier": "Show earlier messages",
+      "later": "Show later messages",
+      "close": "Close search",
+      "loading": "Reading conversation…",
+      "noMatches": "No matches. Try another term.",
+      "partial": "Full history unavailable. Searching loaded messages only.",
+      "retry": "Retry",
+      "user": "You",
+      "tool": "Tool call",
+      "result": "Tool result",
+      "error": "Error"
+    },
     "sessionSearch": {
       "label": "Search sessions",
       "placeholder": "Project, Agent or session",
