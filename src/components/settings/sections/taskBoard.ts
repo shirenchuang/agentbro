@@ -1,4 +1,4 @@
-import type { SessionState } from '../../../types/agent'
+import type { AskQuestion, SessionState } from '../../../types/agent'
 import { getAgentDisplayName, getSessionExpiryAnchor, getSessionTitle } from '../../../utils/sessionDisplay'
 
 export const lanes = ['attention', 'running', 'done', 'idle'] as const
@@ -22,6 +22,33 @@ const laneForStatus: Record<ReturnType<typeof statusOf>, Lane> = {
   plan: 'attention', question: 'attention', permission: 'attention', error: 'attention', interrupted: 'attention',
   processing: 'running', compacting: 'running', done: 'done', idle: 'idle', ready: 'idle',
 }
+
+function questionKeys(question: AskQuestion) {
+  const prompts = question.questions
+  if (!prompts?.length) return [question.question]
+  const texts = prompts.map(prompt => prompt.question)
+  const keys = prompts.map(prompt => {
+    if (texts.indexOf(prompt.question) === texts.lastIndexOf(prompt.question)) return prompt.question
+    return prompt.id && !texts.includes(prompt.id) ? prompt.id : ''
+  })
+  if (keys.every(key => key.trim()) && new Set(keys).size === prompts.length) return keys
+}
+
+function boardRequest(session: SessionState, status: ReturnType<typeof statusOf>) {
+  const { pendingPermission, pendingQuestion, planRequestId, planTitle, planContent } = session
+  if (status === 'permission' && !session.permissionInHostApp && pendingPermission?.toolUseId?.trim()) {
+    return { kind: status, key: `permission:${pendingPermission.toolUseId}`, permission: pendingPermission } as const
+  }
+  if (status === 'question' && pendingQuestion?.toolUseId?.trim()) {
+    const keys = questionKeys(pendingQuestion)
+    if (keys) return { kind: status, key: `question:${pendingQuestion.toolUseId}`, question: pendingQuestion, keys } as const
+  }
+  if (status === 'plan' && planRequestId?.trim() && (planTitle || planContent)) {
+    return { kind: status, key: `plan:${planRequestId}`, plan: { planRequestId, planTitle, planContent }, permissions: session.planPermissions } as const
+  }
+}
+
+export type BoardRequest = NonNullable<ReturnType<typeof boardRequest>>
 
 export function boardItem(session: SessionState) {
   const status = statusOf(session)
@@ -48,6 +75,7 @@ export function boardItem(session: SessionState) {
 
   return {
     session, lane, status, label, project, projectId, source, agent, note,
+    request: boardRequest(session, status),
     activity: getSessionExpiryAnchor(session),
     tasks, completed: tasks.filter(task => task.status === 'completed').length,
     runningChildren: session.subagents.filter(child => child.status === 'running').length,

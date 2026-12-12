@@ -187,6 +187,20 @@
     "children": "Alt ajanlar",
     "tools": "Çalışan araçlar",
     "lastTool": "Son araç",
+    "review": {
+      "permission": "İsteği incele",
+      "question": "Soruyu yanıtla",
+      "plan": "Planı incele"
+    },
+    "noInput": "Girdi sağlanmadı",
+    "feedback": "İstediğiniz değişiklikleri yazın",
+    "approvePlan": "Planı onayla",
+    "submitting": "Gönderiliyor…",
+    "submitted": "Gönderildi · {{name}}",
+    "waitForSync": "Göndermeden önce eşitlemenin bitmesini bekleyin. Başarısız olursa ayrıntıları kapatıp panoyu yenileyin.",
+    "replaced": "İstek değişti. Yeni isteği inceleyin.",
+    "resolved": "Bu istek artık beklemede değil.",
+    "hostOnly": "Bu isteği asıl pencerede işleyin.",
     "sync": {
       "loading": "Eşitleniyor…",
       "live": "Canlı güncelleme",

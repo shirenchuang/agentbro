@@ -187,6 +187,20 @@
     "children": "Subagents",
     "tools": "Running tools",
     "lastTool": "Last tool",
+    "review": {
+      "permission": "Review request",
+      "question": "Answer question",
+      "plan": "Review plan"
+    },
+    "noInput": "No input provided",
+    "feedback": "Describe the changes you need",
+    "approvePlan": "Approve plan",
+    "submitting": "Submitting…",
+    "submitted": "Submitted · {{name}}",
+    "waitForSync": "Wait for sync before submitting. If sync failed, close the details and refresh the board.",
+    "replaced": "The request changed. Review the new request.",
+    "resolved": "This request is no longer pending.",
+    "hostOnly": "Handle this request in the original window.",
     "sync": {
       "loading": "Syncing…",
       "live": "Live updates",

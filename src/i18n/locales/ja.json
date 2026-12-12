@@ -188,6 +188,20 @@
     "children": "サブエージェント",
     "tools": "実行中のツール",
     "lastTool": "直近のツール",
+    "review": {
+      "permission": "承認依頼を確認",
+      "question": "質問に回答",
+      "plan": "計画を確認"
+    },
+    "noInput": "入力情報なし",
+    "feedback": "変更してほしい内容を入力",
+    "approvePlan": "計画を承認",
+    "submitting": "送信中…",
+    "submitted": "送信済み · {{name}}",
+    "waitForSync": "同期が完了してから送信してください。同期に失敗した場合は詳細を閉じ、ボードを更新してください。",
+    "replaced": "依頼が変更されました。新しい内容を確認してください。",
+    "resolved": "この依頼は終了しました。",
+    "hostOnly": "元のウインドウで対応してください。",
     "sync": {
       "loading": "同期中…",
       "live": "リアルタイム更新",

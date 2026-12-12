@@ -188,6 +188,20 @@
     "children": "하위 에이전트",
     "tools": "실행 중인 도구",
     "lastTool": "최근 도구",
+    "review": {
+      "permission": "승인 요청 검토",
+      "question": "질문에 답변",
+      "plan": "계획 검토"
+    },
+    "noInput": "입력값 없음",
+    "feedback": "원하는 변경 사항을 입력하세요",
+    "approvePlan": "계획 승인",
+    "submitting": "제출 중…",
+    "submitted": "제출 완료 · {{name}}",
+    "waitForSync": "동기화가 완료된 후 제출하세요. 동기화에 실패하면 상세 정보를 닫고 보드를 새로고침하세요.",
+    "replaced": "요청이 변경되었습니다. 새 요청을 검토하세요.",
+    "resolved": "이 요청은 종료되었습니다.",
+    "hostOnly": "원래 창에서 이 요청을 처리하세요.",
     "sync": {
       "loading": "동기화 중…",
       "live": "실시간 업데이트",

@@ -111,6 +111,15 @@ Each visible session has one card that moves as its status changes. Open a card 
 
 <img src="docs/assets/screenshots/task-board.png" alt="Example task board showing nine sessions across five agents grouped by status" width="100%" />
 
+**Handle requests on the board.** Select **Review request** to inspect the tool and its arguments before choosing **Allow Once** or **Deny**. Select **Answer question** to choose options, type a reply or submit a set of answers together. You can also approve a plan under the existing permission settings or send feedback to request changes.
+
+After a successful submission, you return to the board. If sending fails, edit your answer and retry in the same dialog. Use the arrow to return to the original window for host-only requests or requests without an ID.
+
+<p>
+  <img src="docs/assets/screenshots/task-board-permission.png" alt="Inspect a tool request and decide whether to allow it once" width="47%" />
+  <img src="docs/assets/screenshots/task-board-question.png" alt="Choose a response or enter a custom answer in the task board" width="47%" />
+</p>
+
 ### Agent Monitor shows what an agent is doing
 
 Agent Monitor collects active and historical sessions. Inspect phases, tool timelines, approvals, questions, conversations, and raw hook events by project. If you manually enable Claude Code network monitoring, the local inspector can also show system prompts, messages, tools, responses, token usage, and KV cache statistics grouped by model and project. Network monitoring is off by default.

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type Ref } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useSessionEvents, type SessionSyncStatus } from '../../../hooks/useTauri'
 import { isTauri, jumpToTerminal } from '../../../services/tauriApi'
@@ -9,6 +10,7 @@ import { formatDurationShort } from '../../../utils/time'
 import { formatTokens } from '../../../utils/tokens'
 import { PlatformIcon } from '../../platform/PlatformIcon'
 import { boardItem, lanes, type BoardItem } from './taskBoard'
+import { TaskBoardReply } from './TaskBoardReply'
 import './TaskBoardSection.css'
 
 const paths = {
@@ -54,7 +56,13 @@ export function TaskBoardSection() {
   const [project, setProject] = useState('')
   const [agent, setAgent] = useState('')
   const [focus, setFocus] = useState(false)
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selected, setSelected] = useState<{ id: string; requestKey?: string } | null>(null)
+  const [receipt, setReceipt] = useState<{ label: string } | null>(null)
+  useEffect(() => {
+    if (!receipt) return
+    const timer = window.setTimeout(() => setReceipt(null), 3000)
+    return () => window.clearTimeout(timer)
+  }, [receipt])
   const selectedCard = useRef<HTMLButtonElement>(null)
   const focusFilter = useRef<HTMLButtonElement>(null)
   const [jumping, setJumping] = useState<string | null>(null)
@@ -74,7 +82,8 @@ export function TaskBoardSection() {
   if (agent && !agents.includes(agent)) setAgent('')
   const matching = items.filter(item => (!project || item.projectId === project) && (!agent || item.agent === agent))
   const visible = focus ? matching.filter(item => item.lane === 'attention') : matching
-  const detail = items.find(item => item.session.id === selected)
+  const detail = items.find(item => item.session.id === selected?.id)
+  const openDetails = (item: BoardItem) => setSelected({ id: item.session.id, requestKey: item.request?.key })
   if (selected && !detail) setSelected(null)
   const filtered = Boolean(project || agent || focus)
 
@@ -149,8 +158,8 @@ export function TaskBoardSection() {
                     <div className="task-board__stack">
                       {group.length === 0 && <p className="task-board__vacant">{t(`taskBoard.vacant.${lane}`)}</p>}
                       {group.map(item => (
-                        <TaskCard key={item.session.id} item={item} now={now} onOpen={() => setSelected(item.session.id)}
-                          openRef={selected === item.session.id ? selectedCard : undefined}
+                        <TaskCard key={item.session.id} item={item} now={now} onOpen={() => openDetails(item)}
+                          openRef={selected?.id === item.session.id ? selectedCard : undefined}
                           onJump={() => jump(item.session.id)} busy={Boolean(jumping)} failed={jumpError === item.session.id} />
                       ))}
                     </div>
@@ -161,9 +170,14 @@ export function TaskBoardSection() {
           ) : <p className="task-board__empty">{t(focus ? 'taskBoard.clear' : 'taskBoard.noMatches')}</p>}
         </>
       ) : sync !== 'error' && sync !== 'loading' && <p className="task-board__empty">{t('taskBoard.empty')}</p>}
-      {detail && (
-        <TaskDetails item={detail} onClose={closeDetails} onJump={() => jump(detail.session.id)}
-          busy={Boolean(jumping)} failed={jumpError === detail.session.id} />
+      {detail && selected && (
+        <TaskDetails key={JSON.stringify(selected)} item={detail} onClose={closeDetails} onJump={() => jump(detail.session.id)}
+          requestKey={selected.requestKey} onReview={() => openDetails(detail)} onSent={() => setReceipt({ label: detail.label })}
+          canReply={sync === 'live' || sync === 'manual'} busy={Boolean(jumping)} failed={jumpError === detail.session.id} />
+      )}
+      {receipt && createPortal(
+        <div className="task-receipt" role="status">{t('taskBoard.submitted', { name: receipt.label })}</div>,
+        document.body,
       )}
     </section>
   )
@@ -186,11 +200,12 @@ function TaskCard({ item, now, openRef, onOpen, onJump, busy, failed }: TaskCard
   const { t } = useTranslation()
   const { session, agent, label, project, source, status, note, runningChildren, tasks, completed } = item
   const elapsed = Math.floor((now - (timestampToMs(session.startedAt) || now)) / 1000)
+  const action = item.request && t(`taskBoard.review.${item.request.kind}`)
   const jumpLabel = t('taskBoard.jumpTo', { name: label })
   return (
     <article className="task-card" data-state={status}>
       <button type="button" className="task-card__open" ref={openRef} onClick={onOpen}
-        aria-label={[t('taskBoard.details', { name: label, agent }), project, t(`taskBoard.status.${status}`)].join(' · ')}>
+        aria-label={[t('taskBoard.details', { name: label, agent }), project, t(`taskBoard.status.${status}`), action].filter(Boolean).join(' · ')}>
         <span className="task-card__agent">
           <PlatformIcon agentId={session.agentType} displayName={agent} size={22} />
           <strong>{agent}</strong>
@@ -211,6 +226,7 @@ function TaskCard({ item, now, openRef, onOpen, onJump, busy, failed }: TaskCard
           {note && note !== label && <span title={note}>{note}</span>}
           {runningChildren > 0 && <span className="task-card__children" title={t('taskBoard.activeChildren')}><Icon name="branch" />{runningChildren}</span>}
         </span>
+        {action && <span className="task-card__action">{action}<span aria-hidden="true">→</span></span>}
       </button>
       <button type="button" className="task-card__jump" title={jumpLabel} aria-label={jumpLabel} disabled={busy} onClick={onJump}>
         <Icon name="jump" />
@@ -220,7 +236,15 @@ function TaskCard({ item, now, openRef, onOpen, onJump, busy, failed }: TaskCard
   )
 }
 
-function TaskDetails({ item, onClose, onJump, busy, failed }: CardActions & { onClose: () => void }) {
+interface TaskDetailsProps extends CardActions {
+  requestKey?: string
+  canReply: boolean
+  onClose: () => void
+  onReview: () => void
+  onSent: () => void
+}
+
+function TaskDetails({ item, requestKey, canReply, onClose, onReview, onSent, onJump, busy, failed }: TaskDetailsProps) {
   const { t } = useTranslation()
   const dialog = useRef<HTMLDialogElement>(null)
   const { session, label, agent, status, tasks, source, activeTools, project } = item
@@ -238,8 +262,16 @@ function TaskDetails({ item, onClose, onJump, busy, failed }: CardActions & { on
     onClose()
   }
 
+  const submitted = () => {
+    if (!dialog.current?.open) return
+    onSent()
+    close()
+  }
+
+  const { request } = item
+  const needsResponse = status === 'permission' || status === 'question' || status === 'plan'
   return (
-    <dialog className="task-details" ref={dialog} aria-labelledby="task-details-title"
+    <dialog className="task-details" data-review={Boolean(request)} ref={dialog} aria-labelledby="task-details-title"
       onCancel={event => { event.preventDefault(); close() }}>
       <header>
         <PlatformIcon agentId={session.agentType} displayName={agent} size={26} />
@@ -252,7 +284,18 @@ function TaskDetails({ item, onClose, onJump, busy, failed }: CardActions & { on
         <p>{[project, source, host, session.model, tokens > 0 && `${formatTokens(tokens)} tok`].filter(Boolean).join(' · ')}</p>
         {session.cwd && <code>{session.cwd}</code>}
         <code>{session.id}</code>
-        {item.note && item.note !== label && item.lane === 'attention' && <p className="task-details__prompt">{item.note}</p>}
+        {request && request.key === requestKey && (
+          <TaskBoardReply sessionId={session.id} request={request} disabled={!canReply} onSent={submitted} />
+        )}
+        {request && request.key !== requestKey && (
+          <div className="task-details__changed" role="status">
+            {t('taskBoard.replaced')}
+            <button type="button" onClick={onReview}>{t(`taskBoard.review.${request.kind}`)}</button>
+          </div>
+        )}
+        {!request && needsResponse && <p className="task-details__prompt">{t('taskBoard.hostOnly')}</p>}
+        {!request && !needsResponse && requestKey && <p role="status" className="task-details__prompt">{t('taskBoard.resolved')}</p>}
+        {!request && item.note && item.note !== label && item.lane === 'attention' && <p className="task-details__prompt">{item.note}</p>}
         {session.phase === 'done' && session.responseText && <p className="task-details__summary">{session.responseText}</p>}
         {tasks.length > 0 && (
           <section>
