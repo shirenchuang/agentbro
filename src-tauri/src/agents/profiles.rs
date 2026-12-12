@@ -34,7 +34,6 @@ pub enum InstallationKind {
     AntigravityJsonHooks,
     ZcodeJsonHooks,
     YamlHooks,
-    CursorSettings,
     KiroAgentFile,
     ExecutableHookFiles,
     PluginFile,
@@ -129,7 +128,7 @@ impl HookEventCategory {
             | "user_prompt_submit"
             | "userPromptSubmit"
             | "userPromptSubmitted" => Self::Notifications,
-            "SessionStart" | "SessionEnd" | "Stop" | "StopFailure" | "SubagentStart"
+            "SessionStart" | "SessionEnd" | "Stop" | "stop" | "StopFailure" | "SubagentStart"
             | "SubagentStop" | "SubagentEnd" | "session_start" | "session_end" | "sessionStart"
             | "sessionEnd" | "agentSpawn" | "turn/start" | "turn/end" => Self::Lifecycle,
             _ => Self::Activity,
@@ -145,6 +144,16 @@ pub const BASIC_AGENT_EVENTS: &[HookEventDescriptor] = &[
     plain_event("PostToolUse"),
     plain_event("Notification"),
     plain_event("Stop"),
+];
+
+// Cursor permission hooks can block actions on empty output. Only observe completed actions.
+const CURSOR_EVENTS: &[HookEventDescriptor] = &[
+    plain_event("sessionStart"),
+    plain_event("sessionEnd"),
+    plain_event("stop"),
+    plain_event("afterShellExecution"),
+    plain_event("afterMCPExecution"),
+    plain_event("afterAgentResponse"),
 ];
 
 pub const ANTIGRAVITY_EVENTS: &[HookEventDescriptor] = &[
@@ -650,15 +659,7 @@ pub fn copilot_profile() -> AgentIntegrationProfile {
 }
 
 pub fn cursor_profile() -> AgentIntegrationProfile {
-    AgentIntegrationProfile {
-        id: "cursor",
-        installation_kind: InstallationKind::CursorSettings,
-        configuration_path: ".cursor/settings.json",
-        activation_path: None,
-        source: "cursor",
-        extra_args: &[],
-        events: &[],
-    }
+    command_only_json_profile("cursor", ".cursor/hooks.json", CURSOR_EVENTS)
 }
 
 pub fn cursor_cli_profile() -> AgentIntegrationProfile {
@@ -1080,9 +1081,6 @@ pub fn install_at(
         InstallationKind::YamlHooks => {
             update_yaml_hooks(profile, path)?;
         }
-        InstallationKind::CursorSettings => {
-            update_cursor_settings(profile, path)?;
-        }
         InstallationKind::KiroAgentFile => {
             write_kiro_agent_file(profile, path)?;
         }
@@ -1230,9 +1228,6 @@ pub fn uninstall_at(
         InstallationKind::YamlHooks => {
             hook_manager::remove_hooks_yaml(path)?;
         }
-        InstallationKind::CursorSettings => {
-            remove_cursor_settings(path)?;
-        }
         InstallationKind::KiroAgentFile => {
             if path.exists() {
                 std::fs::remove_file(path)?;
@@ -1268,6 +1263,9 @@ pub fn is_installed(profile: &AgentIntegrationProfile) -> bool {
 
 pub fn is_installed_at(profile: &AgentIntegrationProfile, path: &Path) -> bool {
     match profile.installation_kind {
+        InstallationKind::JsonHooks { .. } if profile.id == "cursor" => {
+            cursor_registration_health(profile, path, |_| true) == HookInstallHealth::Installed
+        }
         InstallationKind::JsonHooks { .. }
             if matches!(profile.id, "qoder" | "qoder-cli" | "qoder-desktop") =>
         {
@@ -1282,7 +1280,6 @@ pub fn is_installed_at(profile: &AgentIntegrationProfile, path: &Path) -> bool {
         }
         InstallationKind::ZcodeJsonHooks => zcode_json_hooks_contain_profile(profile, path),
         InstallationKind::ExecutableHookFiles => executable_hook_files_installed(profile, path),
-        InstallationKind::CursorSettings => cursor_settings_enabled(path),
         InstallationKind::PluginFile => active_opencode_plugin(profile, path)
             .unwrap_or(None)
             .is_some(),
@@ -1296,6 +1293,14 @@ pub fn is_installed_at(profile: &AgentIntegrationProfile, path: &Path) -> bool {
 
 pub fn install_health(profile: &AgentIntegrationProfile, path: &Path) -> HookInstallHealth {
     match profile.installation_kind {
+        InstallationKind::JsonHooks { .. } if profile.id == "cursor" => {
+            let bridge = std::cell::LazyCell::new(hook_manager::ensure_bridge_binary);
+            cursor_registration_health(profile, path, |command| {
+                bridge
+                    .as_ref()
+                    .is_ok_and(|path| command_targets_bridge(profile, command, path))
+            })
+        }
         InstallationKind::JsonHooks { nested, .. } => json_hooks_health(profile, path, nested),
         InstallationKind::PluginFile => plugin_file_health(profile, path),
         _ if !path.exists() => HookInstallHealth::NotInstalled,
@@ -1304,7 +1309,6 @@ pub fn install_health(profile: &AgentIntegrationProfile, path: &Path) -> HookIns
         InstallationKind::YamlHooks | InstallationKind::TomlHooks => {
             text_hooks_health(profile, path)
         }
-        InstallationKind::CursorSettings => cursor_settings_health(profile, path),
         InstallationKind::KiroAgentFile => kiro_agent_file_health(profile, path),
         InstallationKind::ExecutableHookFiles => executable_hook_files_health(profile, path),
         InstallationKind::PluginDirectory => plugin_directory_health(profile, path),
@@ -1325,8 +1329,11 @@ fn agentbro_command_is_current(profile: &AgentIntegrationProfile, command: &str)
         return false;
     }
 
-    let bridge = hook_manager::bridge_binary_path();
-    let bridge_path = bridge_path_for_command(profile, &bridge);
+    command_targets_bridge(profile, command, &hook_manager::bridge_binary_path())
+}
+
+fn command_targets_bridge(profile: &AgentIntegrationProfile, command: &str, bridge: &Path) -> bool {
+    let bridge_path = bridge_path_for_command(profile, bridge);
     if !command.contains(&bridge_path) {
         return false;
     }
@@ -1571,32 +1578,48 @@ fn text_hooks_health(profile: &AgentIntegrationProfile, path: &Path) -> HookInst
     HookInstallHealth::Installed
 }
 
-fn cursor_settings_health(profile: &AgentIntegrationProfile, path: &Path) -> HookInstallHealth {
-    let settings = match read_json_health(path) {
-        Ok(value) => value,
-        Err(status) => return status,
+fn cursor_registration_health(
+    profile: &AgentIntegrationProfile,
+    path: &Path,
+    is_current: impl Fn(&str) -> bool,
+) -> HookInstallHealth {
+    let Ok(settings) = read_json_hook_settings(profile, path) else {
+        return HookInstallHealth::SettingsCorrupted;
     };
-    let Some(hooks) = settings.get("agentBroHooks") else {
-        return HookInstallHealth::NotInstalled;
-    };
-    if !hooks
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return HookInstallHealth::NotInstalled;
+    let hooks = &settings["hooks"];
+    if !json_hook_contains_profile(hooks, profile) {
+        return if legacy_cursor_settings(path)
+            .is_some_and(|(_, legacy)| legacy["agentBroHooks"]["enabled"] == true)
+        {
+            HookInstallHealth::NeedsReinstall
+        } else {
+            HookInstallHealth::NotInstalled
+        };
     }
-    if let Some(status) = bridge_health() {
-        return status;
+
+    if settings["version"] != 1 {
+        return HookInstallHealth::NeedsReinstall;
     }
-    let command = match expected_command(profile) {
-        Ok(command) => command,
-        Err(status) => return status,
-    };
-    match hooks.get("command").and_then(Value::as_str) {
-        Some(candidate) if candidate == command => HookInstallHealth::Installed,
-        Some(_) => HookInstallHealth::NeedsReinstall,
-        None => HookInstallHealth::SettingsCorrupted,
+    let mut expected = selected_event_name_set(profile);
+    for (name, entries) in hooks.as_object().into_iter().flatten() {
+        for entry in entries.as_array().into_iter().flatten() {
+            if !json_hook_contains_profile(entry, profile) {
+                continue;
+            }
+            if !expected.remove(name)
+                || entry["enabled"] == false
+                || !entry["command"]
+                    .as_str()
+                    .is_some_and(|cmd| command_event_matches(cmd, name) && is_current(cmd))
+            {
+                return HookInstallHealth::NeedsReinstall;
+            }
+        }
+    }
+    if expected.is_empty() {
+        HookInstallHealth::Installed
+    } else {
+        HookInstallHealth::NeedsReinstall
     }
 }
 
@@ -1930,6 +1953,9 @@ fn update_json_hooks(
         return Err("Profile is not a flat JSON hooks integration".into());
     };
     let mut settings = read_json_hook_settings(profile, path)?;
+    if profile.id == "cursor" {
+        settings["version"] = 1.into();
+    }
     if settings.get("hooks").is_none() {
         settings["hooks"] = serde_json::json!({});
     }
@@ -1951,7 +1977,8 @@ fn update_json_hooks(
         }
     }
 
-    hook_manager::write_json_config(path, &settings)
+    hook_manager::write_json_config(path, &settings)?;
+    remove_legacy_cursor_settings(profile, path)
 }
 
 fn remove_json_hooks(
@@ -1964,7 +1991,7 @@ fn remove_json_hooks(
     if settings != original {
         hook_manager::write_json_config(path, &settings)?;
     }
-    Ok(())
+    remove_legacy_cursor_settings(profile, path)
 }
 
 fn flat_json_hook_entry(entry: JsonHookEntry, event: &HookEventDescriptor, command: &str) -> Value {
@@ -2145,6 +2172,12 @@ fn read_json_hook_settings(
     path: &Path,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let settings = read_json_config_for_update(path)?;
+    if profile.id == "cursor" && settings.get("version").is_some_and(|version| *version != 1) {
+        return Err(invalid_json_config(
+            path,
+            "unsupported Cursor hooks version",
+        ));
+    }
     if let Some(hooks) = settings.get("hooks") {
         let hooks = hooks
             .as_object()
@@ -2573,35 +2606,29 @@ fn update_yaml_hooks(
     hook_manager::inject_hooks_yaml(path, &command, &events)
 }
 
-fn update_cursor_settings(
+fn legacy_cursor_settings(path: &Path) -> Option<(PathBuf, Value)> {
+    let legacy = path.with_file_name("settings.json");
+    let settings = read_json_health(&legacy).ok()?;
+    let command = settings["agentBroHooks"]["command"].as_str()?;
+    (command.contains("agentbro-bridge") && command_source_matches(command, "cursor"))
+        .then_some((legacy, settings))
+}
+
+fn remove_legacy_cursor_settings(
     profile: &AgentIntegrationProfile,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut settings = hook_manager::read_json_config(path);
-    settings["agentBroHooks"] = serde_json::json!({
-        "command": managed_bridge_command(profile)?,
-        "enabled": true,
-    });
-    hook_manager::write_json_config(path, &settings)
-}
-
-fn remove_cursor_settings(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if !path.exists() {
+    if profile.id != "cursor" {
         return Ok(());
     }
-    let mut settings = hook_manager::read_json_config(path);
+    let Some((legacy, mut settings)) = legacy_cursor_settings(path) else {
+        return Ok(());
+    };
     if let Some(object) = settings.as_object_mut() {
         object.remove("agentBroHooks");
+        hook_manager::write_json_config(&legacy, &settings)?;
     }
-    hook_manager::write_json_config(path, &settings)
-}
-
-fn cursor_settings_enabled(path: &Path) -> bool {
-    hook_manager::read_json_config(path)
-        .get("agentBroHooks")
-        .and_then(|hooks| hooks.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    Ok(())
 }
 
 fn write_kiro_agent_file(
@@ -3669,6 +3696,138 @@ mod tests {
         uninstall_at(&profile, &path).unwrap();
         let after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(after, settings);
+    }
+
+    #[test]
+    fn cursor_writes_only_observation_hooks_and_preserves_user_commands() {
+        let dir =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("hooks.json");
+        let profile = cursor_profile();
+        assert_eq!(profile.configuration_path, ".cursor/hooks.json");
+        let user = serde_json::json!({"version": 1, "other": true, "hooks": {
+            "beforeShellExecution": [{"command": "user-policy"}],
+            "stop": [{"command": "user-stop"}, {"command": "agentbro-bridge --source cursor-cli"}]
+        }});
+        std::fs::write(&path, user.to_string()).unwrap();
+        assert!(!is_installed_at(&profile, &path));
+        assert_eq!(
+            install_health(&profile, &path),
+            HookInstallHealth::NotInstalled
+        );
+        let command = "agentbro-bridge --source cursor";
+        for _ in 0..2 {
+            update_json_hooks(&profile, &path, command, true).unwrap();
+        }
+        let config = read_json_health(&path).unwrap();
+        let hooks = config["hooks"].as_object().unwrap();
+        let expected = [
+            "sessionStart",
+            "sessionEnd",
+            "stop",
+            "afterShellExecution",
+            "afterMCPExecution",
+            "afterAgentResponse",
+        ];
+        assert_eq!(hooks.len(), expected.len() + 1);
+        for name in expected {
+            let entries = hooks[name].as_array().unwrap();
+            assert_eq!(entries.len(), if name == "stop" { 3 } else { 1 });
+            assert!(command_event_matches(
+                entries[0]["command"].as_str().unwrap(),
+                name
+            ));
+        }
+        assert!(is_installed_at(&profile, &path));
+        uninstall_at(&profile, &path).unwrap();
+        assert_eq!(read_json_health(&path).unwrap(), user);
+    }
+
+    #[test]
+    fn cursor_health_requires_one_flat_current_command_per_selected_event() {
+        let dir =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("hooks.json");
+        let profile = cursor_profile();
+        let command = "agentbro-bridge --source cursor";
+        update_json_hooks(&profile, &path, command, true).unwrap();
+        let mut config = read_json_health(&path).unwrap();
+        let health = || cursor_registration_health(&profile, &path, |cmd| cmd.starts_with(command));
+        assert_eq!(health(), HookInstallHealth::Installed);
+        let stop = config["hooks"]["stop"][0].clone();
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!([stop, stop]),
+            serde_json::json!([{"hooks": [stop]}]),
+            serde_json::json!([{"command": "agentbro-bridge --source cursor --event sessionEnd"}]),
+            serde_json::json!([{"command": "/old/agentbro-bridge --source cursor --event stop"}]),
+        ] {
+            config["hooks"]["stop"] = invalid;
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert_eq!(health(), HookInstallHealth::NeedsReinstall);
+        }
+    }
+
+    #[test]
+    fn cursor_upgrades_only_its_own_legacy_registration() {
+        let dir =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("hooks.json");
+        let old = dir.path().join("settings.json");
+        let profile = cursor_profile();
+        let command = "agentbro-bridge --source cursor";
+        let mut settings = serde_json::json!({"keep": 42, "hooks": {"Stop": [
+            {"command": "agentbro-bridge --source cursor-cli"}
+        ]}});
+        let user = settings.clone();
+        settings["agentBroHooks"] = serde_json::json!({"command": command, "enabled": true});
+        std::fs::write(&old, settings.to_string()).unwrap();
+        assert_eq!(
+            install_health(&profile, &path),
+            HookInstallHealth::NeedsReinstall
+        );
+        assert!(!is_installed_at(&profile, &path));
+        update_json_hooks(&profile, &path, command, true).unwrap();
+        assert_eq!(read_json_health(&path).unwrap()["version"], 1);
+        assert_eq!(read_json_health(&old).unwrap(), user);
+        uninstall_at(&profile, &path).unwrap();
+        assert_eq!(
+            install_health(&profile, &path),
+            HookInstallHealth::NotInstalled
+        );
+        settings["agentBroHooks"]["command"] = "other-app".into();
+        std::fs::write(&old, settings.to_string()).unwrap();
+        uninstall_at(&profile, &path).unwrap();
+        assert_eq!(read_json_health(&old).unwrap(), settings);
+        assert_eq!(
+            install_health(&profile, &path),
+            HookInstallHealth::NotInstalled
+        );
+    }
+
+    #[test]
+    fn cursor_refuses_to_overwrite_broken_or_future_hooks() {
+        let dir =
+            crate::skills::installer::TempInstallDir::create_in(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("hooks.json");
+        let profile = cursor_profile();
+        for invalid in [
+            "{",
+            r#"{"version":2,"hooks":{}}"#,
+            r#"{"hooks":{"stop":{}}}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                install_health(&profile, &path),
+                HookInstallHealth::SettingsCorrupted
+            );
+            assert!(
+                update_json_hooks(&profile, &path, "agentbro-bridge --source cursor", true)
+                    .is_err()
+            );
+            assert!(uninstall_at(&profile, &path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
     }
 
     #[test]
