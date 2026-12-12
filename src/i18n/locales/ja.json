@@ -166,6 +166,66 @@
     "chatAboutThis": "これについてチャット",
     "skipInterview": "インタビューをスキップ"
   },
+  "taskBoard": {
+    "title": "タスクボード",
+    "summary": "セッション {{total}} 件 · エージェント {{agents}} 種類 · プロジェクト {{projects}} 件",
+    "refresh": "セッションを更新",
+    "readError": "セッションを取得できませんでした。表示が古い可能性があります。再度更新してください。",
+    "project": "プロジェクト",
+    "allProjects": "すべてのプロジェクト",
+    "allAgents": "すべてのエージェント",
+    "focus": "要対応のみ",
+    "reset": "絞り込みを解除",
+    "clear": "対応が必要なタスクはありません。",
+    "noMatches": "条件に合うセッションはありません。",
+    "empty": "表示できるセッションはありません。連携したエージェントでタスクを開始すると、ここに表示されます。",
+    "duration": "セッション時間",
+    "activeChildren": "実行中のサブエージェント",
+    "jumpTo": "「{{name}}」に移動",
+    "details": "{{agent}} の「{{name}}」の詳細を表示",
+    "jump": "元のウインドウに移動",
+    "tasks": "タスク一覧",
+    "children": "サブエージェント",
+    "tools": "実行中のツール",
+    "lastTool": "直近のツール",
+    "sync": {
+      "loading": "同期中…",
+      "live": "リアルタイム更新",
+      "manual": "手動更新",
+      "error": "同期失敗"
+    },
+    "lanes": {
+      "attention": "要対応",
+      "running": "実行中",
+      "done": "完了",
+      "idle": "待機中"
+    },
+    "vacant": {
+      "attention": "要対応のタスクはありません",
+      "running": "実行中のタスクはありません",
+      "done": "完了したタスクはありません",
+      "idle": "待機中のセッションはありません"
+    },
+    "status": {
+      "plan": "計画を確認",
+      "question": "回答待ち",
+      "permission": "承認待ち",
+      "error": "エラー",
+      "interrupted": "中断",
+      "processing": "作業中",
+      "compacting": "圧縮中",
+      "done": "完了",
+      "idle": "待機中",
+      "ready": "準備完了"
+    },
+    "steps": {
+      "pending": "未着手",
+      "in_progress": "進行中",
+      "completed": "完了",
+      "running": "実行中",
+      "error": "エラー"
+    }
+  },
   "settings": {
     "wslHooks": {
       "title": "WSL フック",

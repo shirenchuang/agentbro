@@ -103,6 +103,14 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
   </tr>
 </table>
 
+### Multi-agent task board
+
+Open **Settings → Task board** to see which sessions need attention, are running, have finished or are idle. Filter by project and agent, or select **Needs attention only** to find pending approvals, plans, questions, errors and interruptions.
+
+Each visible session has one card that moves as its status changes. Open a card to inspect the tasks, subagents and tools reported by the agent. Use the arrow in the upper right to return to the original window. The board follows the island’s session visibility rules and works with network monitoring off.
+
+<img src="docs/assets/screenshots/task-board.png" alt="Example task board showing nine sessions across five agents grouped by status" width="100%" />
+
 ### Agent Monitor shows what an agent is doing
 
 Agent Monitor collects active and historical sessions. Inspect phases, tool timelines, approvals, questions, conversations, and raw hook events by project. If you manually enable Claude Code network monitoring, the local inspector can also show system prompts, messages, tools, responses, token usage, and KV cache statistics grouped by model and project. Network monitoring is off by default.

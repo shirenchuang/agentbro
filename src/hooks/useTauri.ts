@@ -1,7 +1,7 @@
 /* AgentBro — Tauri Event Hooks
  * Listens for backend events and syncs stores. No-ops in browser dev mode.
  */
-import { useEffect } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import i18n from 'i18next'
 import { isTauri, getSessionSnapshot, getUsageRateLimits, getUsageSnapshots, getConfig, listThemes, setSoundEventRule, getActiveThemeBundle, setLanguage, getAppStateFlags, toolResultInfo } from '../services/tauriApi'
 import { usePetStore } from '../stores/petStore'
@@ -29,8 +29,12 @@ function listenForTauriEvent<T>(
     .then((unlisten) => {
       if (isCancelled()) unlisten()
       else register(unlisten)
+      return true
     })
-    .catch((error) => console.error(`[tauri] listen ${eventName}:`, error))
+    .catch((error) => {
+      console.error(`[tauri] listen ${eventName}:`, error)
+      return false
+    })
 }
 
 let lastBackendThemeName: string | null = null
@@ -502,6 +506,7 @@ function refreshUsageRateLimits(force = false) {
 
 const APP_SERVER_LIVE_POLL_MS = 10_000
 const SESSION_REFRESH_FALLBACK_MS = 10_000
+export type SessionSyncStatus = 'loading' | 'live' | 'manual' | 'error'
 type SessionSyncMode = 'full' | 'events' | 'off'
 
 function refreshAppServerLiveFlag() {
@@ -513,7 +518,8 @@ function refreshAppServerLiveFlag() {
 // ── Hooks ────────────────────────────────────────────────────────
 
 /** Listen for session-update events from the backend and sync sessionStore. */
-export function useSessionEvents(mode: SessionSyncMode = 'full') {
+export function useSessionEvents(mode: SessionSyncMode = 'full', onStatus?: (status: SessionSyncStatus) => void) {
+  const refresh = useRef<(() => void) | null>(null)
   useEffect(() => {
     if (!isTauri() || mode === 'off') return
 
@@ -521,6 +527,7 @@ export function useSessionEvents(mode: SessionSyncMode = 'full') {
     let cancelled = false
     let lastSessionSnapshot = ''
     let latestRevision = -1
+    let subscribed = true
     let refreshInFlight = false
     const fullSync = mode === 'full'
     const usageRateLimitTimer = fullSync
@@ -537,6 +544,7 @@ export function useSessionEvents(mode: SessionSyncMode = 'full') {
       const { revision, sessions } = snapshot
       if (revision <= latestRevision) return
       latestRevision = revision
+      onStatus?.(subscribed ? 'live' : 'manual')
       const suppressed = snapshot.suppressed === true
       const serialized = snapshotSessions(sessions, suppressed)
       if (!force && serialized === lastSessionSnapshot) return
@@ -559,10 +567,16 @@ export function useSessionEvents(mode: SessionSyncMode = 'full') {
     const refreshSessions = async (force = false) => {
       if (cancelled || refreshInFlight) return
       refreshInFlight = true
+      const revisionAtStart = latestRevision
+      if (force) onStatus?.('loading')
       try {
         const snapshot = await getSessionSnapshot()
-        if (!cancelled) applyBackendSessions(snapshot, force)
+        if (!cancelled) {
+          if (snapshot.revision > latestRevision) applyBackendSessions(snapshot, force)
+          else onStatus?.(subscribed ? 'live' : 'manual')
+        }
       } catch (error) {
+        if (!cancelled && revisionAtStart === latestRevision) onStatus?.('error')
         console.error('[tauri] getSessionSnapshot:', error)
       } finally {
         refreshInFlight = false
@@ -583,16 +597,24 @@ export function useSessionEvents(mode: SessionSyncMode = 'full') {
       (fn) => { unlisten = fn },
       () => cancelled,
     )
-    void listener.then(() => refreshSessions(true))
+    void listener.then((listening) => {
+      if (cancelled) return
+      subscribed = listening
+      refresh.current = () => { void refreshSessions(true) }
+      void refreshSessions(true)
+    })
 
     return () => {
       cancelled = true
+      refresh.current = null
       if (usageRateLimitTimer !== undefined) window.clearInterval(usageRateLimitTimer)
       if (appServerLiveTimer !== undefined) window.clearInterval(appServerLiveTimer)
       if (sessionRefreshTimer !== undefined) window.clearInterval(sessionRefreshTimer)
       unlisten?.()
     }
-  }, [mode])
+  }, [mode, onStatus])
+
+  return useCallback(() => refresh.current?.(), [])
 }
 
 /** Listen for config-changed events from the backend and sync configStore. */
