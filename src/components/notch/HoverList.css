@@ -1720,9 +1720,9 @@
 
 .hover-list__inline-plan-send {
   flex: 0 0 auto;
-  height: 32px;
+  min-height: 32px;
   max-width: 112px;
-  padding: 0 12px;
+  padding: 4px 8px;
   border: none;
   border-radius: 10px;
   background: var(--inline-plan-accent);
@@ -1732,7 +1732,7 @@
   font-weight: 780;
   line-height: 1;
   transition: opacity 0.15s, filter 0.15s, transform 0.15s;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .hover-list__inline-plan-send:hover:not(:disabled) {
@@ -1758,16 +1758,17 @@
   justify-content: center;
   min-width: 0;
   flex: 1;
-  height: 30px;
-  padding: 0 8px;
+  min-height: 30px;
+  padding: 4px 6px;
   border: none;
   border-radius: 8px;
   font-size: 12px;
   font-weight: 780;
-  line-height: 1;
+  line-height: 1.15;
   cursor: pointer;
   transition: opacity 0.15s, filter 0.15s, transform 0.15s;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .hover-list__inline-plan-btn:hover {

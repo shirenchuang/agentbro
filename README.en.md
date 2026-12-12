@@ -82,6 +82,7 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
 
 - Sessions have compact, hover, expanded, and detail views. Quiet Assistant mode keeps the island hidden until something needs you.
 - Handle permission requests, questions, plan approvals, completions, and errors in the floating window. Supported agents also accept quick replies.
+- To review a plan, select **Comment** and choose the lines you want changed. Use **Send Feedback** to send all comments with line numbers and excerpts. Drafts stay in memory for the current plan and are included even when comments are hidden.
 - Tool calls, file diffs, subagents, task summaries, context pressure, tokens, and rate limits update with the session.
 - With multiple sessions in the island or pet list, press `/` to search by project, Agent, title, latest user message, directory, terminal or remote host. Combine terms like `codex payments`, move with ↑ and ↓, press Enter to open a result, or Esc to clear. Choose **Needs you** to see sessions that need attention.
 - Global shortcuts, sounds, quiet hours, multi-display placement, and terminal-focus suppression keep the window useful without making it noisy.
