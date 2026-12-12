@@ -51,6 +51,7 @@ interface SessionStore {
   panelState: PanelState
   rateLimits?: RateLimitInfo
   usageSnapshots: Record<string, RateLimitInfo>
+  islandActionError: 'notch.jumpFailed' | 'settings.soundSaveFailed' | null
   hookNotification: 'restored' | 'rate_limited' | null
   // Layered state machine
   baseLayer: BaseLayer
@@ -689,6 +690,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
   panelState: 'collapsed',
   rateLimits: undefined,
   usageSnapshots: {},
+  islandActionError: null,
   hookNotification: null,
   baseLayer: 'compact',
   overlayQueue: [],

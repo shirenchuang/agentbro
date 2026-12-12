@@ -7,7 +7,9 @@ import { computePriority, PRIORITY } from '../../types/priority'
 import { MascotRouter } from './mascots'
 import { TipDisplay } from './TipDisplay'
 import { useTick } from '../../hooks/useTick'
-import { openSettingsWindow, quitApp, setSoundEnabled } from '../../services/tauriApi'
+import { openSettingsWindow, quitApp } from '../../services/tauriApi'
+import { saveSoundPreference } from '../../services/soundPreferences'
+import { useSessionStore } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
 import { useUpdateStore } from '../../stores/updateStore'
 import { isDarkColorTheme, useThemeStore } from '../../stores/themeStore'
@@ -212,6 +214,7 @@ function formatElapsed(unattendedSince: number | undefined): string {
 
 export function CollapsedBar({ sessions, panelState, rateLimits, usageSnapshots, onCollapse, isMicro, focusFilteredEmpty = false }: CollapsedBarProps) {
   const { t } = useTranslation()
+  const soundEnabled = useConfigStore((s) => s.soundEnabled)
   const showToolStatus = useConfigStore((s) => s.showToolStatus)
   const showUsageQuota = useConfigStore((s) => s.showUsageQuota)
   const usageQueryEnabled = useConfigStore((s) => s.usageQueryEnabled)
@@ -378,22 +381,21 @@ export function CollapsedBar({ sessions, panelState, rateLimits, usageSnapshots,
             <span className="collapsed-bar__esc-hint">ESC</span>
             <button
               className="collapsed-bar__icon-btn"
-              title="Toggle Sound"
+              type="button"
+              title={t('settings.enableSounds')}
+              aria-label={t('settings.enableSounds')}
+              aria-pressed={soundEnabled}
               onClick={async (e) => {
                 e.stopPropagation()
-                const config = useConfigStore.getState()
-                const newVal = !config.soundEnabled
-                config.updateConfig('soundEnabled', newVal)
-                try {
-                  setSoundEnabled(newVal)
-                } catch (error) {
-                  console.warn('[notch] setSoundEnabled failed:', error)
+                useSessionStore.setState({ islandActionError: null })
+                if (!await saveSoundPreference('soundEnabled', !soundEnabled)) {
+                  useSessionStore.setState({ islandActionError: 'settings.soundSaveFailed' })
                 }
               }}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path d="M11 5L6 9H2v6h4l5 4V5z" fill="currentColor" opacity="0.8"/>
-                <path d="M15.54 8.46a5 5 0 010 7.07" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" fill="none"/>
+                <path d={soundEnabled ? 'M15.54 8.46a5 5 0 010 7.07' : 'M16 9l6 6m0-6-6 6'} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
               </svg>
             </button>
             <button

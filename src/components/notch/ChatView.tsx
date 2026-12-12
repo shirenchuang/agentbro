@@ -13,7 +13,7 @@ import { CollapsedGroup } from './CollapsedGroup'
 import { ApprovalBar } from './ApprovalBar'
 import { TokenBar } from './TokenBar'
 import type { ChatMessage, SessionState, SubagentInfo, ToolStatus } from '../../types/agent'
-import { jumpToTerminal, setNotchFocusable } from '../../services/tauriApi'
+import { jumpFromIsland, requestNotchFocus } from '../../services/islandCommands'
 import { getAgentDisplayName } from '../../utils/sessionDisplay'
 import './ChatView.css'
 
@@ -276,8 +276,8 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
 
   const handleJump = () => {
     if (!activeSession) return
-    setNotchFocusable(false).catch(() => {})
-    jumpToTerminal(activeSession.id).catch((error) => console.warn('[ChatView] jumpToTerminal:', error))
+    requestNotchFocus(false)
+    jumpFromIsland(activeSession.id)
   }
 
   const handleOpenSubagentHistory = useCallback((subagent: SubagentInfo) => {
@@ -455,7 +455,7 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
           onAutoApprove={handleAutoApprove}
           onSendMessage={handleSend}
           onDraftStateChange={onInputDraftStateChange}
-          onJumpToHostApp={() => jumpToTerminal(activeSession.id).catch((error) => console.warn('[ChatView] jumpToTerminal:', error))}
+          onJumpToHostApp={() => jumpFromIsland(activeSession.id)}
         />
       )}
 

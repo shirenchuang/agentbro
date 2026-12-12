@@ -185,6 +185,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
           notes={updater.notes}
           date={updater.date}
           status={updater.status}
+          error={updater.error}
           installChannel={updater.installChannel}
           manualDownloadUrl={updater.manualDownloadUrl}
           downloadProgress={updater.downloadProgress}
