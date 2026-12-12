@@ -7,6 +7,8 @@ import { useConfigStore } from '../../stores/configStore'
 import { getChatHistoryTail, getSubagentChatHistory, type ParsedMessage } from '../../services/tauriApi'
 import { mapParsedMessages } from '../../hooks/useTauri'
 import { ChatSearch } from './ChatSearch'
+import { displayedRows, transcriptRows } from './chatSearchRows'
+import { remoteDisplayMessages } from './remoteDisplayMessages'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { ChatHeader } from './ChatHeader'
 import { SubagentList } from './SubagentList'
@@ -14,7 +16,7 @@ import { MessageBubble } from './MessageBubble'
 import { CollapsedGroup } from './CollapsedGroup'
 import { ApprovalBar } from './ApprovalBar'
 import { TokenBar } from './TokenBar'
-import type { ChatMessage, SessionState, SubagentInfo, ToolStatus } from '../../types/agent'
+import type { ChatMessage, SubagentInfo } from '../../types/agent'
 import { jumpFromIsland, requestNotchFocus } from '../../services/islandCommands'
 import { getAgentDisplayName } from '../../utils/sessionDisplay'
 import './ChatView.css'
@@ -56,54 +58,8 @@ function groupMessages(messages: ChatMessage[]): MessageGroup[] {
   return groups
 }
 
-function remoteDisplayMessages(session: SessionState): ChatMessage[] {
-  const pendingToolId = session.pendingPermission?.toolUseId
-  const isPendingTool = (tool: { status: ToolStatus; toolUseId?: string }) =>
-    pendingToolId !== undefined && tool.status === 'running' && tool.toolUseId === pendingToolId
-  const messages = session.chatHistory
-    .filter((message) => message.role !== 'tool_use' || !isPendingTool(message))
-    .map((message) => {
-      if (message.role !== 'assistant' || !message.toolCalls?.some(isPendingTool)) return message
-      return { ...message, toolCalls: message.toolCalls.filter((tool) => !isPendingTool(tool)) }
-    })
-
-  if (!messages.some((message) => message.role === 'user')) {
-    const text = session.lastUserMessage?.trim()
-    if (text) {
-      messages.push({
-        role: 'user',
-        content: text,
-        timestamp: session.lastUserMessageAt || session.lastActivityAt || Date.now(),
-      })
-    }
-  }
-
-  if (!messages.some((message) => message.role === 'assistant')) {
-    const text = (session.responseText || session.description || '').trim()
-    if (text) {
-      messages.push({
-        role: 'assistant',
-        content: text,
-        timestamp: session.taskCompletedAt || session.lastActivityAt || Date.now(),
-      })
-    }
-  }
-
-  for (const tool of (session.activeTools || [])) {
-    if (isPendingTool(tool)) continue
-    if (!messages.some((m) => m.role === 'tool_use' && m.toolName === tool.toolName && m.toolUseId === tool.toolUseId)) {
-      messages.push({
-        role: 'tool_use',
-        toolName: tool.toolName,
-        toolInput: tool.toolInput,
-        status: tool.status as ToolStatus,
-        timestamp: tool.startedAt || tool.completedAt || Date.now(),
-        toolUseId: tool.toolUseId,
-      })
-    }
-  }
-
-  return messages
+function focusNotchSearch() {
+  void requestNotchFocus(true)
 }
 
 interface ChatViewProps {
@@ -169,6 +125,10 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
   const scope = JSON.stringify([activeSessionId, currentSubagentHistory?.agentId])
   if (searchScope && searchScope !== scope) setSearchScope(null)
   const searchOpen = searchScope === scope
+  const searchRows = useMemo(() => {
+    if (!searchOpen) return []
+    return subagentMessages ? transcriptRows(subagentMessages) : displayedRows(displayedMessages)
+  }, [searchOpen, subagentMessages, displayedMessages])
   const closeSearch = useCallback(() => {
     setSearchScope(null)
     searchButtonRef.current?.focus({ preventScroll: true })
@@ -391,8 +351,8 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
       {searchOpen && (
         <ChatSearch
           inputRef={searchInputRef}
-          messages={displayedMessages}
-          subagentMessages={subagentMessages}
+          rows={searchRows}
+          beforeFocus={focusNotchSearch}
           fontSize={contentFontSize}
           historyCount={activeSession.chatHistoryMeta?.totalCount}
           historySessionId={!currentSubagentHistory && (showHistoryLimitNotice || activeSession.chatHistoryMeta?.transcriptPath)

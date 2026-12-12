@@ -5,13 +5,19 @@ import { TaskBoardSection } from '../components/settings/sections/TaskBoardSecti
 import { boardItem } from '../components/settings/sections/taskBoard'
 import { useSessionStore } from '../stores/sessionStore'
 import { useConfigStore } from '../stores/configStore'
-import { jumpToTerminal, respondPermission, respondPlan, respondQuestion } from '../services/tauriApi'
+import { writeClipboardText } from '../utils/clipboard'
+import { getChatHistoryTail, getChatSearchHistory, jumpToTerminal, respondPermission, respondPlan, respondQuestion, setNotchFocusable, type ChatHistorySlice, type ParsedMessage } from '../services/tauriApi'
 import type { SessionState } from '../types/agent'
 import i18n from '../i18n'
+
+vi.mock('../utils/clipboard', () => ({ writeClipboardText: vi.fn(async () => {}) }))
 
 vi.mock('../services/tauriApi', async (original) => ({
   ...await original<typeof import('../services/tauriApi')>(),
   isTauri: () => false,
+  getChatHistoryTail: vi.fn(),
+  getChatSearchHistory: vi.fn(),
+  setNotchFocusable: vi.fn(async () => {}),
   jumpToTerminal: vi.fn(async () => {}),
   respondPermission: vi.fn(async () => {}),
   respondPlan: vi.fn(async () => {}),
@@ -26,6 +32,13 @@ function session(id: string, props: Partial<SessionState> = {}): SessionState {
     terminal: 'iTerm2', startedAt: sessionStart, duration: 600,
     tokens: { input: 800, output: 200, cacheRead: 0, cacheCreate: 0 },
     activeTools: [], chatHistory: [], subagents: [], ...props,
+  }
+}
+
+function history(text: string): ChatHistorySlice {
+  return {
+    messages: [{ id: 'm', timestamp: null, role: 'assistant', blocks: [{ type: 'text', text }] }],
+    hasMore: true, firstMessageId: 'm', totalCount: 200, transcriptPath: null,
   }
 }
 
@@ -152,6 +165,128 @@ describe('parallel task board', () => {
     fireEvent.click(button)
     expect(screen.queryByRole('alert')).toBeNull()
     expect(jumpToTerminal).toHaveBeenLastCalledWith('host')
+  })
+
+  it('checks the selected conversation on demand and returns to the unsent answer', async () => {
+    const user = userEvent.setup()
+    const recent = history('Recent reply')
+    recent.messages[0].blocks.push(
+      { type: 'thinking', thinking: 'private' },
+      { type: 'tool_result', tool_use_id: 'tool', is_error: false, content: 'Build passed' },
+    )
+    vi.mocked(getChatHistoryTail).mockResolvedValueOnce(recent)
+    vi.mocked(getChatSearchHistory).mockResolvedValueOnce(history('Early requirement, early test').messages)
+    update(session('other'), session('review', { phase: 'waiting_input', pendingQuestion: {
+      toolUseId: 'q', question: 'Which version?', options: [],
+    } }))
+    useSessionStore.setState({ activeSessionId: 'other' })
+    render(<TaskBoardSection />)
+    await user.click(screen.getByText('review'))
+    const draft = screen.getByRole('textbox')
+    await user.type(draft, 'Use v2')
+    expect(getChatHistoryTail).not.toHaveBeenCalled()
+    fireEvent.keyDown(draft, { key: 'f', ctrlKey: true, isComposing: true })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    fireEvent.keyDown(draft, { key: 'f', metaKey: true })
+    const input = screen.getByRole('searchbox')
+    expect(input).toHaveFocus()
+    expect(await screen.findByText('Build passed')).toBeVisible()
+    expect(screen.queryByText('private')).toBeNull()
+    expect(getChatHistoryTail).toHaveBeenCalledExactlyOnceWith('review', { limit: 50, minConversationMessages: 10 })
+    expect(getChatSearchHistory).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Copy reply as Markdown' }))
+    expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith('Recent reply')
+    await user.type(input, 'early')
+    await screen.findByText('1 / 2')
+    expect(getChatSearchHistory).toHaveBeenCalledExactlyOnceWith('review')
+    await user.keyboard('{Enter}')
+    expect(screen.getByText('2 / 2')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Copy matching passage' }))
+    expect(writeClipboardText).toHaveBeenLastCalledWith('Early requirement, early test')
+    fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }))
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(draft).toHaveFocus()
+    expect(draft).toHaveValue('Use v2')
+    expect(respondQuestion).not.toHaveBeenCalled()
+    expect(setNotchFocusable).not.toHaveBeenCalled()
+    expect(jumpToTerminal).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().activeSessionId).toBe('other')
+    expect(useSessionStore.getState().sessions.review.chatHistory).toHaveLength(0)
+  })
+
+  it('falls back to session messages and retries without interrupting an approval', async () => {
+    const user = userEvent.setup()
+    vi.mocked(getChatHistoryTail).mockRejectedValueOnce(new Error('read failed')).mockResolvedValueOnce(history('Recovered'))
+    vi.mocked(getChatSearchHistory).mockRejectedValueOnce(new Error('read failed'))
+    update(session('lint', { phase: 'waiting_approval', lastUserMessage: 'Check formatting',
+      pendingPermission: { toolUseId: 'l1', toolName: 'Bash', toolInput: 'pnpm lint' } }))
+    render(<TaskBoardSection />)
+    await user.click(screen.getByText('lint'))
+    await user.click(screen.getByText('View conversation'))
+    expect(await screen.findByText('Check formatting')).toBeVisible()
+    await user.type(screen.getByRole('searchbox'), 'format')
+    expect(await screen.findByText('1 / 1')).toBeVisible()
+    expect(screen.getByText(/Full history unavailable/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Clear search' }))
+    expect(screen.getByRole('searchbox')).toHaveFocus()
+    expect(screen.getByRole('searchbox')).toHaveValue('')
+    await user.click(screen.getByText('Retry'))
+    expect(await screen.findByText('Recovered')).toBeVisible()
+    expect(screen.queryByText('Check formatting')).toBeNull()
+    expect(respondPermission).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Allow Once' }))
+    expect(respondPermission).toHaveBeenCalledExactlyOnceWith('lint', true, false, 'l1')
+  })
+
+  it('can refresh an empty transcript and copy an entire folded tool result', async () => {
+    const user = userEvent.setup()
+    const output = 'output '.repeat(160) + 'finished'
+    const transcript = history('Build')
+    transcript.messages[0].blocks.push({ type: 'tool_result', toolUseId: 'call', content: output, isError: false })
+    vi.mocked(getChatHistoryTail).mockResolvedValueOnce({ ...history(''), messages: [] }).mockResolvedValueOnce(transcript)
+    update(session('build'))
+    render(<TaskBoardSection />)
+    await user.click(screen.getByText('build'))
+    await user.click(screen.getByText('View conversation'))
+    expect(await screen.findByText('No conversation history available.')).toBeVisible()
+    await user.click(screen.getByText('Retry'))
+    const result = (await screen.findByText('Tool result')).closest('.task-conversation__message')!
+    expect(result.querySelector('details')).not.toHaveAttribute('open')
+    await user.click(within(screen.getByRole('complementary')).getByRole('button', { name: 'Copy message' }))
+    expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith(output)
+    await user.click(screen.getByText('Hide conversation'))
+    expect(screen.queryByRole('complementary')).toBeNull()
+    expect(getChatSearchHistory).not.toHaveBeenCalled()
+  })
+
+  it('discards late recent and full history reads when the queue advances', async () => {
+    const user = userEvent.setup()
+    let finishTail!: (result: ChatHistorySlice) => void
+    let finishSearch!: (result: ParsedMessage[]) => void
+    vi.mocked(getChatHistoryTail).mockReturnValueOnce(new Promise(resolve => { finishTail = resolve }))
+      .mockResolvedValueOnce(history('Second transcript'))
+    vi.mocked(getChatSearchHistory).mockReturnValueOnce(new Promise(resolve => { finishSearch = resolve }))
+    const pendingQuestion = { question: 'Pick one', toolUseId: 'same', options: ['A', 'B'] }
+    update(session('alpha', { pendingQuestion }), session('beta', { pendingQuestion }))
+    render(<TaskBoardSection />)
+    await user.click(screen.getByText('Review queue (2)'))
+    await user.click(screen.getByText('View conversation'))
+    await user.type(screen.getByRole('searchbox'), 'first')
+    await waitFor(() => expect(getChatSearchHistory).toHaveBeenCalledWith('alpha'))
+    await user.click(screen.getByText('Skip for now'))
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(getChatHistoryTail).toHaveBeenCalledOnce()
+    await user.click(screen.getByText('View conversation'))
+    expect(await screen.findByText('Second transcript')).toBeVisible()
+    expect(getChatHistoryTail).toHaveBeenLastCalledWith('beta', expect.anything())
+    await act(async () => {
+      finishTail(history('First transcript'))
+      finishSearch(history('First result').messages)
+    })
+    expect(screen.getByRole('searchbox')).toHaveValue('')
+    expect(screen.getByText('Second transcript')).toBeVisible()
+    expect(screen.queryByText(/First transcript|First result/)).toBeNull()
+    expect(respondQuestion).not.toHaveBeenCalled()
   })
 
   it('reviews the exact tool input, allows once or denies, and keeps other sessions pending', async () => {
