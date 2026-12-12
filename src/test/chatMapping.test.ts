@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mapParsedMessages } from '../hooks/useTauri'
+import { mapParsedBlocksFlat, mapParsedMessages } from '../hooks/useTauri'
 import type { ParsedMessage } from '../services/tauriApi'
 
 describe('mapParsedMessages', () => {
@@ -86,6 +86,26 @@ describe('mapParsedMessages', () => {
         }],
       },
     ])
+  })
+
+  it('associates native tool results by ID and keeps the existing preview limit', () => {
+    const result: ParsedMessage = {
+      id: 'output', role: 'user', timestamp: null,
+      blocks: [
+        { type: 'tool_result', tool_use_id: 'second', is_error: true, content: 'missing file' },
+        { type: 'tool_result', tool_use_id: 'first', is_error: false, content: 'x'.repeat(1501) },
+      ],
+    }
+    expect(mapParsedMessages([{
+      id: 'tools', role: 'assistant', timestamp: null, blocks: [
+        { type: 'tool_use', id: 'first', name: 'Read', input: {} },
+        { type: 'tool_use', id: 'second', name: 'Read', input: {} },
+      ],
+    }, result])).toMatchObject([{ toolCalls: [
+      { toolUseId: 'first', status: 'success', result: 'x'.repeat(1200) + '...' },
+      { toolUseId: 'second', status: 'error', result: 'missing file' },
+    ] }])
+    expect(mapParsedBlocksFlat(result)).toMatchObject([{ role: 'error', message: 'missing file' }])
   })
 
   it('adds inline diffs for edit and write tool history', () => {

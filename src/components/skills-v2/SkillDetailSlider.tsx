@@ -13,7 +13,7 @@ import { PreviewDialog } from './PreviewDialog'
 import { isMarkdownPath } from './filePreview'
 import { extractSkillDescription as extractFrontmatterDescription, stripSkillFrontmatter as stripFrontmatter } from './frontmatter'
 import { MarkdownContent } from './MarkdownContent'
-import { writeClipboardText } from './clipboard'
+import { writeClipboardText } from '../../utils/clipboard'
 import { SkillPathButton } from './SkillPathButton'
 
 type DetailTab = 'overview' | 'files' | 'agents' | 'source'

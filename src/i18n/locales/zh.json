@@ -1,5 +1,13 @@
 {
   "notch": {
+    "chatCopy": {
+      "message": "复制消息",
+      "reply": "复制回复原文",
+      "code": "复制代码",
+      "match": "复制命中段落",
+      "copied": "已复制",
+      "failed": "复制失败"
+    },
     "chatSearch": {
       "label": "在对话中查找",
       "placeholder": "搜索消息、代码和工具调用",

@@ -1,5 +1,13 @@
 {
   "notch": {
+    "chatCopy": {
+      "message": "Mesajı kopyala",
+      "reply": "Yanıtı Markdown olarak kopyala",
+      "code": "Kodu kopyala",
+      "match": "Eşleşen bölümü kopyala",
+      "copied": "Kopyalandı",
+      "failed": "Kopyalanamadı"
+    },
     "chatSearch": {
       "label": "Konuşmada bul",
       "placeholder": "Mesaj, kod ve araç ara",

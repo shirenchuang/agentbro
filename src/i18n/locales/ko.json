@@ -1,5 +1,13 @@
 {
   "notch": {
+    "chatCopy": {
+      "message": "메시지 복사",
+      "reply": "답변을 마크다운으로 복사",
+      "code": "코드 복사",
+      "match": "일치하는 단락 복사",
+      "copied": "복사됨",
+      "failed": "복사 실패"
+    },
     "chatSearch": {
       "label": "대화에서 찾기",
       "placeholder": "메시지, 코드, 도구 검색",

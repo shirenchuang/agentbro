@@ -14,7 +14,7 @@ import { ProjectPathDialog } from './ProjectPathDialog'
 import { ProjectRemoveDialog } from './ProjectRemoveDialog'
 import { ProjectSkillLockPanel } from './ProjectSkillLockPanel'
 import { SkillPathButton } from './SkillPathButton'
-import { writeClipboardText } from './clipboard'
+import { writeClipboardText } from '../../utils/clipboard'
 
 type ProjectTab = 'overview' | 'skills' | 'mcp' | 'plugins' | 'instructions' | 'config' | 'conversations'
 

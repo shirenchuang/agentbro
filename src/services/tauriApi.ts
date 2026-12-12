@@ -999,9 +999,16 @@ export type ParsedMessageBlock =
   | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, string> }
   | { type: 'tool_result'; toolUseId: string; content: string | null; isError: boolean }
+  | { type: 'tool_result'; tool_use_id: string; content: string | null; is_error: boolean }
   | { type: 'thinking'; thinking: string }
   | { type: 'image'; source: string }
   | { type: 'interrupted' }
+
+export function toolResultInfo(block: Extract<ParsedMessageBlock, { type: 'tool_result' }>) {
+  return 'tool_use_id' in block
+    ? { toolUseId: block.tool_use_id, isError: block.is_error }
+    : { toolUseId: block.toolUseId, isError: block.isError }
+}
 
 /** Parsed message from Rust ConversationParser */
 export interface ParsedMessage {
