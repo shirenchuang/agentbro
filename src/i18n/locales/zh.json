@@ -187,6 +187,20 @@
     "children": "子代理",
     "tools": "运行中的工具",
     "lastTool": "最近使用的工具",
+    "review": {
+      "permission": "查看审批",
+      "question": "回复问题",
+      "plan": "审阅计划"
+    },
+    "noInput": "未提供输入参数",
+    "feedback": "填写需要修改的内容",
+    "approvePlan": "通过计划",
+    "submitting": "正在提交…",
+    "submitted": "已提交 · {{name}}",
+    "waitForSync": "同步完成后才能提交。同步失败时，请关闭详情并刷新看板。",
+    "replaced": "请求已变更，请重新查看。",
+    "resolved": "此请求已结束。",
+    "hostOnly": "请在原窗口中处理这项请求。",
     "sync": {
       "loading": "同步中…",
       "live": "实时更新",

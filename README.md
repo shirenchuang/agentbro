@@ -111,6 +111,15 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
 
 <img src="docs/assets/screenshots/task-board.png" alt="任务看板示例，五种 Agent 的九个会话按状态分列" width="100%" />
 
+**在看板里处理请求**。点「查看审批」核对工具和参数，选择「允许一次」或「拒绝」。点「回复问题」可选择选项、填写自己的回答，或答完多道题一起提交。审阅计划时可以通过计划，也可以写下修改意见并发送反馈。通过计划后仍需按原有权限设置审批后续操作。
+
+提交成功后会返回看板。提交失败时可以在详情中修改并重试。仅限宿主应用处理或缺少请求编号的会话，请用箭头跳回原窗口。
+
+<p>
+  <img src="docs/assets/screenshots/task-board-permission.png" alt="查看工具参数并决定是否允许一次" width="47%" />
+  <img src="docs/assets/screenshots/task-board-question.png" alt="在看板详情中选择选项或填写回答" width="47%" />
+</p>
+
 ### Agent Monitor：看清 Agent 到底在做什么
 
 Agent Monitor 汇总当前和历史会话，可以按项目查看运行阶段、工具时间线、审批、问题、对话与原始 Hook 事件。手动开启 Claude Code 网络监控后，还能在本地 Inspector 中检查 system prompt、messages、tools、response、Token 用量和 KV cache，并按模型与项目汇总统计。网络监控默认关闭。
