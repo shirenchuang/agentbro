@@ -179,6 +179,7 @@ AgentBro 的支持分为两层。运行时 Hook 适配器负责把会话事件�
 
 macOS 和 Windows 的 Agent 管理可以单独识别 DeepSeek Harness 和千问办公（QwenWork CN），并管理 `~/.dsh/skills` 和 `~/.qwenworkcn/skills` 下的目录式 Skills。DeepSeek Harness 也能显示默认 `~/.agents/skills` 中的继承项。
 
+- **Cursor IDE** 可在「灵动岛 → 集成」中安装 Hook。旧版用户若看到「重新安装」，点击后在 Cursor 新开一次对话。AgentBro 在用户级 [`~/.cursor/hooks.json`](https://cursor.com/docs/agent/hooks) 中注册会话开始与结束、任务停止、Shell 和 MCP 执行结果及回复通知，保留已有 Hook。审批仍在 Cursor 中处理。此说明仅适用于 IDE。
 - **DeepSeek Harness**。先打开客户端一次生成桌面配置，再完全退出。在 AgentBro 的灵动岛集成页给 DeepSeek Harness 安装 Hook，然后重新打开客户端。灵动岛会显示任务开始、结束和可转发的审批。审批可允许一次或拒绝，AgentBro 不可用时回到客户端处理。
 - **千问办公**。灵动岛只读观察桌面客户端记录的任务状态，包括排队、运行、结束和等待交互。可以从会话打开千问办公，在客户端处理确认或回答问题。
 - **WorkBuddy / WorkBuddy AI**。在 Agent 管理中按版本安装 Hook，各自使用 `~/.workbuddy` 和 `~/.workbuddy-ai`。灵动岛显示 WorkBuddy AI 的活动和待确认状态，可打开桌面客户端处理确认。
