@@ -188,6 +188,13 @@
     "children": "하위 에이전트",
     "tools": "실행 중인 도구",
     "lastTool": "최근 도구",
+    "startReview": "순서대로 검토 ({{total}}건)",
+    "reviewStep": "{{total}}건 중 {{current}}번째",
+    "previousSent": "이전 요청 제출 완료",
+    "skip": "건너뛰기",
+    "draft": "임시 저장",
+    "clearDraft": "임시 저장 삭제",
+    "queueReplaced": "요청이 변경되었습니다. 새 요청은 보드에서 확인하세요.",
     "review": {
       "permission": "승인 요청 검토",
       "question": "질문에 답변",

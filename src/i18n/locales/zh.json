@@ -187,6 +187,13 @@
     "children": "子代理",
     "tools": "运行中的工具",
     "lastTool": "最近使用的工具",
+    "startReview": "逐项处理（{{total}}）",
+    "reviewStep": "第 {{current}} / {{total}} 项",
+    "previousSent": "上一项已提交",
+    "skip": "跳过此项",
+    "draft": "草稿",
+    "clearDraft": "清空草稿",
+    "queueReplaced": "原请求已变更。请回看板查看新请求。",
     "review": {
       "permission": "查看审批",
       "question": "回复问题",

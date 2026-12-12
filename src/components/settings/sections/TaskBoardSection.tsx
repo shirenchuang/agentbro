@@ -9,7 +9,7 @@ import { getSessionAppLabel, getSessionTerminalLabel, isSessionPastDisplayTimeou
 import { formatDurationShort } from '../../../utils/time'
 import { formatTokens } from '../../../utils/tokens'
 import { PlatformIcon } from '../../platform/PlatformIcon'
-import { boardItem, lanes, type BoardItem } from './taskBoard'
+import { boardItem, lanes, nextReview, reviewTargets, type BoardItem, type BoardSelection, type ReviewQueue } from './taskBoard'
 import { TaskBoardReply } from './TaskBoardReply'
 import './TaskBoardSection.css'
 
@@ -56,13 +56,14 @@ export function TaskBoardSection() {
   const [project, setProject] = useState('')
   const [agent, setAgent] = useState('')
   const [focus, setFocus] = useState(false)
-  const [selected, setSelected] = useState<{ id: string; requestKey?: string } | null>(null)
+  const [selected, setSelected] = useState<BoardSelection | null>(null)
   const [receipt, setReceipt] = useState<{ label: string } | null>(null)
   useEffect(() => {
     if (!receipt) return
     const timer = window.setTimeout(() => setReceipt(null), 3000)
     return () => window.clearTimeout(timer)
   }, [receipt])
+  const startButton = useRef<HTMLButtonElement>(null)
   const selectedCard = useRef<HTMLButtonElement>(null)
   const focusFilter = useRef<HTMLButtonElement>(null)
   const [jumping, setJumping] = useState<string | null>(null)
@@ -82,9 +83,15 @@ export function TaskBoardSection() {
   if (agent && !agents.includes(agent)) setAgent('')
   const matching = items.filter(item => (!project || item.projectId === project) && (!agent || item.agent === agent))
   const visible = focus ? matching.filter(item => item.lane === 'attention') : matching
+  const targets = reviewTargets(visible)
+  const startReview = () => {
+    if (!targets.length) return
+    const { id, requestKey } = targets[0]
+    setSelected({ id, requestKey, queue: { targets, index: 0, submitted: false } })
+  }
   const detail = items.find(item => item.session.id === selected?.id)
   const openDetails = (item: BoardItem) => setSelected({ id: item.session.id, requestKey: item.request?.key })
-  if (selected && !detail) setSelected(null)
+  if (selected && !detail) setSelected(selected.queue ? nextReview(selected.queue, visible, false) : null)
   const filtered = Boolean(project || agent || focus)
 
   const jump = async (id: string) => {
@@ -101,9 +108,22 @@ export function TaskBoardSection() {
   }
 
   const closeDetails = () => {
-    const target = selectedCard.current ?? focusFilter.current
+    const target = (selected?.queue && startButton.current) || selectedCard.current || focusFilter.current
     target?.focus()
     setSelected(null)
+  }
+
+  const finishReview = (submitted: boolean) => {
+    if (selected?.queue) {
+      const live = useSessionStore.getState().sessionList.map(boardItem)
+      const next = nextReview(selected.queue, live, submitted)
+      if (next) {
+        setSelected(next)
+        return
+      }
+    }
+    if (submitted && detail) setReceipt({ label: detail.label })
+    closeDetails()
   }
 
   const reset = () => {
@@ -145,6 +165,12 @@ export function TaskBoardSection() {
               <Icon name="attention" />{t('taskBoard.focus')}
             </button>
             {filtered && <button type="button" className="task-board__reset" onClick={reset}>{t('taskBoard.reset')}</button>}
+            {targets.length > 1 && (
+              <button type="button" className="task-board__start" ref={startButton} onClick={startReview}
+                disabled={sync === 'error' || sync === 'loading'}>
+                {t('taskBoard.startReview', { total: targets.length })}<span aria-hidden="true">→</span>
+              </button>
+            )}
           </div>
           {visible.length > 0 ? (
             <div className={focus ? 'task-board__lanes task-board__lanes--focus' : 'task-board__lanes'}>
@@ -171,8 +197,8 @@ export function TaskBoardSection() {
         </>
       ) : sync !== 'error' && sync !== 'loading' && <p className="task-board__empty">{t('taskBoard.empty')}</p>}
       {detail && selected && (
-        <TaskDetails key={JSON.stringify(selected)} item={detail} onClose={closeDetails} onJump={() => jump(detail.session.id)}
-          requestKey={selected.requestKey} onReview={() => openDetails(detail)} onSent={() => setReceipt({ label: detail.label })}
+        <TaskDetails key={JSON.stringify([selected.id, selected.requestKey])} item={detail} onClose={closeDetails} onJump={() => jump(detail.session.id)}
+          requestKey={selected.requestKey} queue={selected.queue} onReview={() => openDetails(detail)} onFinish={finishReview}
           canReply={sync === 'live' || sync === 'manual'} busy={Boolean(jumping)} failed={jumpError === detail.session.id} />
       )}
       {receipt && createPortal(
@@ -200,12 +226,15 @@ function TaskCard({ item, now, openRef, onOpen, onJump, busy, failed }: TaskCard
   const { t } = useTranslation()
   const { session, agent, label, project, source, status, note, runningChildren, tasks, completed } = item
   const elapsed = Math.floor((now - (timestampToMs(session.startedAt) || now)) / 1000)
+  const hasDraft = useSessionStore(state =>
+    (item.request?.kind === 'question' && state.questionDrafts.has(session.id)) ||
+    (item.request?.kind === 'plan' && state.planDrafts.has(session.id)))
   const action = item.request && t(`taskBoard.review.${item.request.kind}`)
   const jumpLabel = t('taskBoard.jumpTo', { name: label })
   return (
     <article className="task-card" data-state={status}>
       <button type="button" className="task-card__open" ref={openRef} onClick={onOpen}
-        aria-label={[t('taskBoard.details', { name: label, agent }), project, t(`taskBoard.status.${status}`), action].filter(Boolean).join(' · ')}>
+        aria-label={[t('taskBoard.details', { name: label, agent }), project, t(`taskBoard.status.${status}`), hasDraft && t('taskBoard.draft'), action].filter(Boolean).join(' · ')}>
         <span className="task-card__agent">
           <PlatformIcon agentId={session.agentType} displayName={agent} size={22} />
           <strong>{agent}</strong>
@@ -226,7 +255,13 @@ function TaskCard({ item, now, openRef, onOpen, onJump, busy, failed }: TaskCard
           {note && note !== label && <span title={note}>{note}</span>}
           {runningChildren > 0 && <span className="task-card__children" title={t('taskBoard.activeChildren')}><Icon name="branch" />{runningChildren}</span>}
         </span>
-        {action && <span className="task-card__action">{action}<span aria-hidden="true">→</span></span>}
+        {action && (
+          <span className="task-card__action">
+            {action}
+            {hasDraft && <span className="task-card__draft">{t('taskBoard.draft')}</span>}
+            <span aria-hidden="true">→</span>
+          </span>
+        )}
       </button>
       <button type="button" className="task-card__jump" title={jumpLabel} aria-label={jumpLabel} disabled={busy} onClick={onJump}>
         <Icon name="jump" />
@@ -241,12 +276,20 @@ interface TaskDetailsProps extends CardActions {
   canReply: boolean
   onClose: () => void
   onReview: () => void
-  onSent: () => void
+  queue?: ReviewQueue
+  onFinish: (submitted: boolean) => void
 }
 
-function TaskDetails({ item, requestKey, canReply, onClose, onReview, onSent, onJump, busy, failed }: TaskDetailsProps) {
+function TaskDetails({ item, requestKey, canReply, onClose, onReview, queue, onFinish, onJump, busy, failed }: TaskDetailsProps) {
   const { t } = useTranslation()
   const dialog = useRef<HTMLDialogElement>(null)
+  const [lockDecision, setLockDecision] = useState(Boolean(queue?.index))
+  useEffect(() => {
+    if (!lockDecision) return
+    // A double click on the previous action must not decide the next request.
+    const timer = window.setTimeout(() => setLockDecision(false), 500)
+    return () => window.clearTimeout(timer)
+  }, [lockDecision])
   const { session, label, agent, status, tasks, source, activeTools, project } = item
   const host = getSessionAppLabel(session) || getSessionTerminalLabel(session)
   const tokens = session.tokens.input + session.tokens.output + session.tokens.cacheRead + session.tokens.cacheCreate
@@ -262,13 +305,16 @@ function TaskDetails({ item, requestKey, canReply, onClose, onReview, onSent, on
     onClose()
   }
 
-  const submitted = () => {
+  const finish = (submitted: boolean) => {
     if (!dialog.current?.open) return
-    onSent()
-    close()
+    dialog.current.close()
+    onFinish(submitted)
   }
 
   const { request } = item
+  const reply = useSessionStore(state =>
+    request && request.key === requestKey ? state[`${request.kind}Replies`].get(session.id) : undefined)
+  const sending = reply !== undefined && reply.error === undefined
   const needsResponse = status === 'permission' || status === 'question' || status === 'plan'
   return (
     <dialog className="task-details" data-review={Boolean(request)} ref={dialog} aria-labelledby="task-details-title"
@@ -279,18 +325,28 @@ function TaskDetails({ item, requestKey, canReply, onClose, onReview, onSent, on
         <span>{t(`taskBoard.status.${status}`)}</span>
         <button type="button" onClick={close} aria-label={t('settings.close')}><Icon name="close" /></button>
       </header>
+      {queue && (
+        <div className="task-details__queue">
+          <span role="status">
+            {queue.submitted && <strong>{t('taskBoard.previousSent')}</strong>}
+            {t('taskBoard.reviewStep', { current: queue.index + 1, total: queue.targets.length })}
+          </span>
+          <button type="button" disabled={sending} onClick={() => finish(false)}>{t('taskBoard.skip')}</button>
+        </div>
+      )}
       <div className="task-details__body settings-scroll selectable">
         <h3 id="task-details-title">{label}</h3>
         <p>{[project, source, host, session.model, tokens > 0 && `${formatTokens(tokens)} tok`].filter(Boolean).join(' · ')}</p>
         {session.cwd && <code>{session.cwd}</code>}
         <code>{session.id}</code>
         {request && request.key === requestKey && (
-          <TaskBoardReply sessionId={session.id} request={request} disabled={!canReply} onSent={submitted} />
+          <TaskBoardReply sessionId={session.id} request={request} reply={reply} disabled={!canReply}
+            lockDecision={lockDecision} onSent={() => finish(true)} />
         )}
         {request && request.key !== requestKey && (
           <div className="task-details__changed" role="status">
-            {t('taskBoard.replaced')}
-            <button type="button" onClick={onReview}>{t(`taskBoard.review.${request.kind}`)}</button>
+            {t(queue ? 'taskBoard.queueReplaced' : 'taskBoard.replaced')}
+            {!queue && <button type="button" onClick={onReview}>{t(`taskBoard.review.${request.kind}`)}</button>}
           </div>
         )}
         {!request && needsResponse && <p className="task-details__prompt">{t('taskBoard.hostOnly')}</p>}

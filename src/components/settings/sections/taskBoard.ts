@@ -84,3 +84,34 @@ export function boardItem(session: SessionState) {
 }
 
 export type BoardItem = ReturnType<typeof boardItem>
+
+type ReviewTarget = { id: string; requestKey: string; projectId: string; agent: string }
+
+export interface ReviewQueue {
+  targets: ReviewTarget[]
+  index: number
+  submitted: boolean
+}
+
+export interface BoardSelection {
+  id: string
+  requestKey?: string
+  queue?: ReviewQueue
+}
+
+export function reviewTargets(items: BoardItem[]): ReviewTarget[] {
+  return items.flatMap(({ session, request, projectId, agent }) =>
+    request ? [{ id: session.id, requestKey: request.key, projectId, agent }] : [])
+}
+
+export function nextReview(queue: ReviewQueue, items: BoardItem[], submitted: boolean): BoardSelection | null {
+  const live = new Map(items.map(item => [item.session.id, item]))
+  for (let index = queue.index + 1; index < queue.targets.length; index++) {
+    const { id, requestKey, projectId, agent } = queue.targets[index]
+    const item = live.get(id)
+    if (item?.request?.key === requestKey && item.projectId === projectId && item.agent === agent) {
+      return { id, requestKey, queue: { targets: queue.targets, index, submitted } }
+    }
+  }
+  return null
+}

@@ -187,6 +187,13 @@
     "children": "Alt ajanlar",
     "tools": "Çalışan araçlar",
     "lastTool": "Son araç",
+    "startReview": "Sırayla incele ({{total}})",
+    "reviewStep": "İstek {{current}} / {{total}}",
+    "previousSent": "Önceki yanıt gönderildi",
+    "skip": "Şimdilik atla",
+    "draft": "Taslak",
+    "clearDraft": "Taslağı temizle",
+    "queueReplaced": "İstek değişti. Yeni isteği panoda inceleyin.",
     "review": {
       "permission": "İsteği incele",
       "question": "Soruyu yanıtla",
