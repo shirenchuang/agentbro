@@ -1,24 +1,31 @@
 <div align="center">
-  <img src="public/agentbro-logo.png" alt="AgentBro Logo" width="148" />
+  <h1><img src="public/agentbro-logo.png" alt="" width="48" align="absmiddle" /> AgentBro</h1>
 
-  <h1>AgentBro</h1>
-
-  <p><strong>Your desktop control center for AI coding agents</strong></p>
+  <p><strong>Claude Code needs approval while Codex keeps working. Review the command and allow or deny it without switching terminals.</strong></p>
 
   <p>
-    Spend less time watching terminals and switching windows.<br />
-    Handle agent sessions, approvals, and questions from a floating workspace, then manage hooks, skills, MCP servers, plugins, API providers, and remote hosts in the same app.
+    A desktop Dynamic Island for AI coding agents on macOS and Windows.
+    <a href="README.md"><strong>中文说明 →</strong></a>
   </p>
 
   <p>
+    <a href="https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_universal.dmg"><strong>macOS (DMG)</strong></a>
+    ·
+    <a href="https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64-setup.exe"><strong>Windows x64 (EXE)</strong></a>
+    ·
+    <a href="https://github.com/shirenchuang/agentbro/releases">All releases</a>
+    ·
     <a href="https://www.agentbro.net">Website</a>
     ·
-    <a href="https://github.com/shirenchuang/agentbro/releases">Download</a>
-    ·
     <a href="docs/privacy-policy.md">Privacy</a>
-    ·
-    <a href="README.md">中文</a>
   </p>
+
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/agentbro-approval-en.png" />
+    <img src="docs/assets/agentbro-approval-en.gif" alt="In two sample sessions, Claude Code requests permission to run pnpm test checkout while Codex edits docs. After Allow Once, both tasks run." width="100%" />
+  </picture>
+  <br />
+  <sub>8-second demo · Sample sessions, no commands executed · <a href="docs/assets/agentbro-approval-en.png">View still</a></sub>
 
   <p>
     <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-111820" />
@@ -26,13 +33,7 @@
     <img alt="Release" src="https://img.shields.io/github/v/release/shirenchuang/agentbro?color=0c6b63" />
     <img alt="Built with Tauri" src="https://img.shields.io/badge/Tauri-React%20%2B%20Rust-0c6b63" />
   </p>
-
-  <p>
-    <strong>Available for macOS and Windows, with integrations for Claude Code, Codex, Gemini CLI, Cursor, Copilot, Kimi, OpenCode, ZCode, and more.</strong>
-  </p>
 </div>
-
-<img src="docs/assets/screenshots/island-expanded.png" alt="AgentBro expanded Dynamic Island" width="100%" />
 
 ## Download and get started
 
@@ -41,7 +42,15 @@
 | macOS | `brew tap shirenchuang/tap && brew install --cask agentbro` | [Universal DMG](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_universal.dmg) · [China mirror](https://agentbro.oss-cn-hangzhou.aliyuncs.com/AgentBro_latest_universal.dmg) |
 | Windows x64 | [Download the EXE installer](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64-setup.exe) | [MSI](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64.msi) |
 
-After installing, open **Island -> Integration**, run **Hook Doctor**, and install the hook for the agent you use. The Windows build is an early MVP: the floating workspace, hook transport, path detection, and Agent Management work, but unsigned installers may trigger a SmartScreen warning.
+### Try your first session
+
+1. Make sure Claude Code or Codex CLI works in your terminal. In AgentBro, open **Island → Integration** and install the hook for that CLI.
+2. Leave AgentBro running and **start a new CLI session** in a project with a README. Ask it to “Read the README and describe this project in one sentence without changing files.”
+3. Hover over the island to see the project and task status. The approval buttons in the demo only appear when the agent requests permission.
+
+No session? Open **Island → Integration → Hook Doctor**, select **Run diagnostics**, and check the hook and local service results.
+
+Windows x64 is an early preview. Unsigned installers may trigger a SmartScreen warning.
 
 ## What does AgentBro solve?
 
@@ -49,13 +58,13 @@ AI coding agents can work for long stretches, but people still end up watching t
 
 | When you are... | AgentBro can... |
 | --- | --- |
-| Running several agent sessions | Collect status, tool calls, subagents, token usage, and completion notices in the island. |
+| Running several agent sessions | Show status, tool calls, subagents, token usage, and completion notices in the [expanded island](docs/assets/screenshots/island-expanded.png). |
 | Waiting on an approval or question | Approve a permission, answer a question, confirm a plan, or send a quick reply without finding the original terminal. |
 | Maintaining several agent environments | Scan versions, paths, and hooks, then manage skills, MCP servers, plugins, and config files together. |
 | Switching models or API providers | Manage, test, and switch provider configs for Claude, Codex, Gemini, OpenCode, and Hermes. |
 | Running agents on a server | Bring remote sessions and hook events back over SSH and diagnose the connection in the same app. |
 
-Agent session events and local configuration do not need a cloud relay. The hook server uses a per-user local Unix socket on macOS and a local TCP endpoint on Windows. Update checks, marketplace downloads, SSH, and webhooks contact their respective services only when you use those features.
+AgentBro processes hook events locally over a per-user Unix socket on macOS or a local TCP endpoint on Windows. Anonymous usage stats are on by default for new configurations. You can turn them off in Settings. They exclude prompts, code and terminal output. [See what is collected](docs/privacy-policy.md).
 
 ## Demo videos
 
@@ -267,14 +276,9 @@ pnpm tauri:build:windows                           # Build Windows NSIS / MSI in
 
 ## Use with an agent
 
-1. Open AgentBro settings.
-2. If you only want the island integration, go to **Island -> Integration** and run **Hook Doctor**.
-3. Click **Install All Hooks**, or install the hook for the agent you use.
-4. If you want unified agent, skills, MCP, and plugin management, open **Agent Management**, then choose the **Agent Management** page.
-5. Select an agent to install or update it, then use the **Hooks**, **Skills**, **MCP**, or **Plugins** pages as needed.
-6. Restart the corresponding CLI session, then start Claude Code, Codex, Gemini CLI, or another supported agent.
+To see sessions in the island, follow [Try your first session](#try-your-first-session). To connect several CLIs at once, choose **Install All** under **Island → Integration**.
 
-AgentBro will then show session state, tool activity, approvals, questions, plans, and completions in the island.
+To manage several agents, open **Agent Management**, select an agent to install or update, then configure **Hooks**, **Skills**, **MCP**, or **Plugins** as needed. Start a new CLI session after changing hooks.
 
 ## Contributing
 
