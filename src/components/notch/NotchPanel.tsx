@@ -85,7 +85,7 @@ function scaleTransitionDuration<T extends { duration?: number }>(transition: T,
 }
 
 function sessionSearchFocused() {
-  return document.activeElement?.matches('.hover-list__search input') && document.hasFocus()
+  return document.activeElement?.matches('.hover-list__search input, .chat-search input') && document.hasFocus()
 }
 
 function isDragIgnoredTarget(target: EventTarget | null): boolean {

@@ -1017,6 +1017,11 @@ export async function getChatHistory(sessionId: string): Promise<ParsedMessage[]
   return invoke<ParsedMessage[]>('get_chat_history', { sessionId })
 }
 
+export async function getChatSearchHistory(sessionId: string): Promise<ParsedMessage[]> {
+  if (!isTauri()) return []
+  return invoke<ParsedMessage[]>('get_chat_search_history', { sessionId })
+}
+
 /** Paginated slice of a session's chat history. Matches Rust ChatHistorySlice. */
 export interface ChatHistorySlice {
   messages: ParsedMessage[]

@@ -1,5 +1,22 @@
 {
   "notch": {
+    "chatSearch": {
+      "label": "대화에서 찾기",
+      "placeholder": "메시지, 코드, 도구 검색",
+      "previous": "이전 결과",
+      "next": "다음 결과",
+      "earlier": "이전 메시지 보기",
+      "later": "이후 메시지 보기",
+      "close": "검색 닫기",
+      "loading": "대화 기록을 불러오는 중…",
+      "noMatches": "검색 결과가 없습니다. 다른 검색어를 입력하세요.",
+      "partial": "전체 기록을 불러오지 못해 불러온 메시지만 검색합니다.",
+      "retry": "다시 시도",
+      "user": "나",
+      "tool": "도구 호출",
+      "result": "도구 결과",
+      "error": "오류"
+    },
     "sessionSearch": {
       "label": "세션 검색",
       "placeholder": "프로젝트, 에이전트 또는 세션",

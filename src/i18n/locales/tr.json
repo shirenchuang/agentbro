@@ -1,5 +1,22 @@
 {
   "notch": {
+    "chatSearch": {
+      "label": "Konuşmada bul",
+      "placeholder": "Mesaj, kod ve araç ara",
+      "previous": "Önceki eşleşme",
+      "next": "Sonraki eşleşme",
+      "earlier": "Önceki mesajları göster",
+      "later": "Sonraki mesajları göster",
+      "close": "Aramayı kapat",
+      "loading": "Konuşma okunuyor…",
+      "noMatches": "Eşleşme yok. Başka bir sözcük deneyin.",
+      "partial": "Tüm geçmişe erişilemedi. Yalnızca yüklü mesajlar aranıyor.",
+      "retry": "Yeniden dene",
+      "user": "Siz",
+      "tool": "Araç çağrısı",
+      "result": "Araç sonucu",
+      "error": "Hata"
+    },
     "sessionSearch": {
       "label": "Oturumları ara",
       "placeholder": "Proje, aracı veya oturum",

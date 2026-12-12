@@ -1,5 +1,22 @@
 {
   "notch": {
+    "chatSearch": {
+      "label": "在对话中查找",
+      "placeholder": "搜索消息、代码和工具调用",
+      "previous": "上一处",
+      "next": "下一处",
+      "earlier": "查看更早的消息",
+      "later": "查看后续消息",
+      "close": "关闭查找",
+      "loading": "正在读取对话记录…",
+      "noMatches": "没有匹配内容，换个关键词试试",
+      "partial": "未能读取完整记录，仅搜索已加载的消息",
+      "retry": "重试",
+      "user": "你",
+      "tool": "工具调用",
+      "result": "工具结果",
+      "error": "错误"
+    },
     "sessionSearch": {
       "label": "搜索会话",
       "placeholder": "搜索项目、Agent 或会话",
