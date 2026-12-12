@@ -5,6 +5,7 @@ import { requestNotchFocus } from '../../services/islandCommands'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import type { ChatMessage } from '../../types/agent'
 import { displayedRows, findMatches, transcriptRows, type SearchRow } from './chatSearchRows'
+import { ChatCopyButton } from './ChatCopyButton'
 import './ChatSearch.css'
 
 interface ChatSearchProps {
@@ -97,6 +98,14 @@ export function ChatSearch({
             {loading ? '…' : query && `${position + 1} / ${matches.length}`}
           </span>
         </div>
+        {current && (
+          <ChatCopyButton
+            key={current.row}
+            kind="match"
+            text={rows[current.row].text}
+            onActivate={() => inputRef.current?.focus({ preventScroll: true })}
+          />
+        )}
         {([-1, 1] as const).map(direction => {
           const label = t(direction < 0 ? 'notch.chatSearch.previous' : 'notch.chatSearch.next')
           return (

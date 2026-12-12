@@ -3,7 +3,7 @@
  */
 import { useEffect } from 'react'
 import i18n from 'i18next'
-import { isTauri, getSessionSnapshot, getUsageRateLimits, getUsageSnapshots, getConfig, listThemes, setSoundEventRule, getActiveThemeBundle, setLanguage, getAppStateFlags } from '../services/tauriApi'
+import { isTauri, getSessionSnapshot, getUsageRateLimits, getUsageSnapshots, getConfig, listThemes, setSoundEventRule, getActiveThemeBundle, setLanguage, getAppStateFlags, toolResultInfo } from '../services/tauriApi'
 import { usePetStore } from '../stores/petStore'
 import { useMarketStore } from '../stores/marketStore'
 import type { BackendSession, BackendSessionSnapshot, BackendConfig, BackendConfigSnapshot, ChatHistorySlice, ParsedMessage, ParsedMessageBlock } from '../services/tauriApi'
@@ -681,10 +681,10 @@ export function mapParsedMessages(parsed: ParsedMessage[]): ChatMessage[] {
     Object.entries(input).map(([k, v]) => `${k}: ${v}`).join('\n')
 
   const applyToolResult = (block: Extract<ParsedMessageBlock, { type: 'tool_result' }>) => {
-    const assistant = lastAssistant()
-    const tool = assistant?.toolCalls?.find((candidate) => candidate.toolUseId === block.toolUseId)
+    const { toolUseId, isError } = toolResultInfo(block)
+    const tool = lastAssistant()?.toolCalls?.find((candidate) => candidate.toolUseId === toolUseId)
     if (!tool) return
-    tool.status = block.isError ? 'error' : 'success'
+    tool.status = isError ? 'error' : 'success'
     if (block.content) {
       tool.result = block.content.length > 1200 ? `${block.content.slice(0, 1200)}...` : block.content
     }
@@ -842,11 +842,10 @@ export function mapParsedBlocksFlat(msg: ParsedMessage): ChatMessage[] {
       }
 
       case 'tool_result': {
-        const tr = block as Extract<ParsedMessageBlock, { type: 'tool_result' }>
-        if (tr.isError && tr.content) {
+        if (toolResultInfo(block).isError && block.content) {
           messages.push({
             role: 'error',
-            message: tr.content,
+            message: block.content,
             timestamp: ts,
           })
         }

@@ -101,7 +101,7 @@
   outline-offset: 1px;
 }
 
-.chat-search button svg {
+.chat-search__bar > button:not(.chat-copy) svg {
   stroke: currentColor;
   stroke-width: 1.75;
   stroke-linecap: round;

@@ -1,4 +1,4 @@
-import type { ParsedMessage } from '../../services/tauriApi'
+import { toolResultInfo, type ParsedMessage } from '../../services/tauriApi'
 import type { ChatMessage, ChatToolCall } from '../../types/agent'
 
 export interface SearchRow {
@@ -18,8 +18,8 @@ export function transcriptRows(messages: ParsedMessage[]): SearchRow[] {
         const args = Object.entries(block.input).map(([key, value]) => `${key}: ${value}`)
         rows.push({ role: 'tool', text: [block.name, ...args].join('\n'), timestamp })
       } else if (block.type === 'tool_result' && block.content) {
-        const failed = block.isError || ('is_error' in block && block.is_error === true)
-        rows.push({ role: failed ? 'error' : 'result', text: block.content, timestamp })
+        const { isError } = toolResultInfo(block)
+        rows.push({ role: isError ? 'error' : 'result', text: block.content, timestamp })
       }
     }
   }

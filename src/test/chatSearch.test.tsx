@@ -5,7 +5,10 @@ import { displayedRows, findMatches, transcriptRows } from '../components/notch/
 import { useSessionStore } from '../stores/sessionStore'
 import type { SessionState } from '../types/agent'
 import { getChatSearchHistory, getSubagentChatHistory, type ParsedMessage } from '../services/tauriApi'
+import { writeClipboardText } from '../utils/clipboard'
 import i18n from '../i18n'
+
+vi.mock('../utils/clipboard', () => ({ writeClipboardText: vi.fn(async () => {}) }))
 
 vi.mock('../services/tauriApi', async (importOriginal) => ({
   ...await importOriginal<typeof import('../services/tauriApi')>(),
@@ -111,6 +114,32 @@ describe('find in conversation', () => {
     expect(screen.queryByRole('searchbox')).toBeNull()
     expect(screen.getByRole('button', { name: 'Find in conversation' })).toHaveFocus()
     expect(useSessionStore.getState().sessions.checkout.chatHistory).toHaveLength(1)
+  })
+
+  it('copies the complete matching passage without markup or neighboring rows and keeps keyboard navigation', async () => {
+    const output = 'x'.repeat(1700) + '\nETIMEDOUT'
+    vi.mocked(getChatSearchHistory).mockResolvedValueOnce([
+      message('before'),
+      { ...message(''), role: 'user', blocks: [{ type: 'tool_result', tool_use_id: 'test', is_error: true, content: output }] },
+      message('fix ETIMEDOUT'), message('after'),
+    ])
+    render(<ChatView onBack={vi.fn()} />)
+    const input = openSearch()
+    fireEvent.change(input, { target: { value: 'etimedout' } })
+    const copy = await screen.findByRole('button', { name: 'Copy matching passage' })
+    expect(screen.getByText('Error')).toBeVisible()
+    expect(writeClipboardText).not.toHaveBeenCalled()
+    copy.focus()
+    fireEvent.click(copy)
+    expect(input).toHaveFocus()
+    expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith(output)
+    expect(await screen.findByTitle('Copied')).toBe(copy)
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(screen.queryByTitle('Copied')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy matching passage' }))
+    await waitFor(() => expect(writeClipboardText).toHaveBeenLastCalledWith('fix ETIMEDOUT'))
+    fireEvent.change(input, { target: { value: 'missing' } })
+    expect(screen.queryByRole('button', { name: 'Copy matching passage' })).toBeNull()
   })
 
   it('shows loaded results and retries when history is unavailable', async () => {

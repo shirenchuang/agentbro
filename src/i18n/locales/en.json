@@ -1,5 +1,13 @@
 {
   "notch": {
+    "chatCopy": {
+      "message": "Copy message",
+      "reply": "Copy reply as Markdown",
+      "code": "Copy code",
+      "match": "Copy matching passage",
+      "copied": "Copied",
+      "failed": "Copy failed"
+    },
     "chatSearch": {
       "label": "Find in conversation",
       "placeholder": "Search messages, code and tools",
