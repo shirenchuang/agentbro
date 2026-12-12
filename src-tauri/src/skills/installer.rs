@@ -148,13 +148,18 @@ pub fn install_skill_named(
 }
 
 pub fn preview_github_skills(source: &str) -> Result<Vec<GitHubSkillPreview>, String> {
-    preview_github_skills_with_token(source, None)
+    preview_github_skills_with_token(source, None).map(|preview| preview.skills)
+}
+
+pub(crate) struct GitHubRepoPreview {
+    pub(crate) revision: String,
+    pub(crate) skills: Vec<GitHubSkillPreview>,
 }
 
 pub(crate) fn preview_github_skills_with_token(
     source: &str,
     github_token: Option<&str>,
-) -> Result<Vec<GitHubSkillPreview>, String> {
+) -> Result<GitHubRepoPreview, String> {
     let started_at = Instant::now();
     let normalized = if source.starts_with("github:")
         || source.starts_with("https://github.com/")
@@ -166,39 +171,44 @@ pub(crate) fn preview_github_skills_with_token(
     };
 
     match preview_github_skills_via_api(&normalized, github_token) {
-        Ok(Some(previews)) => {
+        Ok(Some(preview)) => {
             log::info!(
                 "GitHub Skill preview completed via API: skills={}, elapsed_ms={}",
-                previews.len(),
+                preview.skills.len(),
                 started_at.elapsed().as_millis()
             );
-            return Ok(previews);
+            return Ok(preview);
         }
         Ok(None) => {}
         Err(error) => log::warn!("GitHub API preview failed, falling back to clone: {error}"),
     }
 
-    let (src, _temp_root) = resolve_install_source_with_token(&normalized, github_token)?;
-    let result = (|| {
-        let mut previews = Vec::new();
-        collect_skill_previews(&src, &src, &mut previews)?;
-        previews.sort_by(|a, b| a.source_path.cmp(&b.source_path));
-        Ok(previews)
-    })();
-    if let Ok(previews) = &result {
-        log::info!(
-            "GitHub Skill preview completed via clone: skills={}, elapsed_ms={}",
-            previews.len(),
-            started_at.elapsed().as_millis()
-        );
-    }
-    result
+    let (src, temporary) = resolve_install_source_with_token(&normalized, github_token)?;
+    let temporary = temporary.ok_or("GitHub preview requires a Git checkout")?;
+    let preview = preview_github_checkout(&temporary.path().join("repo"), &src)?;
+    log::info!(
+        "GitHub Skill preview completed via clone: skills={}, elapsed_ms={}",
+        preview.skills.len(),
+        started_at.elapsed().as_millis()
+    );
+    Ok(preview)
+}
+
+pub(crate) fn preview_github_checkout(
+    repo_root: &Path,
+    src: &Path,
+) -> Result<GitHubRepoPreview, String> {
+    let revision = read_checkout_commit(repo_root).ok_or("Could not read the preview commit")?;
+    let mut skills = Vec::new();
+    collect_skill_previews(src, src, &mut skills)?;
+    skills.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+    Ok(GitHubRepoPreview { revision, skills })
 }
 
 fn preview_github_skills_via_api(
     source: &str,
     github_token: Option<&str>,
-) -> Result<Option<Vec<GitHubSkillPreview>>, String> {
+) -> Result<Option<GitHubRepoPreview>, String> {
     let parsed = if let Some(spec) = source.strip_prefix("github:") {
         parse_github_spec_ref(spec)?
     } else if source.starts_with("https://github.com/") || source.starts_with("http://github.com/")
@@ -211,15 +221,20 @@ fn preview_github_skills_via_api(
     let Some((owner, repo)) = github_owner_repo(&parsed.repo_url) else {
         return Ok(None);
     };
-    let branch = match parsed.branch {
-        Some(branch) => branch,
-        None => github_default_branch(&owner, &repo, github_token)?,
-    };
-    let tree_url = format!(
-        "https://api.github.com/repos/{owner}/{repo}/git/trees/{}?recursive=1",
-        url_path_encode(&branch)
-    );
+    let api_url = format!("https://api.github.com/repos/{owner}/{repo}");
+    let mut commits_url = format!("{api_url}/commits?per_page=1");
+    if let Some(branch) = parsed.branch {
+        commits_url.push_str("&sha=");
+        commits_url.push_str(&url_path_encode(&branch));
+    }
+    let commits = curl_json(&commits_url, github_token)?;
+    // Use the tree from the same commit even if the branch moves between the two requests.
+    let (revision, tree) = github_preview_ids(&commits)?;
+    let tree_url = format!("{api_url}/git/trees/{tree}?recursive=1");
     let value = curl_json(&tree_url, github_token)?;
+    if value.get("sha").and_then(|sha| sha.as_str()) != Some(tree) {
+        return Ok(None);
+    }
     if value
         .get("truncated")
         .and_then(|value| value.as_bool())
@@ -295,7 +310,10 @@ fn preview_github_skills_via_api(
     }
 
     previews.sort_by(|a, b| a.source_path.cmp(&b.source_path));
-    Ok(Some(previews))
+    Ok(Some(GitHubRepoPreview {
+        revision: revision.to_string(),
+        skills: previews,
+    }))
 }
 
 fn resolve_install_source(source: &str) -> Result<(PathBuf, Option<TempInstallDir>), String> {
@@ -364,7 +382,7 @@ pub(crate) fn read_checkout_commit(repo_dir: &Path) -> Option<String> {
     read_git_object_id(repo_dir, "HEAD^{commit}")
 }
 
-fn is_full_git_object_id(value: &str) -> bool {
+pub(crate) fn is_full_git_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -1036,18 +1054,15 @@ fn github_owner_repo(repo_url: &str) -> Option<(String, String)> {
     Some((owner, repo))
 }
 
-fn github_default_branch(
-    owner: &str,
-    repo: &str,
-    github_token: Option<&str>,
-) -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}");
-    let value = curl_json(&url, github_token)?;
-    value
-        .get("default_branch")
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| format!("GitHub API response missing default branch for {owner}/{repo}"))
+fn github_preview_ids(commits: &serde_json::Value) -> Result<(&str, &str), String> {
+    let object_id = |path: &str| {
+        commits
+            .pointer(path)
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| is_full_git_object_id(id))
+            .ok_or_else(|| format!("Missing or invalid GitHub object ID at {path}"))
+    };
+    Ok((object_id("/0/sha")?, object_id("/0/commit/tree/sha")?))
 }
 
 fn curl_json(url: &str, github_token: Option<&str>) -> Result<serde_json::Value, String> {
@@ -1129,7 +1144,7 @@ fn url_segment_encode(segment: &str) -> String {
     out
 }
 
-fn clone_repo(
+pub(crate) fn clone_repo(
     repo_url: &str,
     branch: Option<&str>,
     subpath: Option<&str>,
@@ -2782,6 +2797,26 @@ mod tests {
             );
         }
         assert!(clone_repo(repository, Some(&"2".repeat(40)), subpath, None).is_err());
+    }
+
+    #[test]
+    fn github_preview_uses_the_commit_and_its_own_tree() {
+        let commit = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let data = serde_json::json!([{
+            "sha": commit,
+            "commit": {"tree": {"sha": tree}}
+        }]);
+        assert_eq!(
+            github_preview_ids(&data).unwrap(),
+            (commit.as_str(), tree.as_str())
+        );
+        assert!(github_preview_ids(&serde_json::json!([])).is_err());
+        assert!(github_preview_ids(&serde_json::json!([{
+            "sha": "main", "commit": {"tree": {"sha": tree}}
+        }]))
+        .is_err());
+        assert!(github_preview_ids(&serde_json::json!([{"sha": commit}])).is_err());
     }
 
     #[test]

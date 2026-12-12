@@ -1079,6 +1079,7 @@ describe('Git install skill preview view modes', () => {
         owner: 'anthropics',
         repo: 'skills',
         branch: 'main',
+        revision: 'a'.repeat(40),
         normalizedUrl: 'https://github.com/anthropics/skills/tree/main',
       },
       skills: [
@@ -1121,7 +1122,7 @@ describe('Git install skill preview view modes', () => {
     expect(container.querySelector('.sm2__git-skill-grid')).toBeNull()
   })
 
-  it('forwards the private repository token only when requesting GitHub data', async () => {
+  it('sends the reviewed commit and private repository token for local GitHub installs', async () => {
     const preview = vi.mocked(skillApiV2.previewGitHubRepoImport)
     const install = vi.spyOn(skillApiV2, 'importGitHubRepoSkills').mockResolvedValue({
       repo: {
@@ -1155,7 +1156,7 @@ describe('Git install skill preview view modes', () => {
         'https://github.com/acme/private-skills',
         expect.any(Array),
         'github-test-token',
-        { environmentId: LOCAL_RUNTIME_ENVIRONMENT_ID, expectedCommit: undefined },
+        { environmentId: LOCAL_RUNTIME_ENVIRONMENT_ID, expectedCommit: 'a'.repeat(40) },
       )
     })
   })
