@@ -3,7 +3,8 @@ import { useEffect, useRef, useCallback, useState, type FocusEvent, type Keyboar
 import { useTranslation } from 'react-i18next'
 import type { SessionState } from '../../types/agent'
 import { getPermissionReply, planKey, questionKey, setFollowUpDraft, useSessionStore } from '../../stores/sessionStore'
-import { restoreNotchWebviewFocus, setNotchFocusable } from '../../services/tauriApi'
+import { restoreNotchWebviewFocus } from '../../services/tauriApi'
+import { requestNotchFocus } from '../../services/islandCommands'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { isWindowsPlatform } from '../../utils/platform'
@@ -111,7 +112,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   const handleComposerFocus = useCallback((event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget)) return
     clearComposerBlur()
-    setNotchFocusable(true).catch(() => {})
+    requestNotchFocus(true)
   }, [clearComposerBlur])
 
   const handleComposerBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
@@ -124,7 +125,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
       const doc = composer.ownerDocument
       const active = doc.activeElement
       if (doc.hasFocus() && active && active !== doc.body && active !== doc.documentElement) return
-      setNotchFocusable(false).catch(() => {})
+      requestNotchFocus(false)
     }, 200)
   }, [clearComposerBlur])
 

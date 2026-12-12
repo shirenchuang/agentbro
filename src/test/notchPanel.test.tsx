@@ -1539,6 +1539,20 @@ describe('NotchPanel island shell', () => {
     await waitFor(() => expect(useSessionStore.getState().panelState).toBe('expanded'))
   })
 
+  it('shows a failed jump without losing the session and clears the alert on retry', async () => {
+    mountIsland()
+    tauriMocks.setNotchFocusable.mockRejectedValueOnce('Window unavailable')
+    tauriMocks.jumpToTerminal.mockRejectedValueOnce('Terminal unavailable')
+    const jump = screen.getByRole('button', { name: 'notch.jumpToTerminal' })
+
+    fireEvent.click(jump)
+    expect(await screen.findByRole('alert')).toHaveTextContent('notch.jumpFailed')
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    fireEvent.click(jump)
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(tauriMocks.jumpToTerminal).toHaveBeenCalledTimes(2)
+  })
+
   it('routes the hover-list jump arrow to the terminal command without opening detail', async () => {
     mountIsland()
 

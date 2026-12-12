@@ -11,7 +11,7 @@ import { MascotRouter } from './mascots'
 import { useConfigStore } from '../../stores/configStore'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planKey, planReplyError, questionKey, questionReplyError, useSessionStore } from '../../stores/sessionStore'
 import { isDarkColorTheme, useThemeStore } from '../../stores/themeStore'
-import { setNotchFocusable } from '../../services/tauriApi'
+import { requestNotchFocus } from '../../services/islandCommands'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { formatDurationShort } from '../../utils/time'
@@ -756,7 +756,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
   }, [anyInputActive, onDraftStateChange])
   useEffect(() => () => onDraftStateChange?.(false), [onDraftStateChange])
   useEffect(() => {
-    if (anyInputActive) return () => { void setNotchFocusable(false) }
+    if (anyInputActive) return () => { void requestNotchFocus(false) }
   }, [anyInputActive])
 
   if (!q) return null
@@ -902,7 +902,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
                       type="button"
                       className="hover-list__inline-chip hover-list__inline-chip--other"
                       {...islandActionProps(() => {
-                        setNotchFocusable(true)
+                        requestNotchFocus(true)
                         setNestedInputStates((prev) => ({ ...prev, [qi]: true }))
                       })}
                     >
@@ -1011,7 +1011,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
                   } else if (e.key === 'Escape') {
                     setShowCustomInput(false)
                     setCustomText('')
-                    setNotchFocusable(false)
+                    requestNotchFocus(false)
                   }
                 }}
               />
@@ -1021,7 +1021,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
               type="button"
               className="hover-list__inline-question-opt hover-list__inline-question-opt--other"
               {...islandActionProps(() => {
-                setNotchFocusable(true)
+                requestNotchFocus(true)
                 setShowCustomInput(true)
               })}
             >

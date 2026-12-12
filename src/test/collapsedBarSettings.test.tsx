@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CollapsedBar } from '../components/notch/CollapsedBar'
+import { useConfigStore } from '../stores/configStore'
 import type { SessionState } from '../types/agent'
 
 const tauriMocks = vi.hoisted(() => ({
@@ -69,6 +70,20 @@ describe('collapsed bar settings button', () => {
 
     expect(onCollapse).toHaveBeenCalledOnce()
     await waitFor(() => expect(tauriMocks.openSettingsWindow).toHaveBeenCalledTimes(1))
+  })
+
+  it('reflects mute state and restores it if the native sound toggle fails', async () => {
+    useConfigStore.setState({ soundEnabled: false })
+    tauriMocks.setSoundEnabled.mockRejectedValueOnce('Read-only configuration')
+    render(<CollapsedBar sessions={[]} panelState="expanded" onCollapse={vi.fn()} />)
+    const toggle = screen.getByRole('button', { name: 'settings.enableSounds' })
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-pressed', 'false'))
+    expect(tauriMocks.setSoundEnabled).toHaveBeenCalledWith(true)
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-pressed', 'true'))
   })
 
   it('keeps the last tool briefly and cancels the linger timer on unmount', () => {

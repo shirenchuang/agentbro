@@ -2898,24 +2898,24 @@ async fn preview_sound(
 #[tauri::command]
 async fn set_sound_volume(state: tauri::State<'_, AppState>, volume: f32) -> Result<(), String> {
     let normalized = if volume > 1.0 { volume / 100.0 } else { volume }.clamp(0.0, 1.0);
-    if let Some(ref engine) = state.sound_engine {
-        engine.set_volume(normalized);
-    }
     let mut config = state.config_store.get();
     config.sound_volume = normalized;
     config.volume = (normalized * 100.0).round() as u8;
     state.config_store.update(config)?;
+    if let Some(ref engine) = state.sound_engine {
+        engine.set_volume(normalized);
+    }
     Ok(())
 }
 
 #[tauri::command]
 async fn set_sound_enabled(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    if let Some(ref engine) = state.sound_engine {
-        engine.set_enabled(enabled);
-    }
     let mut config = state.config_store.get();
     config.sound_enabled = enabled;
     state.config_store.update(config)?;
+    if let Some(ref engine) = state.sound_engine {
+        engine.set_enabled(enabled);
+    }
     Ok(())
 }
 
@@ -2923,9 +2923,6 @@ async fn set_sound_enabled(state: tauri::State<'_, AppState>, enabled: bool) -> 
 async fn set_sound_pack(state: tauri::State<'_, AppState>, pack: String) -> Result<(), String> {
     let sound_pack =
         SoundPack::from_id(&pack).ok_or_else(|| format!("Unknown sound pack: {pack}"))?;
-    if let Some(ref engine) = state.sound_engine {
-        engine.set_sound_pack(sound_pack);
-    }
     let mut config = state.config_store.get();
     config.sound_pack = if pack == "custom" {
         "custom".to_string()
@@ -2933,6 +2930,9 @@ async fn set_sound_pack(state: tauri::State<'_, AppState>, pack: String) -> Resu
         sound_pack.to_string()
     };
     state.config_store.update(config)?;
+    if let Some(ref engine) = state.sound_engine {
+        engine.set_sound_pack(sound_pack);
+    }
     Ok(())
 }
 
@@ -2941,12 +2941,12 @@ async fn set_probe_session_filter(
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    if let Some(ref engine) = state.sound_engine {
-        engine.set_probe_filter(enabled);
-    }
     let mut config = state.config_store.get();
     config.probe_session_filter = enabled;
     state.config_store.update(config)?;
+    if let Some(ref engine) = state.sound_engine {
+        engine.set_probe_filter(enabled);
+    }
     Ok(())
 }
 
@@ -2957,14 +2957,14 @@ async fn set_sound_quiet_hours(
     start: String,
     end: String,
 ) -> Result<(), String> {
-    if let Some(ref engine) = state.sound_engine {
-        engine.set_quiet_hours(enabled, start.clone(), end.clone());
-    }
     let mut config = state.config_store.get();
     config.quiet_hours_enabled = enabled;
-    config.quiet_hours_start = start;
-    config.quiet_hours_end = end;
+    config.quiet_hours_start = start.clone();
+    config.quiet_hours_end = end.clone();
     state.config_store.update(config)?;
+    if let Some(ref engine) = state.sound_engine {
+        engine.set_quiet_hours(enabled, start, end);
+    }
     Ok(())
 }
 
