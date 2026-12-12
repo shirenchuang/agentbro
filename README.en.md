@@ -119,6 +119,8 @@ Cards marked **Draft** keep your choices, text and plan feedback while you switc
 
 <img src="docs/assets/screenshots/task-board-queue.png" alt="Filtered task board showing the review queue and a card with an unsent draft" width="100%" />
 
+**Check the conversation before deciding.** In task details, select **View conversation** or press `⌘ F` / `Ctrl F` to read recent messages and tool output alongside the request. Type to search the full session, use `Enter` / `Shift + Enter` to move between matches, and copy any matching passage. Press `Esc` to return to your draft without losing your place in the queue.
+
 Opening a single card still returns you to the board after submission. If sending fails, edit your answer and retry in the same dialog. Use the arrow to return to the original window for host-only requests or requests without an ID.
 
 <p>

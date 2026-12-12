@@ -1,26 +1,25 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
-import { getChatSearchHistory, type ParsedMessage } from '../../services/tauriApi'
-import { requestNotchFocus } from '../../services/islandCommands'
+import { getChatSearchHistory } from '../../services/tauriApi'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
-import type { ChatMessage } from '../../types/agent'
-import { displayedRows, findMatches, transcriptRows, type SearchRow } from './chatSearchRows'
+import { findMatches, transcriptRows, type SearchRow } from './chatSearchRows'
 import { ChatCopyButton } from './ChatCopyButton'
 import './ChatSearch.css'
 
 interface ChatSearchProps {
   inputRef: RefObject<HTMLInputElement | null>
-  messages: ChatMessage[]
-  subagentMessages?: ParsedMessage[]
+  rows: SearchRow[]
+  beforeFocus?: () => void
+  children?: ReactNode
   fontSize: string
   historyCount?: number
   historySessionId?: string
   agentName: string
-  onClose: () => void
+  onClose?: () => void
 }
 
 export function ChatSearch({
-  inputRef, messages, subagentMessages, fontSize, historyCount, historySessionId, agentName, onClose,
+  inputRef, rows: loadedRows, beforeFocus, children, fontSize, historyCount, historySessionId, agentName, onClose,
 }: ChatSearchProps) {
   const { t } = useTranslation()
   const [value, setValue] = useState('')
@@ -33,9 +32,9 @@ export function ChatSearch({
   const partial = readHistory && history?.length === 0
 
   useLayoutEffect(() => {
-    void requestNotchFocus(true)
+    beforeFocus?.()
     inputRef.current?.focus({ preventScroll: true })
-  }, [inputRef])
+  }, [beforeFocus, inputRef])
 
   useEffect(() => {
     if (!readHistory || !historySessionId) return
@@ -55,14 +54,20 @@ export function ChatSearch({
     }
   }, [historySessionId, historyCount, readHistory, retry])
 
-  const rows = useMemo(() => {
-    if (subagentMessages) return transcriptRows(subagentMessages)
-    if (readHistory && history?.length) return history
-    return displayedRows(messages)
-  }, [history, messages, readHistory, subagentMessages])
+  const rows = readHistory && history?.length ? history : loadedRows
   const matches = useMemo(() => findMatches(rows, loading ? '' : query), [rows, query, loading])
   const position = Math.min(index, matches.length - 1)
   const current = matches.at(position)
+  const updateQuery = (next: string) => {
+    setValue(next)
+    setIndex(0)
+    if (!next.trim()) setHistory(null)
+  }
+  const closeLabel = onClose ? t('notch.chatSearch.close') : t('notch.sessionSearch.clear')
+  const clearQuery = () => {
+    updateQuery('')
+    inputRef.current?.focus({ preventScroll: true })
+  }
   const navigate = (delta: number) => {
     if (matches.length) setIndex((position + delta + matches.length) % matches.length)
     inputRef.current?.focus({ preventScroll: true })
@@ -88,11 +93,7 @@ export function ChatSearch({
             aria-label={t('notch.chatSearch.label')}
             placeholder={t('notch.chatSearch.placeholder')}
             value={value}
-            onChange={event => {
-              setValue(event.target.value)
-              setIndex(0)
-              if (!event.target.value.trim()) setHistory(null)
-            }}
+            onChange={event => updateQuery(event.target.value)}
           />
           <span className="chat-search__count" role="status">
             {loading ? '…' : query && `${position + 1} / ${matches.length}`}
@@ -118,11 +119,14 @@ export function ChatSearch({
             </button>
           )
         })}
-        <button type="button" onClick={onClose} title={`${t('notch.chatSearch.close')} (Esc)`} aria-label={t('notch.chatSearch.close')}>
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden>
-            <path d="M4 4L12 12M4 12L12 4" />
-          </svg>
-        </button>
+        {(onClose || value) && (
+          <button type="button" title={onClose ? `${closeLabel} (Esc)` : closeLabel} aria-label={closeLabel}
+            onClick={onClose ?? clearQuery}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden>
+              <path d="M4 4L12 12M4 12L12 4" />
+            </svg>
+          </button>
+        )}
       </div>
       {partial && (
         <div className="chat-search__notice" role="status">
@@ -134,6 +138,7 @@ export function ChatSearch({
           }}>{t('notch.chatSearch.retry')}</button>
         </div>
       )}
+      {!query && children}
       {query && (current ? (
         <SearchContext key={current.row} rows={rows} current={current} agentName={agentName} fontSize={fontSize} />
       ) : (

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Ref } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useSessionEvents, type SessionSyncStatus } from '../../../hooks/useTauri'
@@ -6,10 +6,12 @@ import { isTauri, jumpToTerminal } from '../../../services/tauriApi'
 import { useConfigStore } from '../../../stores/configStore'
 import { selectSessionList, useSessionStore } from '../../../stores/sessionStore'
 import { getSessionAppLabel, getSessionTerminalLabel, isSessionPastDisplayTimeout, timestampToMs } from '../../../utils/sessionDisplay'
+import { isComposingKey } from '../../../utils/keyboardShortcuts'
 import { formatDurationShort } from '../../../utils/time'
 import { formatTokens } from '../../../utils/tokens'
 import { PlatformIcon } from '../../platform/PlatformIcon'
 import { boardItem, lanes, nextReview, reviewTargets, type BoardItem, type BoardSelection, type ReviewQueue } from './taskBoard'
+import { TaskBoardConversation } from './TaskBoardConversation'
 import { TaskBoardReply } from './TaskBoardReply'
 import './TaskBoardSection.css'
 
@@ -22,6 +24,7 @@ const paths = {
   refresh: 'M17 4v5h-5M16.7 9a7 7 0 1 0-.7 4',
   folder: 'M2 6V4h6l2 2h8v10H2V6Z',
   branch: 'M4 3v10q0 3 3 3h5M4 6h8m4 0a2 2 0 1 1-4 0 2 2 0 0 1 4 0m0 10a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
+  conversation: 'M4 3h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-5 3v-3a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2Zm2 4h8m-8 4h5',
   close: 'm5 5 10 10M5 15 15 5',
 }
 
@@ -283,6 +286,26 @@ interface TaskDetailsProps extends CardActions {
 function TaskDetails({ item, requestKey, canReply, onClose, onReview, queue, onFinish, onJump, busy, failed }: TaskDetailsProps) {
   const { t } = useTranslation()
   const dialog = useRef<HTMLDialogElement>(null)
+  const [conversation, setConversation] = useState(false)
+  const searchInput = useRef<HTMLInputElement>(null)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+  const openConversation = () => {
+    if (conversation) {
+      searchInput.current?.select()
+      return
+    }
+    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : toggle.current
+    setConversation(true)
+  }
+  useLayoutEffect(() => {
+    if (conversation || !previousFocus.current) return
+    const target = previousFocus.current
+    previousFocus.current = null
+    if (target.isConnected) target.focus({ preventScroll: true })
+    if (!dialog.current?.contains(document.activeElement)) toggle.current?.focus()
+  }, [conversation])
+
   const [lockDecision, setLockDecision] = useState(Boolean(queue?.index))
   useEffect(() => {
     if (!lockDecision) return
@@ -318,7 +341,19 @@ function TaskDetails({ item, requestKey, canReply, onClose, onReview, queue, onF
   const needsResponse = status === 'permission' || status === 'question' || status === 'plan'
   return (
     <dialog className="task-details" data-review={Boolean(request)} ref={dialog} aria-labelledby="task-details-title"
-      onCancel={event => { event.preventDefault(); close() }}>
+      data-conversation={conversation}
+      onKeyDownCapture={event => {
+        if (event.defaultPrevented || isComposingKey(event.nativeEvent)) return
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+          event.preventDefault()
+          openConversation()
+        }
+      }}
+      onCancel={event => {
+        event.preventDefault()
+        if (conversation) setConversation(false)
+        else close()
+      }}>
       <header>
         <PlatformIcon agentId={session.agentType} displayName={agent} size={26} />
         <strong>{agent}</strong>
@@ -379,7 +414,13 @@ function TaskDetails({ item, requestKey, canReply, onClose, onReview, queue, onF
           </section>
         )}
       </div>
+      {conversation && <TaskBoardConversation item={item} inputRef={searchInput} />}
       <footer>
+        <button type="button" className="task-details__conversation" ref={toggle} aria-expanded={conversation}
+          aria-keyshortcuts="Meta+f Control+f" onClick={() => conversation ? setConversation(false) : openConversation()}>
+          <Icon name="conversation" />
+          {t(conversation ? 'taskBoard.hideConversation' : 'taskBoard.showConversation')}
+        </button>
         {failed && <p role="alert" className="task-board__error">{t('notch.jumpFailed')}</p>}
         <button type="button" onClick={onJump} disabled={busy}>{t('taskBoard.jump')}<Icon name="jump" /></button>
       </footer>
