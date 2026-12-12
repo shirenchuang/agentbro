@@ -5,7 +5,7 @@ import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { getPermissionReply, useSessionStore } from '../../stores/sessionStore'
 import { OverlayCard } from './OverlayCard'
 import { DiffView } from '../notch/DiffView'
-import { setNotchFocusable, jumpToTerminal } from '../../services/tauriApi'
+import { jumpFromIsland, requestNotchFocus } from '../../services/islandCommands'
 import { getPendingPermissionLabel } from '../../utils/toolLabels'
 import { getWritePermissionPreview, parseToolInput, shortenPath, WRITE_PERMISSION_PREVIEW_LINES } from '../../utils/permissionPreview'
 import { isCompactPermissionPrompt } from '../../utils/notificationLayout'
@@ -224,11 +224,11 @@ export function PermissionCard({ overlay, session, onAllow, onAllowAlways, onAut
       return
     }
     setFeedbackState({ overlayId: overlay.id, text: feedbackText, show: true })
-    setNotchFocusable(true)
+    requestNotchFocus(true)
   }
 
   const handleJump = useCallback(() => {
-    jumpToTerminal(session.id)
+    jumpFromIsland(session.id)
   }, [session.id])
 
   const runActionOnMouseDown = useCallback((event: MouseEvent<HTMLButtonElement>, action: () => void) => {
@@ -256,7 +256,7 @@ export function PermissionCard({ overlay, session, onAllow, onAllowAlways, onAut
         e.preventDefault()
         if (showFeedback) {
           setFeedbackState(current => ({ overlayId: overlay.id, text: current.overlayId === overlay.id ? current.text : '', show: false }))
-          setNotchFocusable(false)
+          requestNotchFocus(false)
         }
         return
       }
@@ -327,10 +327,10 @@ export function PermissionCard({ overlay, session, onAllow, onAllowAlways, onAut
             onChange={(e) => setFeedbackState({ overlayId: overlay.id, text: e.target.value, show: true })}
             onMouseDown={(e) => {
               e.stopPropagation()
-              setNotchFocusable(true).then(() => feedbackRef.current?.focus())
+              requestNotchFocus(true).then(() => feedbackRef.current?.focus())
             }}
-            onFocus={() => setNotchFocusable(true)}
-            onBlur={() => setNotchFocusable(false)}
+            onFocus={() => requestNotchFocus(true)}
+            onBlur={() => requestNotchFocus(false)}
           />
         </div>
       )}

@@ -2,8 +2,11 @@
 import { useEffect, useRef, useCallback, useState, type FocusEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SessionState } from '../../types/agent'
-import { getPermissionReply, planKey, questionKey, setFollowUpDraft, useSessionStore } from '../../stores/sessionStore'
-import { restoreNotchWebviewFocus, setNotchFocusable } from '../../services/tauriApi'
+import { getPermissionReply, questionKey, setFollowUpDraft, useSessionStore } from '../../stores/sessionStore'
+import { usePlanReview } from '../../hooks/usePlanReview'
+import { PlanComments, PlanCommentToggle } from './PlanComments'
+import { restoreNotchWebviewFocus } from '../../services/tauriApi'
+import { requestNotchFocus } from '../../services/islandCommands'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { isWindowsPlatform } from '../../utils/platform'
@@ -85,7 +88,8 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   const hasPlan = Boolean(session.planTitle || session.planContent)
   const pendingQuestionKey = session.pendingQuestion ? questionKey(session.pendingQuestion) : ''
   const questionScope = `${session.id}:${pendingQuestionKey}`
-  const draftScope = hasPlan ? `${session.id}:plan:${planKey(session)}` : pendingQuestionKey ? questionScope : session.id
+  const review = usePlanReview(session.id, session)
+  const draftScope = pendingQuestionKey ? questionScope : session.id
   const [draftState, setDraftState] = useState({ scope: draftScope, value: '' })
   const [questionState, setQuestionState] = useState<{
     key: string
@@ -93,7 +97,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
     answers: Record<number, number | number[]>
   }>({ key: '', selected: [], answers: {} })
   const isFollowUp = !hasPlan && !pendingQuestionKey
-  const draft = isFollowUp ? followUp?.draft?.text ?? '' : draftState.scope === draftScope ? draftState.value : ''
+  const draft = hasPlan ? review.message : isFollowUp ? followUp?.draft?.text ?? '' : draftState.scope === draftScope ? draftState.value : ''
   const sendingFollowUp = isFollowUp && Boolean(followUp?.sending)
   const hasDraft = draft.trim().length > 0
   const selected = questionState.key === questionScope ? questionState.selected : []
@@ -111,7 +115,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   const handleComposerFocus = useCallback((event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget)) return
     clearComposerBlur()
-    setNotchFocusable(true).catch(() => {})
+    requestNotchFocus(true)
   }, [clearComposerBlur])
 
   const handleComposerBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
@@ -124,7 +128,7 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
       const doc = composer.ownerDocument
       const active = doc.activeElement
       if (doc.hasFocus() && active && active !== doc.body && active !== doc.documentElement) return
-      setNotchFocusable(false).catch(() => {})
+      requestNotchFocus(false)
     }, 200)
   }, [clearComposerBlur])
 
@@ -150,16 +154,28 @@ export function ApprovalBar({ session, onAllow, onAllowAlways, onDeny, restorePe
   if (hasPlan) {
     return (
       <div className="approval-bar approval-bar--plan" onFocus={handleComposerFocus} onBlur={handleComposerBlur}>
+        {review.open && <PlanComments review={review} />}
         <div className="approval-bar__input-row">
+          <PlanCommentToggle review={review} />
           <input
             ref={inputRef}
             className="approval-bar__input"
             data-has-draft={hasDraft ? 'true' : 'false'}
             placeholder={t('notch.planFeedback', { defaultValue: '\u544A\u8BC9 Claude \u9700\u8981\u4FEE\u6539\u4EC0\u4E48...' })}
-            value={draft}
-            onChange={(e) => setDraftState({ scope: draftScope, value: e.target.value })}
+            value={review.feedback}
+            onChange={(e) => review.setFeedback(e.target.value)}
             onKeyDown={handleDraftKeyDown}
           />
+          {hasDraft && (
+            <button
+              type="button"
+              className="approval-bar__send"
+              aria-label={t('notch.sendFeedback')}
+              title={t('notch.sendFeedback')}
+              onMouseDown={handleSendButton}
+              onClick={handleSendButton}
+            >↑</button>
+          )}
         </div>
         <div className="approval-bar__buttons">
           <button className="approval-bar__btn approval-bar__btn--deny" {...islandActionProps(onDeny)}>

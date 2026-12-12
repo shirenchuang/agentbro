@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { ProjectManagementPage } from '../components/skills-v2/ProjectManagementPage'
-import * as clipboard from '../components/skills-v2/clipboard'
+import * as clipboard from '../utils/clipboard'
 import { SkillManagerShell } from '../components/skills-v2/SkillManagerShell'
 import { SettingsSidebar } from '../components/settings/SettingsSidebar'
 import { skillApiV2 } from '../services/skillApiV2'
@@ -125,13 +125,26 @@ function alternateProject(): ProjectDetail {
   return { ...makeProject(), id: 'project-2', name: 'Second project', rootPath: '/Users/me/second' }
 }
 
+function multiAgentProject(): ProjectDetail {
+  const project = makeProject()
+  project.detectedAgents['claude-code'] = 'Claude Code'
+  project.detectedAgentCount = 2
+  project.agents.push({
+    agentId: 'claude-code', displayName: 'Claude Code', iconKey: 'claude-code',
+    skillsDirs: ['.claude/skills'], configPaths: [], mcpConfigPaths: [], pluginConfigPaths: [],
+    skills: [], mcpServers: [], plugins: [], health: [],
+  })
+  return project
+}
+
 function candidate(path: string, overrides: Partial<ProjectCandidate> = {}): ProjectCandidate {
   return { path, name: 'Example repo', sources: ['codex', 'claude-code'], lastUsedAt: null, directoryAvailable: true, registeredProjectId: null, git: null, ...overrides }
 }
 
 describe('ProjectManagementPage', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     cleanup()
+    await i18n.changeLanguage('zh')
     vi.restoreAllMocks()
     useRuntimeEnvironmentStore.getState().selectEnvironment(LOCAL_RUNTIME_ENVIRONMENT_ID)
     useRuntimeEnvironmentStore.setState({ recentProjects: {} })
@@ -203,7 +216,7 @@ describe('ProjectManagementPage', () => {
 
     await screen.findByRole('heading', { name: first.name })
     fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
-    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh projects' }))
     const favorite = screen.getByRole('button', { name: 'Favorite' })
     fireEvent.click(favorite)
     await waitFor(() => expect(favorite).toHaveAttribute('aria-pressed', 'true'))
@@ -368,7 +381,7 @@ describe('ProjectManagementPage', () => {
     expect(trigger).toHaveFocus()
     expect(remove).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh projects' }))
     fireEvent.click(trigger)
     const reopened = screen.getByRole('dialog', { name: 'Remove agentbro?' })
     const confirm = within(reopened).getByRole('button', { name: 'Remove project' })
@@ -464,7 +477,7 @@ describe('ProjectManagementPage', () => {
     await screen.findByRole('heading', { name: project.name })
     fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
     expect(scan).toHaveBeenCalledExactlyOnceWith(project.id)
-    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh projects' }))
     expect(skillApiV2.listProjects).toHaveBeenCalledTimes(2)
     fireEvent.click(screen.getByRole('button', { name: 'Change directory' }))
     const dialog = screen.getByRole('dialog', { name: 'Change directory' })
@@ -582,7 +595,6 @@ describe('ProjectManagementPage', () => {
   })
 
   it('shows the error when the project directory cannot be opened', async () => {
-    await i18n.changeLanguage('zh')
     const openPath = vi.spyOn(skillApiV2, 'openPath').mockRejectedValue(new Error('Project path no longer exists'))
     render(<ProjectManagementPage />)
 
@@ -605,8 +617,8 @@ describe('ProjectManagementPage', () => {
     render(<ProjectManagementPage />)
 
     expect(await screen.findByRole('button', { name: 'Copy path' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '打开' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '指令 (1)' }))
+    expect(screen.queryByRole('button', { name: 'Open' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Instructions (1)' }))
     const row = screen.getByText(path).closest('.sm2__project-object-row')
     expect(row).not.toBeNull()
     fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Copy path' }))
@@ -690,7 +702,7 @@ describe('ProjectManagementPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
     fireEvent.click(screen.getByRole('button', { name: /Second project/ }))
     await screen.findByRole('heading', { name: second.name })
-    fireEvent.click(screen.getByRole('button', { name: /agentbro.*1 Skills/ }))
+    fireEvent.click(screen.getByRole('button', { name: /agentbro.*Skills 1/ }))
     expect(skillApiV2.getProjectDetail).toHaveBeenLastCalledWith(first.id)
 
     if (order === 'before') await act(async () => { pendingDetail.resolve(first) })
@@ -716,17 +728,17 @@ describe('ProjectManagementPage', () => {
     render(<ProjectManagementPage />)
 
     await screen.findByRole('heading', { name: first.name })
-    fireEvent.click(screen.getByRole('button', { name: '刷新项目' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh projects' }))
     fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
     fireEvent.click(screen.getByRole('button', { name: 'Favorite' }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Favorite' })).toHaveAttribute('aria-pressed', 'true'))
     await act(async () => { pendingScan.resolve(newScan) })
-    expect(screen.getByRole('button', { name: /agentbro.*3 Skills/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /agentbro.*Skills 3/ })).toBeInTheDocument()
 
     vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue({ ...newScan, pinned: true })
     await act(async () => { pendingList.resolve([first, second]) })
     expect(await screen.findByRole('button', { name: /Second project/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /agentbro.*3 Skills/ })).toHaveAttribute('aria-current', 'true')
+    expect(screen.getByRole('button', { name: /agentbro.*Skills 3/ })).toHaveAttribute('aria-current', 'true')
     expect(screen.getByRole('button', { name: 'Skills (3)' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Favorite' })).toHaveAttribute('aria-pressed', 'true')
   })
@@ -750,6 +762,109 @@ describe('ProjectManagementPage', () => {
     await act(async () => { pending.resolve({ git: null, conversations: [{ ...row, title: 'Late previous project' }], unavailableSources: [] }) })
     expect(screen.queryByText('Late previous project')).not.toBeInTheDocument()
     expect(screen.getByText(row.title)).toBeInTheDocument()
+  })
+
+  it('keeps counts, resources and the target together when switching Agents in either control', async () => {
+    await i18n.changeLanguage('en')
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(multiAgentProject())
+    render(<ProjectManagementPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Skills (1)' }))
+    const target = screen.getByLabelText('Target Agent')
+    const claude = screen.getByRole('button', { name: 'Claude Code' })
+    fireEvent.click(claude)
+    expect(target).toHaveValue('claude-code')
+    expect(claude).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByText('project-review')).not.toBeInTheDocument()
+    expect(screen.getByText('No project Skills found.')).toBeInTheDocument()
+    for (const tab of ['Skills', 'MCP', 'Plugins', 'Instructions']) {
+      expect(screen.getByRole('button', { name: tab + ' (0)' })).toBeInTheDocument()
+    }
+    const stats = () => [...document.querySelectorAll('.sm2__project-stat strong')].map((item) => item.textContent)
+    expect(stats()).toEqual(['1', '0', '0', '0', '0'])
+    fireEvent.change(target, { target: { value: 'codex' } })
+    expect(screen.getByRole('button', { name: 'Codex', pressed: true })).toBeInTheDocument()
+    expect(screen.getByText('project-review')).toBeInTheDocument()
+    fireEvent.click(claude)
+    const all = screen.getByRole('button', { name: 'All Agents' })
+    fireEvent.click(all)
+    expect(target).toHaveValue('claude-code')
+    expect(stats()).toEqual(['2', '1', '1', '1', '1'])
+    fireEvent.change(target, { target: { value: 'codex' } })
+    expect(all).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it.each([
+    ['安装 Skill', 'installCenterSkillsToProject', 'Release Checklist', ['release-checklist']],
+    ['应用技能包', 'installSkillPackToProject', '全量技能包', 'default'],
+  ] as const)('routes %s to the filtered Agent, blocks repeat writes and reports the original destination', async (action, method, name, item) => {
+    const project = multiAgentProject()
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(project)
+    const pending = deferred<ProjectDetail>()
+    const install = vi.spyOn(skillApiV2, method).mockReturnValue(pending.promise)
+    render(<ProjectManagementPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Claude Code' }))
+    const button = screen.getByRole('button', { name: action })
+    fireEvent.click(button)
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    expect(install).toHaveBeenCalledExactlyOnceWith(project.id, project.rootPath, 'claude-code', item, 'link')
+    expect(screen.getByRole('status')).toHaveTextContent('正在将「' + name + '」应用到 Claude Code…')
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+    await act(async () => { pending.resolve(project) })
+    expect(screen.getByRole('status')).toHaveTextContent('已将「' + name + '」应用到 Claude Code。')
+    expect(screen.getByLabelText('目标 Agent')).toHaveValue('codex')
+    expect(button).toBeEnabled()
+  })
+
+  it('requires an explicit destination when a rescan removes the filtered Agent', async () => {
+    await i18n.changeLanguage('en')
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(multiAgentProject())
+    vi.spyOn(skillApiV2, 'scanProject').mockResolvedValue(makeProject())
+    render(<ProjectManagementPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Claude Code' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Rescan' }))
+    await screen.findByRole('button', { name: 'All Agents', pressed: true })
+    expect(screen.getByRole('button', { name: 'Skills (1)' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Target Agent')).toHaveValue('')
+    expect(screen.getByRole('status')).toHaveTextContent('The selected Agent is no longer available')
+    expect(screen.getByRole('button', { name: 'Install Skill' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Apply pack' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+    expect(screen.getByRole('button', { name: 'Install Skill' })).toBeEnabled()
+    expect(screen.queryByText(/The selected Agent is no longer available/)).not.toBeInTheDocument()
+  })
+
+  it('retains both setup targets for a new project without any detected Agents', async () => {
+    const project = {
+      ...makeProject(), agents: [], detectedAgents: {}, detectedAgentCount: 0,
+      skillCount: 0, mcpCount: 0, pluginCount: 0, instructionCount: 0, instructions: [],
+    }
+    vi.mocked(skillApiV2.getProjectDetail).mockResolvedValue(project)
+    const install = vi.spyOn(skillApiV2, 'installCenterSkillsToProject').mockResolvedValue(project)
+    render(<ProjectManagementPage />)
+    const target = await screen.findByLabelText('目标 Agent')
+    expect(target).toHaveValue('codex')
+    fireEvent.change(target, { target: { value: 'claude-code' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '安装 Skill' })) })
+    expect(install).toHaveBeenCalledExactlyOnceWith(project.id, project.rootPath, 'claude-code', ['release-checklist'], 'link')
+  })
+
+  it('identifies the failed install and clears the error on retry', async () => {
+    await i18n.changeLanguage('en')
+    const project = makeProject()
+    const install = vi.spyOn(skillApiV2, 'installCenterSkillsToProject')
+      .mockRejectedValueOnce(new Error('Read-only directory')).mockResolvedValue(project)
+    render(<ProjectManagementPage />)
+    const button = await screen.findByRole('button', { name: 'Install Skill' })
+    fireEvent.click(button)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Read-only directory')
+    expect(alert).toHaveTextContent('Codex')
+    expect(alert).toHaveTextContent('Release Checklist')
+    await act(async () => { fireEvent.click(button) })
+    expect(install).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Release Checklist')
   })
 
   it('renders project resources and installs a center skill into the project', async () => {
@@ -1136,7 +1251,6 @@ describe('ProjectManagementPage', () => {
     ['安装 Skill', 'installCenterSkillsToProject'],
     ['应用技能包', 'installSkillPackToProject'],
   ] as const)('keeps the selected project when %s finishes in another project', async (button, method) => {
-    await i18n.changeLanguage('zh')
     const first = makeProject()
     const second = alternateProject()
     const pending = deferred<ProjectDetail>()
@@ -1152,6 +1266,7 @@ describe('ProjectManagementPage', () => {
     await screen.findByRole('heading', { name: second.name })
     await act(async () => { pending.resolve(first) })
 
+    expect(screen.queryByText(/已将「.*」应用到/)).not.toBeInTheDocument()
     expect(screen.getByRole('heading', { name: second.name })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: first.name })).not.toBeInTheDocument()
   })

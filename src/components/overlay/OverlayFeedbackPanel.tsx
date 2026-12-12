@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm'
 import type { SessionState } from '../../types/agent'
 import { useSessionStore } from '../../stores/sessionStore'
 import { sendMessage, setNotchFocusable } from '../../services/tauriApi'
+import { requestNotchFocus } from '../../services/islandCommands'
 import { getAgentDisplayName, getSessionAppLabel, getSessionTerminalLabel, getSessionTitle } from '../../utils/sessionDisplay'
 import { composerHints, getComposerCapability, type ComposerLockReason } from '../../utils/sessionCapabilities'
 import { formatDurationShort } from '../../utils/time'
@@ -195,7 +196,7 @@ export function OverlayFeedbackPanel({
     blurTimerRef.current = setTimeout(() => {
       blurTimerRef.current = null
       inputFocusedRef.current = false
-      setNotchFocusable(false).catch(() => {})
+      requestNotchFocus(false)
       pointerInsideRef.current = overlayRef.current?.matches(':hover') ?? false
       releaseDismissHold()
     }, 200)

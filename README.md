@@ -1,24 +1,31 @@
 <div align="center">
-  <img src="public/agentbro-logo.png" alt="AgentBro Logo" width="148" />
+  <h1><img src="public/agentbro-logo.png" alt="" width="48" align="absmiddle" /> AgentBro</h1>
 
-  <h1>AgentBro</h1>
-
-  <p><strong>你的 AI 编程 Agent 桌面控制台</strong></p>
+  <p><strong>Claude Code 在等你审批，Codex 还在跑。在灵动岛里查看命令、批准或拒绝，不用切回终端。</strong></p>
 
   <p>
-    少盯终端，少切窗口。<br />
-    在一个悬浮工作台里处理 Agent 会话、审批与提问，并统一管理 Hooks、Skills、MCP、插件、API 供应商和远程主机。
+    A desktop Dynamic Island for AI coding agents on macOS and Windows.
+    <a href="README.en.md"><strong>Read in English →</strong></a>
   </p>
 
   <p>
+    <a href="https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_universal.dmg"><strong>macOS (DMG)</strong></a>
+    ·
+    <a href="https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64-setup.exe"><strong>Windows x64 (EXE)</strong></a>
+    ·
+    <a href="https://github.com/shirenchuang/agentbro/releases">所有版本</a>
+    ·
     <a href="https://www.agentbro.net">官网</a>
     ·
-    <a href="https://github.com/shirenchuang/agentbro/releases">下载</a>
-    ·
     <a href="docs/privacy-policy.md">隐私</a>
-    ·
-    <a href="README.en.md">English</a>
   </p>
+
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/agentbro-approval-zh.png" />
+    <img src="docs/assets/agentbro-approval-zh.gif" alt="示例会话中，Claude Code 等待运行 pnpm test checkout，Codex 正在编辑文档。点击「允许一次」后，两项任务同时运行。" width="100%" />
+  </picture>
+  <br />
+  <sub>8 秒演示 · 使用示例会话，未执行真实命令 · <a href="docs/assets/agentbro-approval-zh.png">查看静态图</a></sub>
 
   <p>
     <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-111820" />
@@ -26,13 +33,7 @@
     <img alt="Release" src="https://img.shields.io/github/v/release/shirenchuang/agentbro?color=0c6b63" />
     <img alt="Built with Tauri" src="https://img.shields.io/badge/Tauri-React%20%2B%20Rust-0c6b63" />
   </p>
-
-  <p>
-    <strong>支持 macOS 与 Windows，接入 Claude Code、Codex、Gemini CLI、Cursor、Copilot、Kimi、OpenCode、ZCode 等 AI 编程 Agent。</strong>
-  </p>
 </div>
-
-<img src="docs/assets/screenshots/island-expanded.png" alt="AgentBro 灵动岛展开视图" width="100%" />
 
 ## 下载与开始使用
 
@@ -41,7 +42,15 @@
 | macOS | `brew tap shirenchuang/tap && brew install --cask agentbro` | [通用 DMG](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_universal.dmg) · [国内镜像](https://agentbro.oss-cn-hangzhou.aliyuncs.com/AgentBro_latest_universal.dmg) |
 | Windows x64 | [下载安装程序（EXE）](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64-setup.exe) | [MSI](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64.msi) |
 
-安装后打开 **Island -> Integration**，先运行 **Hook Doctor**，再给正在使用的 Agent 安装 Hook。Windows 安装包目前属于早期 MVP；核心悬浮窗、Hook 传输、路径探测和 Agent 管理已经可用，未签名安装包可能触发 SmartScreen 提示。
+### 试试第一个会话
+
+1. 确认终端里能运行 Claude Code 或 Codex CLI。在 AgentBro 的 **灵动岛 → 集成** 里，给你正在用的 CLI 安装 Hook。
+2. 保持 AgentBro 运行，**新开一个 CLI 会话**。在有 README 的项目里发一句「读一下 README，用一句话介绍这个项目，不要修改文件」。
+3. 把鼠标移到灵动岛上，查看项目名和任务状态。只有当 Agent 请求权限时，才会出现演示里的审批按钮。
+
+没看到会话？回到 **灵动岛 → 集成 → Hook 诊断**，点 **运行诊断**，按提示检查 Hook 和本地服务。
+
+Windows x64 仍在早期测试，未签名的安装包可能触发 SmartScreen 提示。
 
 ## AgentBro 解决什么问题？
 
@@ -49,13 +58,13 @@ AI 编程 Agent 已经能连续工作很久，但人仍要守着终端：等权�
 
 | 你正在做的事 | AgentBro 提供的能力 |
 | --- | --- |
-| 同时跑多个 Agent 会话 | 灵动岛聚合状态、工具调用、Subagent、Token 和完成提醒。 |
+| 同时跑多个 Agent 会话 | [展开灵动岛](docs/assets/screenshots/island-expanded.png)查看状态、工具调用、Subagent、Token 和完成提醒。 |
 | Agent 等待审批或输入 | 直接批准权限、回答问题、确认计划或快速回复，不必找回原终端。 |
 | 维护多套 Agent 环境 | 扫描安装状态、版本、路径和 Hook，并集中管理 Skills、MCP、插件与配置文件。 |
 | 切换模型或 API 供应商 | Agent Switch 管理 Claude、Codex、Gemini、OpenCode 和 Hermes 的供应商配置、测速与切换。 |
 | 在服务器上跑 Agent | 通过 SSH 把远程会话和 Hook 事件带回本机，并在同一处诊断连接。 |
 
-Agent 会话事件和本地配置不需要云端中转。Hook Server 默认监听当前用户的本地 Unix Socket，Windows 使用本地 TCP 端点；更新检查、市场下载、SSH 和 Webhook 只会在你使用相应功能时访问对应服务。
+Hook 事件在本机处理。macOS 使用当前用户的 Unix Socket，Windows 使用本机 TCP 端点。新配置默认开启匿名使用统计，可在设置中关闭。统计不含提示词、代码或终端输出。[了解具体收集哪些数据](docs/privacy-policy.md)
 
 ## 演示视频
 
@@ -73,7 +82,11 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
 
 - 会话有紧凑、悬停、展开和详情视图；只想在关键时刻出现，也可以使用“安静助手”模式。
 - 权限请求、问题、计划审批、完成结果和错误都能在浮窗里处理；支持的 Agent 还可以直接快速回复。
+- 在对话详情点击放大镜或按 `⌘F` / `Ctrl+F`，可查找当前对话中可读取的历史消息、代码和工具输出。按 `Enter` 或 `Shift+Enter` 前后跳转，展开上下文查看原文，按 `Esc` 返回对话。[查找报错示例](docs/assets/screenshots/island-search.png)
+- 点消息旁的复制图标可获取原文。只想复用一段代码时，点代码块上的「复制代码」，保留缩进和换行。查找报错时，点查找栏的复制图标可带走当前命中的完整段落。[复制示例](docs/assets/screenshots/island-copy.png)
+- 审阅多步计划时，点「批注」并选择要改的行。可以在多行分别写意见，再点「发送反馈」一次发回行号、原文摘录和修改建议。批注只保留在当前计划的内存草稿中，收起批注后仍会一并发送。
 - 工具调用、文件 Diff、Subagent、任务摘要、上下文压力、Token 和 Rate Limit 会跟随会话更新。
+- 同时打开多个会话时，在灵动岛或宠物的会话列表里按 `/` 搜索。试试 `codex 支付` 这样的组合词，也可以搜目录、终端、远程主机或最近一条用户消息。用 ↑ ↓ 选中结果，按 Enter 打开，按 Esc 清空搜索。点「待处理」可集中查看需要关注的会话。
 - 支持全局快捷键、通知音、勿扰时段、多显示器位置和终端聚焦降噪。
 - 除了系统通知，关键事件也可以转发到钉钉或飞书 Webhook。
 
@@ -89,6 +102,31 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
     </td>
   </tr>
 </table>
+
+### 多 Agent 任务看板
+
+打开 **设置 → 任务看板**，就能看到哪些会话正在等你、哪些还在运行、哪些已经完成或空闲。按项目和 Agent 筛选，或点「只看待处理」集中查看审批、计划确认、提问、错误和中断。
+
+每张卡片对应一个当前可见的会话，状态变化时自动换列。点开卡片可查看 Agent 上报的任务清单、子代理和工具，点右上角的箭头可跳回原窗口。看板沿用灵动岛的会话可见规则，无需开启网络监控。
+
+<img src="docs/assets/screenshots/task-board.png" alt="任务看板示例，五种 Agent 的九个会话按状态分列" width="100%" />
+
+**在看板里处理请求**。点「查看审批」核对工具和参数，选择「允许一次」或「拒绝」。点「回复问题」可选择选项、填写自己的回答，或答完多道题一起提交。审阅计划时可以通过计划，也可以写下修改意见并发送反馈。通过计划后仍需按原有权限设置审批后续操作。
+
+**逐项处理**。筛选后有两条及以上可操作的请求时，点「逐项处理」按当前顺序查看。每次只提交当前一条，成功后打开下一项。点「跳过此项」保留待办，按 `Esc` 退出。处理中新增或替换的请求留在看板上，已结束的请求会跳过。
+
+回答写到一半，可以先去看别的任务。带「草稿」标记的卡片会保留选项、文字和计划反馈，可随时清空。草稿仅保留在当前设置窗口的内存中，请求结束或关闭窗口后清除。
+
+<img src="docs/assets/screenshots/task-board-queue.png" alt="筛选待处理任务后，右上角可逐项处理，带草稿的卡片可继续编辑" width="100%" />
+
+**对照对话再决定**。在任务详情点「查看对话」，或按 `⌘ F` / `Ctrl F`，可以边看最近消息和工具结果边回复。输入关键词查找当前会话的完整记录，按 `Enter` / `Shift + Enter` 切换匹配，点复制按钮取走原文。按 `Esc` 收起对话，回到原来的草稿和处理进度。
+
+单独打开卡片时，提交成功后会返回看板。提交失败时可在详情中修改并重试。仅限宿主应用处理或缺少请求编号的会话，请用箭头跳回原窗口。
+
+<p>
+  <img src="docs/assets/screenshots/task-board-permission.png" alt="查看工具参数并决定是否允许一次" width="47%" />
+  <img src="docs/assets/screenshots/task-board-question.png" alt="在看板详情中选择选项或填写回答" width="47%" />
+</p>
 
 ### Agent Monitor：看清 Agent 到底在做什么
 
@@ -168,6 +206,7 @@ AgentBro 的支持分为两层。运行时 Hook 适配器负责把会话事件�
 
 macOS 和 Windows 的 Agent 管理可以单独识别 DeepSeek Harness 和千问办公（QwenWork CN），并管理 `~/.dsh/skills` 和 `~/.qwenworkcn/skills` 下的目录式 Skills。DeepSeek Harness 也能显示默认 `~/.agents/skills` 中的继承项。
 
+- **Cursor IDE** 可在「灵动岛 → 集成」中安装 Hook。旧版用户若看到「重新安装」，点击后在 Cursor 新开一次对话。AgentBro 在用户级 [`~/.cursor/hooks.json`](https://cursor.com/docs/agent/hooks) 中注册会话开始与结束、任务停止、Shell 和 MCP 执行结果及回复通知，保留已有 Hook。审批仍在 Cursor 中处理。此说明仅适用于 IDE。
 - **DeepSeek Harness**。先打开客户端一次生成桌面配置，再完全退出。在 AgentBro 的灵动岛集成页给 DeepSeek Harness 安装 Hook，然后重新打开客户端。灵动岛会显示任务开始、结束和可转发的审批。审批可允许一次或拒绝，AgentBro 不可用时回到客户端处理。
 - **千问办公**。灵动岛只读观察桌面客户端记录的任务状态，包括排队、运行、结束和等待交互。可以从会话打开千问办公，在客户端处理确认或回答问题。
 - **WorkBuddy / WorkBuddy AI**。在 Agent 管理中按版本安装 Hook，各自使用 `~/.workbuddy` 和 `~/.workbuddy-ai`。灵动岛显示 WorkBuddy AI 的活动和待确认状态，可打开桌面客户端处理确认。
@@ -266,14 +305,9 @@ pnpm tauri:build:windows                           # 构建 Windows NSIS / MSI
 
 ## 接入 Agent
 
-1. 打开 AgentBro 设置。
-2. 如果只想接入灵动岛，进入 **Island -> Integration**，运行 **Hook Doctor**。
-3. 点击 **Install All Hooks**，或只安装你正在使用的 Agent Hook。
-4. 如果想统一管理 Agent、Skills、MCP 和插件，进入 **Agent管理**，再选择 **Agent 管理** 页。
-5. 选择一个 Agent，安装或更新它；再按需进入 **Hooks**、**Skills**、**MCP** 或 **插件** 页完成配置。
-6. 重启对应的 CLI 会话，再启动 Claude Code、Codex、Gemini CLI 或其他支持的 Agent。
+如果只想在灵动岛里看会话，按[第一个会话的步骤](#试试第一个会话)接入即可。要同时接入多个 CLI，可以在 **灵动岛 → 集成** 里选择 **一键全部安装**。
 
-之后 AgentBro 会在灵动岛中展示会话状态、工具调用、权限请求、问题、计划和完成提醒。
+需要管理多个 Agent 时，打开 **Agent 管理**，选择要安装或更新的 Agent，再按需配置 **Hooks**、**Skills**、**MCP** 或 **插件**。修改 Hook 后，新开 CLI 会话让配置生效。
 
 ## 参与贡献
 

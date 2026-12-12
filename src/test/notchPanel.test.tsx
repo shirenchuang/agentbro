@@ -1265,6 +1265,62 @@ describe('NotchPanel island shell', () => {
     expect(useSessionStore.getState().sessions.s2.chatHistory).toEqual([])
   })
 
+  it('keeps the unsent reply separate from conversation search', async () => {
+    mountIsland()
+    fireEvent.click(screen.getByText('agentbro · Port dynamic island'))
+    const reply = await screen.findByPlaceholderText('notch.typeMessage')
+    fireEvent.change(reply, { target: { value: 'keep my draft' } })
+    fireEvent.keyDown(reply, { key: 'f', metaKey: true })
+    const input = screen.getByRole('searchbox')
+    fireEvent.change(input, { target: { value: 'keep my draft' } })
+    expect(screen.getByText('0 / 0')).toBeInTheDocument()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(reply).toHaveValue('keep my draft')
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('uses Ctrl+F and Escape inside conversation search without acting on the pending approval', async () => {
+    mountIsland(null, { phase: 'waiting_approval', pendingPermission: { toolName: 'Read', toolInput: '{}' },
+      chatHistory: [{ role: 'user', content: 'retry payment', timestamp: 1234 }] })
+    fireEvent.click(screen.getByRole('button', { name: 'agentbro · Port dynamic island' }))
+    const back = await screen.findByRole('button', { name: 'notch.back' })
+    fireEvent.keyDown(back, { key: 'f', ctrlKey: true })
+    const input = screen.getByRole('searchbox', { name: 'notch.chatSearch.label' })
+    expect(input).toHaveFocus()
+    fireEvent.change(input, { target: { value: 'retry' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true })
+    expect(input).toHaveFocus()
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(useSessionStore.getState().panelState).toBe('expanded')
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    expect(tauriMocks.sendMessage).not.toHaveBeenCalled()
+    fireEvent.keyDown(back, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+  })
+
+  it('keeps search keys inside the list and opens the matching session without answering the pending request', async () => {
+    mountIsland(null, { sessionTitle: 'Waiting task', phase: 'waiting_approval', pendingPermission: { toolName: 'Read', toolInput: '{}' } })
+    const current = useSessionStore.getState().sessions.s1
+    const other = session({ id: 's2', sessionTitle: 'Second task' })
+    act(() => useSessionStore.setState({ sessions: { s1: current, s2: other }, sessionList: [current, other] }))
+    const input = screen.getByRole('searchbox')
+    input.focus()
+    fireEvent.change(input, { target: { value: 'second' } })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(input).toHaveValue('')
+    fireEvent.change(input, { target: { value: 'second' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    expect(await screen.findByRole('button', { name: 'notch.back' })).toHaveFocus()
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+  })
+
   it.each(['Escape', 'Back'])('restores the original session title after a keyboard %s and list reordering', async (exit) => {
     const keyboard = userEvent.setup()
     useConfigStore.setState({ maxVisibleSessions: 1 })
@@ -1537,6 +1593,20 @@ describe('NotchPanel island shell', () => {
     fireEvent.click(await screen.findByText('agentbro · Port dynamic island'))
 
     await waitFor(() => expect(useSessionStore.getState().panelState).toBe('expanded'))
+  })
+
+  it('shows a failed jump without losing the session and clears the alert on retry', async () => {
+    mountIsland()
+    tauriMocks.setNotchFocusable.mockRejectedValueOnce('Window unavailable')
+    tauriMocks.jumpToTerminal.mockRejectedValueOnce('Terminal unavailable')
+    const jump = screen.getByRole('button', { name: 'notch.jumpToTerminal' })
+
+    fireEvent.click(jump)
+    expect(await screen.findByRole('alert')).toHaveTextContent('notch.jumpFailed')
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    fireEvent.click(jump)
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(tauriMocks.jumpToTerminal).toHaveBeenCalledTimes(2)
   })
 
   it('routes the hover-list jump arrow to the terminal command without opening detail', async () => {
@@ -3150,6 +3220,33 @@ describe('NotchPanel island shell', () => {
 
     expect(tauriMocks.jumpToTerminal).toHaveBeenCalledWith('s1')
     expect(useSessionStore.getState().activeOverlay).toBeNull()
+  })
+
+  it('keeps the panel open while typing a session search and allows it to collapse after leaving search', async () => {
+    mockIslandTimeouts()
+    try {
+      useConfigStore.setState({ autoCollapse: true, collapseDelay: 300 })
+      mountIsland()
+      const other = session({ id: 's2', project: 'Other project' })
+      act(() => useSessionStore.getState().replaceAllSessions([session(), other]))
+      const hitbox = screen.getByRole('region', { name: 'AgentBro' }).parentElement!
+      const input = screen.getByRole('searchbox')
+      await act(async () => { vi.advanceTimersByTime(1500) })
+      fireEvent.pointerLeave(hitbox)
+      input.focus()
+      fireEvent.change(input, { target: { value: 'other' } })
+      await act(async () => { vi.advanceTimersByTime(500) })
+      expect(useSessionStore.getState().panelState).toBe('hover')
+      fireEvent.keyDown(input, { key: 'Escape' })
+      fireEvent.keyDown(input, { key: 'Escape' })
+      expect(input).not.toHaveFocus()
+      fireEvent.pointerLeave(hitbox)
+      await act(async () => { vi.advanceTimersByTime(500) })
+      expect(useSessionStore.getState().panelState).toBe('collapsed')
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
   })
 
   it('auto-collapses after the cursor leaves the detail view', async () => {

@@ -3,7 +3,7 @@ import type { KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { captureProjectView, useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { skillApiV2 } from '../../services/skillApiV2'
-import type { ProjectAgentDetail, ProjectDetail, ProjectSkillItem } from '../../services/skillApiV2'
+import type { ProjectAgentDetail, ProjectDetail, ProjectInstructionFile, ProjectSkillItem } from '../../services/skillApiV2'
 import { isTauri } from '../../services/tauriApi'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
 import { AgentIconBadge } from './AgentIconBadge'
@@ -14,9 +14,15 @@ import { ProjectPathDialog } from './ProjectPathDialog'
 import { ProjectRemoveDialog } from './ProjectRemoveDialog'
 import { ProjectSkillLockPanel } from './ProjectSkillLockPanel'
 import { SkillPathButton } from './SkillPathButton'
-import { writeClipboardText } from './clipboard'
+import { writeClipboardText } from '../../utils/clipboard'
 
 type ProjectTab = 'overview' | 'skills' | 'mcp' | 'plugins' | 'instructions' | 'config' | 'conversations'
+
+type ProjectTarget = Pick<ProjectAgentDetail, 'agentId' | 'displayName'>
+const defaultTargets: ProjectTarget[] = [
+  { agentId: 'codex', displayName: 'Codex' },
+  { agentId: 'claude-code', displayName: 'Claude Code' },
+]
 
 function projectButtons(container: HTMLElement | null): HTMLButtonElement[] {
   return [...(container?.querySelectorAll<HTMLButtonElement>('button[data-project-id]') ?? [])]
@@ -69,8 +75,6 @@ export function ProjectManagementPage() {
   const sameHost = environmentId === state.runtimeEnvironmentId
   const [query, setQuery] = useState('')
   const [listAgent, setListAgent] = useState('')
-  const [tab, setTab] = useState<ProjectTab>('overview')
-  const [agentFilter, setAgentFilter] = useState('all')
   const [refreshingRevision, setRefreshingRevision] = useState<number | null>(null)
   const [removalFocus, setRemovalFocus] = useState<{ index: number; revision: number } | null>(null)
   const sidebarRef = useRef<HTMLElement>(null)
@@ -102,11 +106,6 @@ export function ProjectManagementPage() {
     setQuery('')
     setListAgent('')
   }, [environmentId])
-
-  useEffect(() => {
-    setTab('overview')
-    setAgentFilter('all')
-  }, [state.selectedProjectId])
 
   const detectedAgents = useMemo(() => new Map(orderedProjects.flatMap((project) =>
     Object.entries(project.detectedAgents),
@@ -160,12 +159,12 @@ export function ProjectManagementPage() {
     <div className="sm2 sm2--projects">
       <div className="sm2__header sm2__header--stacked">
         <div>
-          <h2 className="sm2__title">项目</h2>
-          <p className="sm2__header-subtitle">按项目查看 Claude / Codex 的 Skills、技能包、MCP、插件与指令文件。</p>
+          <h2 className="sm2__title">{t('skills.projectsTab')}</h2>
+          <p className="sm2__header-subtitle">{t('skills.projectResources.subtitle')}</p>
         </div>
         <div className="sm2__tabs">
           <button className="sm2__btn" disabled={!sameHost || busy || state.projectDetailLoading} onClick={refreshProjects}>
-            {busy ? '刷新中…' : '刷新项目'}
+            {t(busy ? 'skills.projectResources.refreshing' : 'skills.projectResources.refresh')}
           </button>
         </div>
       </div>
@@ -216,7 +215,7 @@ export function ProjectManagementPage() {
                   <strong>{project.pinned && <i className="sm2__project-star" aria-hidden="true">★ </i>}{project.name}</strong>
                   <code title={project.rootPath}>{project.rootPath}</code>
                   <span>
-                    {project.detectedAgentCount} Agent · {project.skillCount} Skills · {project.mcpCount + project.pluginCount} MCP/插件
+                    {t('skills.projectResources.summary', { agents: project.detectedAgentCount, skills: project.skillCount, tools: project.mcpCount + project.pluginCount })}
                   </span>
                 </button>
               ))}
@@ -227,16 +226,12 @@ export function ProjectManagementPage() {
         <main className="sm2__project-canvas settings-scroll">
           {!detail ? (
             <div className="sm2__empty">
-              {!sameHost || state.projectDetailLoading ? '加载项目详情…' : orderedProjects.length ? '选择或导入一个项目' : t('skills.projectImport.empty')}
+              {!sameHost || state.projectDetailLoading ? t('skills.projectResources.loading') : orderedProjects.length ? t('skills.projectResources.select') : t('skills.projectImport.empty')}
             </div>
           ) : (
             <ProjectDetailView
               key={`${environmentId}:${environmentRevision}:${detail.id}:${detail.rootPath}`}
               detail={detail}
-              tab={tab}
-              onTab={setTab}
-              agentFilter={agentFilter}
-              onAgentFilter={setAgentFilter}
               busy={state.projectDetailLoading}
               pinned={pinned}
               pinPending={state.projectPinUpdates[detail.id]?.pending ?? false}
@@ -253,10 +248,6 @@ export function ProjectManagementPage() {
 
 function ProjectDetailView({
   detail,
-  tab,
-  onTab,
-  agentFilter,
-  onAgentFilter,
   busy: projectDetailLoading,
   pinned,
   pinPending,
@@ -265,10 +256,6 @@ function ProjectDetailView({
   onRemove,
 }: {
   detail: ProjectDetail
-  tab: ProjectTab
-  onTab: (tab: ProjectTab) => void
-  agentFilter: string
-  onAgentFilter: (agentId: string) => void
   busy: boolean
   pinned: boolean
   pinPending: boolean
@@ -277,6 +264,14 @@ function ProjectDetailView({
   onRemove: () => Promise<void>
 }) {
   const { t } = useTranslation()
+  const [tab, setTab] = useState<ProjectTab>('overview')
+  const targets = detail.agents.length ? detail.agents : defaultTargets
+  const [selection, setSelection] = useState({ id: targets[0].agentId, filtered: false })
+  const target = targets.find((agent) => agent.agentId === selection.id)
+  const activeAgent = selection.filtered ? detail.agents.find((agent) => agent.agentId === selection.id) : undefined
+  if (selection.id && (!target || (selection.filtered && !activeAgent))) {
+    setSelection({ id: '', filtered: false })
+  }
   const [editingPath, setEditingPath] = useState(false)
   const [confirmRemoval, setConfirmRemoval] = useState(false)
   const [copying, setCopying] = useState(false)
@@ -290,18 +285,22 @@ function ProjectDetailView({
   const scan = scanRecord?.revision === environmentRevision ? scanRecord : null
   const scanning = scan?.status === 'running'
   const scanError = scan?.status === 'failed' ? scan.error : null
+  const visibleAgents = activeAgent ? [activeAgent] : detail.agents
+  const instructions = activeAgent
+    ? detail.instructions.filter((file) => file.agentId === activeAgent.agentId)
+    : detail.instructions
+  const skillCount = activeAgent?.skills.length ?? detail.skillCount
+  const mcpCount = activeAgent?.mcpServers.length ?? detail.mcpCount
+  const pluginCount = activeAgent?.plugins.length ?? detail.pluginCount
   const tabs: Array<{ id: ProjectTab; label: string }> = [
-    { id: 'overview', label: '概览' },
-    { id: 'skills', label: `Skills (${detail.skillCount})` },
-    { id: 'mcp', label: `MCP (${detail.mcpCount})` },
-    { id: 'plugins', label: `Plugins (${detail.pluginCount})` },
-    { id: 'instructions', label: `指令 (${detail.instructionCount})` },
-    { id: 'config', label: '路径' },
+    { id: 'overview', label: t('skills.projectResources.overview') },
+    { id: 'skills', label: `Skills (${skillCount})` },
+    { id: 'mcp', label: `MCP (${mcpCount})` },
+    { id: 'plugins', label: `Plugins (${pluginCount})` },
+    { id: 'instructions', label: `${t('skills.projectResources.instructions')} (${instructions.length})` },
+    { id: 'config', label: t('skills.projectResources.paths') },
   ]
   if (conversationMigration) tabs.push({ id: 'conversations', label: t('skills.conversationMigration.tab') })
-  const visibleAgents = agentFilter === 'all'
-    ? detail.agents
-    : detail.agents.filter((agent) => agent.agentId === agentFilter)
   const health = [...detail.health, ...visibleAgents.flatMap((agent) => agent.health)].filter((issue) => issue.message !== scanError)
 
   useLayoutEffect(() => {
@@ -337,14 +336,19 @@ function ProjectDetailView({
             : <span className="sm2__project-copy-error" role="alert">{t('skills.projectPath.copyFailed', { error: copyFeedback.error })}</span>)}
         </div>
         <div className="sm2__project-agent-chips">
-          <button className={agentFilter === 'all' ? 'active' : ''} onClick={() => onAgentFilter('all')}>
-            全部
+          <button
+            className={!activeAgent ? 'active' : ''}
+            aria-pressed={!activeAgent}
+            onClick={() => setSelection({ ...selection, filtered: false })}
+          >
+            {t('skills.projectLibrary.allAgents')}
           </button>
           {detail.agents.map((agent) => (
             <button
               key={agent.agentId}
-              className={agentFilter === agent.agentId ? 'active' : ''}
-              onClick={() => onAgentFilter(agent.agentId)}
+              className={activeAgent === agent ? 'active' : ''}
+              aria-pressed={activeAgent === agent}
+              onClick={() => setSelection({ id: agent.agentId, filtered: true })}
             >
               <AgentIconBadge iconKey={agent.iconKey} title={agent.displayName} size={18} />
               {agent.displayName}
@@ -362,7 +366,7 @@ function ProjectDetailView({
           >
             <span aria-hidden="true">{pinned ? '★ ' : '☆ '}</span>{t(pinned ? 'skills.projectLibrary.favorited' : 'skills.projectLibrary.favorite')}
           </button>
-          {local && <SkillPathButton path={detail.rootPath} disabled={projectDetailLoading}>打开</SkillPathButton>}
+          {local && <SkillPathButton path={detail.rootPath} disabled={projectDetailLoading}>{t('skills.projectResources.open')}</SkillPathButton>}
           <button type="button" className="sm2__btn" aria-disabled={copying || undefined} onClick={() => void copyDirectory()}>{t('skills.projectPath.copy')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading || scanning} onClick={() => void scanProject()}>{scanning ? t('skills.projectActivity.scanning') : t('skills.projectActivity.scan')}</button>
           <button className="sm2__btn" disabled={projectDetailLoading} onClick={() => setEditingPath(true)}>{t('skills.projectPath.change')}</button>
@@ -393,19 +397,24 @@ function ProjectDetailView({
       {scanError && <div className="sm2__error" role="alert">{t('skills.projectActivity.scanFailed', { error: scanError })}</div>}
       {health.length > 0 && (
         <div className="sm2__notice sm2__notice--warn">
-          {health.map((issue) => issue.message).join('；')}
+          {health.map((issue) => issue.message).join(' · ')}
         </div>
       )}
 
       <div className="sm2__project-stat-grid">
-        <ProjectStat value={detail.detectedAgentCount} label="Agent" />
-        <ProjectStat value={detail.skillCount} label="Skills" />
-        <ProjectStat value={detail.mcpCount} label="MCP" />
-        <ProjectStat value={detail.pluginCount} label="Plugins" />
-        <ProjectStat value={detail.instructionCount} label="指令文件" />
+        <ProjectStat value={visibleAgents.length} label="Agent" />
+        <ProjectStat value={skillCount} label="Skills" />
+        <ProjectStat value={mcpCount} label="MCP" />
+        <ProjectStat value={pluginCount} label="Plugins" />
+        <ProjectStat value={instructions.length} label={t('skills.projectResources.instructions')} />
       </div>
 
-      <ProjectInstallPanel detail={detail} />
+      <ProjectInstallPanel
+        detail={detail}
+        targets={targets}
+        target={target}
+        onTargetChange={(id) => setSelection({ ...selection, id })}
+      />
       {detail.skillLock && (
         <ProjectSkillLockPanel
           key={detail.id + ':' + detail.skillLock.revision}
@@ -419,7 +428,7 @@ function ProjectDetailView({
           <button
             key={item.id}
             className={`sm2__subtab${tab === item.id ? ' sm2__subtab--active' : ''}`}
-            onClick={() => onTab(item.id)}
+            onClick={() => setTab(item.id)}
           >
             {item.label}
           </button>
@@ -435,7 +444,7 @@ function ProjectDetailView({
         {tab === 'skills' && <ProjectSkills projectId={detail.id} agents={visibleAgents} />}
         {tab === 'mcp' && <ProjectMcp agents={visibleAgents} />}
         {tab === 'plugins' && <ProjectPlugins agents={visibleAgents} />}
-        {tab === 'instructions' && <ProjectInstructions detail={detail} agentFilter={agentFilter} />}
+        {tab === 'instructions' && <ProjectInstructions files={instructions} agents={visibleAgents} />}
         {tab === 'config' && <ProjectConfig agents={visibleAgents} />}
         {tab === 'conversations' && conversationMigration && <ProjectConversationMigration projectId={detail.id} rootPath={detail.rootPath} />}
       </div>
@@ -443,99 +452,114 @@ function ProjectDetailView({
   )
 }
 
-function ProjectInstallPanel({ detail }: { detail: ProjectDetail }) {
+function ProjectInstallPanel({ detail, targets, target, onTargetChange }: {
+  detail: ProjectDetail
+  targets: ProjectTarget[]
+  target: ProjectTarget | undefined
+  onTargetChange: (id: string) => void
+}) {
+  const { t } = useTranslation()
   const state = useSkillStoreV2()
-  const agentChoices = useMemo(() => {
-    if (detail.agents.length > 0) {
-      return detail.agents.map((agent) => ({ agentId: agent.agentId, displayName: agent.displayName }))
-    }
-    return [
-      { agentId: 'codex', displayName: 'Codex' },
-      { agentId: 'claude-code', displayName: 'Claude Code' },
-    ]
-  }, [detail.agents])
-  const [selectedAgentId, setAgentId] = useState(agentChoices[0]?.agentId ?? 'codex')
   const [selectedSkillId, setSkillId] = useState('')
   const [selectedPackId, setPackId] = useState('')
   const [mode, setMode] = useState<'link' | 'copy'>(state.settings?.defaultDistributeMode || 'link')
-  const [busy, setBusy] = useState(false)
-  const agentId = agentChoices.find((agent) => agent.agentId === selectedAgentId)?.agentId ?? agentChoices[0]?.agentId ?? 'codex'
-  const skillId = state.skills.find((skill) => skill.id === selectedSkillId)?.id ?? state.skills[0]?.id ?? ''
-  const packId = state.packs.find((pack) => pack.id === selectedPackId)?.id ?? state.packs[0]?.id ?? ''
+  const [feedback, setFeedback] = useState<{
+    status: 'applying' | 'applied' | 'failed'
+    name: string
+    agent: string
+    error?: string
+  } | null>(null)
+  const busy = feedback?.status === 'applying'
+  const skill = state.skills.find((item) => item.id === selectedSkillId) ?? state.skills[0]
+  const pack = state.packs.find((item) => item.id === selectedPackId) ?? state.packs[0]
 
-  const install = async (apply: () => Promise<ProjectDetail>) => {
+  const install = async (kind: 'skill' | 'pack') => {
+    const item = kind === 'skill' ? skill : pack
+    if (!target || !item || busy) return
     const view = captureProjectView(detail.id)
     if (!view.isSelected()) return
-    setBusy(true)
+    const operation = { name: item.name || item.id, agent: target.displayName }
+    setFeedback({ ...operation, status: 'applying' })
     state.setError(null)
     try {
-      await apply()
+      if (kind === 'skill') {
+        await skillApiV2.installCenterSkillsToProject(detail.id, detail.rootPath, target.agentId, [item.id], mode)
+      } else {
+        await skillApiV2.installSkillPackToProject(detail.id, detail.rootPath, target.agentId, item.id, mode)
+      }
+      if (view.isSelected()) setFeedback({ ...operation, status: 'applied' })
       if (view.isRuntimeCurrent()) await state.refreshProject(detail.id)
     } catch (e) {
-      if (view.isSelected()) state.setError(String(e))
-    } finally {
-      setBusy(false)
+      if (view.isSelected()) setFeedback({ ...operation, status: 'failed', error: String(e) })
     }
   }
-
-  const installSkill = () => install(() => skillApiV2.installCenterSkillsToProject(detail.id, detail.rootPath, agentId, [skillId], mode))
-  const applyPack = () => install(() => skillApiV2.installSkillPackToProject(detail.id, detail.rootPath, agentId, packId, mode))
 
   return (
     <section className="sm2__project-install-panel">
       <div className="sm2__project-install-controls">
         <label>
-          <span>目标 Agent</span>
-          <select className="sm2__select" value={agentId} onChange={(event) => setAgentId(event.target.value)}>
-            {agentChoices.map((agent) => (
+          <span>{t('skills.projectResources.target')}</span>
+          <select className="sm2__select" value={target?.agentId ?? ''} title={target?.displayName} onChange={(event) => onTargetChange(event.target.value)}>
+            {!target && <option value="" disabled>{t('skills.projectResources.chooseTarget')}</option>}
+            {targets.map((agent) => (
               <option key={agent.agentId} value={agent.agentId}>{agent.displayName}</option>
             ))}
           </select>
         </label>
         <label>
-          <span>模式</span>
-          <select className="sm2__select" value={mode} onChange={(event) => setMode(event.target.value as 'link' | 'copy')}>
-            <option value="link">链接</option>
-            <option value="copy">复制</option>
+          <span>{t('skills.projectResources.mode')}</span>
+          <select className="sm2__select" value={mode} disabled={busy} onChange={(event) => setMode(event.target.value as 'link' | 'copy')}>
+            <option value="link">{t('skills.mode.link')}</option>
+            <option value="copy">{t('skills.mode.copy')}</option>
           </select>
         </label>
         <div className="sm2__project-install-choice">
           <label>
-            <span>中心库 Skill</span>
-            <select className="sm2__select" value={skillId} onChange={(event) => setSkillId(event.target.value)} disabled={state.skills.length === 0}>
-              {state.skills.length === 0 ? (
-                <option value="">中心库为空</option>
+            <span>{t('skills.projectResources.skill')}</span>
+            <select className="sm2__select" value={skill?.id ?? ''} title={skill?.name || skill?.id} onChange={(event) => setSkillId(event.target.value)} disabled={busy || !skill}>
+              {!skill ? (
+                <option value="">{t('skills.projectResources.noSkills')}</option>
               ) : state.skills.map((skill) => (
                 <option key={skill.id} value={skill.id}>{skill.name || skill.id}</option>
               ))}
             </select>
           </label>
-          <button className="sm2__btn sm2__btn--primary" disabled={busy || !skillId} onClick={installSkill}>
-            安装 Skill
+          <button className="sm2__btn sm2__btn--primary" disabled={busy || !target || !skill} onClick={() => void install('skill')}>
+            {t('skills.projectResources.install')}
           </button>
         </div>
         <div className="sm2__project-install-choice">
           <label>
-            <span>技能包</span>
-            <select className="sm2__select" value={packId} onChange={(event) => setPackId(event.target.value)} disabled={state.packs.length === 0}>
-              {state.packs.length === 0 ? (
-                <option value="">暂无技能包</option>
+            <span>{t('skills.projectResources.pack')}</span>
+            <select className="sm2__select" value={pack?.id ?? ''} title={pack?.name} onChange={(event) => setPackId(event.target.value)} disabled={busy || !pack}>
+              {!pack ? (
+                <option value="">{t('skills.projectResources.noPacks')}</option>
               ) : state.packs.map((pack) => (
                 <option key={pack.id} value={pack.id}>{pack.name}</option>
               ))}
             </select>
           </label>
-          <button className="sm2__btn" disabled={busy || !packId} onClick={applyPack}>
-            应用技能包
+          <button className="sm2__btn" disabled={busy || !target || !pack} onClick={() => void install('pack')}>
+            {t('skills.projectResources.applyPack')}
           </button>
         </div>
       </div>
+      {!target && <p role="status" className="sm2__notice sm2__notice--warn">{t('skills.projectResources.targetUnavailable')}</p>}
+      {feedback && (
+        <p
+          role={feedback.status === 'failed' ? 'alert' : 'status'}
+          className={feedback.status === 'failed' ? 'sm2__error' : `sm2__notice sm2__notice--${busy ? 'info' : 'ok'}`}
+        >
+          {t(`skills.projectResources.${feedback.status}`, feedback)}
+        </p>
+      )}
     </section>
   )
 }
 
 function ProjectOverview({ agents }: { agents: ProjectAgentDetail[] }) {
-  if (agents.length === 0) return <div className="sm2__empty sm2__empty--compact">没有检测到项目级 Agent 配置</div>
+  const { t } = useTranslation()
+  if (agents.length === 0) return <div className="sm2__empty sm2__empty--compact">{t('skills.projectResources.noAgents')}</div>
   return (
     <section className="sm2__panel sm2__project-matrix">
       <div className="sm2__project-matrix-head">
@@ -543,7 +567,7 @@ function ProjectOverview({ agents }: { agents: ProjectAgentDetail[] }) {
         <span>Skills</span>
         <span>MCP</span>
         <span>Plugins</span>
-        <span>配置</span>
+        <span>{t('skills.projectResources.configuration')}</span>
       </div>
       {agents.map((agent) => (
         <div key={agent.agentId} className="sm2__project-matrix-row">
@@ -551,7 +575,7 @@ function ProjectOverview({ agents }: { agents: ProjectAgentDetail[] }) {
           <span>{agent.skills.length}</span>
           <span>{agent.mcpServers.length}</span>
           <span>{agent.plugins.length}</span>
-          <code>{agent.configPaths[0] || agent.skillsDirs[0] || '未检测'}</code>
+          <code>{agent.configPaths[0] || agent.skillsDirs[0] || t('skills.projectResources.notDetected')}</code>
         </div>
       ))}
     </section>
@@ -559,6 +583,7 @@ function ProjectOverview({ agents }: { agents: ProjectAgentDetail[] }) {
 }
 
 function ProjectSkills({ projectId, agents }: { projectId: string; agents: ProjectAgentDetail[] }) {
+  const { t } = useTranslation()
   const state = useSkillStoreV2()
   const [importing, setImporting] = useState<string | null>(null)
   const skills = agents.flatMap((agent) => agent.skills.map((skill) => ({ agent, skill })))
@@ -580,7 +605,7 @@ function ProjectSkills({ projectId, agents }: { projectId: string; agents: Proje
       if (!view.isRuntimeCurrent()) return
       if (preview.blockers.length > 0) {
         if (view.isSelected()) {
-          state.setError(preview.blockers.map((blocker) => blocker.reason || `${blocker.proposedSkillId} 无法导入`).join('；'))
+          state.setError(preview.blockers.map((blocker) => blocker.reason || t('skills.projectResources.importFailed', { name: blocker.proposedSkillId })).join(' · '))
         }
         return
       }
@@ -599,7 +624,7 @@ function ProjectSkills({ projectId, agents }: { projectId: string; agents: Proje
     }
   }
 
-  if (skills.length === 0) return <div className="sm2__empty sm2__empty--compact">没有项目级 Skills</div>
+  if (skills.length === 0) return <div className="sm2__empty sm2__empty--compact">{t('skills.projectResources.emptySkills')}</div>
   return (
     <div className="sm2__project-skill-grid">
       {skills.map(({ agent, skill }) => {
@@ -610,15 +635,15 @@ function ProjectSkills({ projectId, agents }: { projectId: string; agents: Proje
               <AgentIconBadge iconKey={agent.iconKey} title={agent.displayName} size={24} />
               <div>
                 <strong>{skill.name || skill.id}</strong>
-                <span>{projectSkillStatusLabel(skill.status)}</span>
+                <span>{t(`skills.projectResources.status.${skill.status}`, { defaultValue: skill.status })}</span>
               </div>
             </div>
             {skill.description && <p>{skill.description}</p>}
             <code>{skill.path}</code>
             <div className="sm2__btn-row">
-              <SkillPathButton path={skill.path} action="reveal">定位</SkillPathButton>
+              <SkillPathButton path={skill.path} action="reveal">{t('skills.projectResources.reveal')}</SkillPathButton>
               <button className="sm2__btn sm2__btn--primary" disabled={importing === importKey} onClick={() => importSkill(agent, skill)}>
-                {importing === importKey ? '导入中…' : skill.status === 'centerDiff' ? '更新中心库' : '导入中心库'}
+                {t(importing === importKey ? 'skills.projectResources.importing' : skill.status === 'centerDiff' ? 'skills.projectResources.update' : 'skills.projectResources.import')}
               </button>
             </div>
           </article>
@@ -629,8 +654,9 @@ function ProjectSkills({ projectId, agents }: { projectId: string; agents: Proje
 }
 
 function ProjectMcp({ agents }: { agents: ProjectAgentDetail[] }) {
+  const { t } = useTranslation()
   const servers = agents.flatMap((agent) => agent.mcpServers.map((server) => ({ agent, server })))
-  if (servers.length === 0) return <div className="sm2__empty sm2__empty--compact">没有项目级 MCP 配置</div>
+  if (servers.length === 0) return <div className="sm2__empty sm2__empty--compact">{t('skills.projectResources.emptyMcp')}</div>
   return (
     <div className="sm2__project-object-list">
       {servers.map(({ agent, server }) => (
@@ -638,7 +664,7 @@ function ProjectMcp({ agents }: { agents: ProjectAgentDetail[] }) {
           <AgentIconBadge iconKey={agent.iconKey} title={agent.displayName} size={22} />
           <div>
             <strong>{server.name}</strong>
-            <span>{server.valid ? 'configured' : server.message}</span>
+            <span>{server.valid ? t('skills.projectResources.configured') : server.message}</span>
             <code>{[server.command, ...server.args].filter(Boolean).join(' ')}</code>
           </div>
         </div>
@@ -650,7 +676,7 @@ function ProjectMcp({ agents }: { agents: ProjectAgentDetail[] }) {
 function ProjectPlugins({ agents }: { agents: ProjectAgentDetail[] }) {
   const { t } = useTranslation()
   const plugins = agents.flatMap((agent) => agent.plugins.map((plugin) => ({ agent, plugin })))
-  if (plugins.length === 0) return <div className="sm2__empty sm2__empty--compact">没有项目级 Plugin 配置</div>
+  if (plugins.length === 0) return <div className="sm2__empty sm2__empty--compact">{t('skills.projectResources.emptyPlugins')}</div>
   return (
     <div className="sm2__project-object-list">
       {plugins.map(({ agent, plugin }) => (
@@ -658,7 +684,7 @@ function ProjectPlugins({ agents }: { agents: ProjectAgentDetail[] }) {
           <AgentIconBadge iconKey={agent.iconKey} title={agent.displayName} size={22} />
           <div>
             <strong>{plugin.name || plugin.id}</strong>
-            <span>{plugin.enabled === null ? t('skills.pluginManagement.unknownTag') : plugin.enabled ? '已启用' : '已禁用'}{plugin.source ? ` · ${plugin.source}` : ''}</span>
+            <span>{plugin.enabled === null ? t('skills.pluginManagement.unknownTag') : t(plugin.enabled ? 'skills.projectResources.enabled' : 'skills.projectResources.disabled')}{plugin.source ? ` · ${plugin.source}` : ''}</span>
             <code>{plugin.id}</code>
           </div>
         </div>
@@ -667,22 +693,22 @@ function ProjectPlugins({ agents }: { agents: ProjectAgentDetail[] }) {
   )
 }
 
-function ProjectInstructions({ detail, agentFilter }: { detail: ProjectDetail; agentFilter: string }) {
-  const files = agentFilter === 'all'
-    ? detail.instructions
-    : detail.instructions.filter((file) => file.agentId === agentFilter)
-  if (files.length === 0) return <div className="sm2__empty sm2__empty--compact">没有检测到指令文件</div>
+function ProjectInstructions({ files, agents }: { files: ProjectInstructionFile[]; agents: ProjectAgentDetail[] }) {
+  const { t } = useTranslation()
+  if (files.length === 0) return <div className="sm2__empty sm2__empty--compact">{t('skills.projectResources.emptyInstructions')}</div>
   return (
     <div className="sm2__project-object-list">
       {files.map((file) => (
         <div key={`${file.agentId}:${file.path}`} className="sm2__project-object-row">
           <AgentIconBadge iconKey={file.agentId} title={file.agentId} size={22} />
           <div>
-            <strong>{instructionLabel(file.agentId)}</strong>
-            <span>{file.bytes ? `${Math.round(file.bytes / 1024)} KB` : '已检测'}</span>
+            <strong>{t('skills.projectResources.agentInstructions', {
+              agent: agents.find((agent) => agent.agentId === file.agentId)?.displayName ?? file.agentId,
+            })}</strong>
+            <span>{file.bytes ? `${Math.round(file.bytes / 1024)} KB` : t('skills.projectResources.detected')}</span>
             <code>{file.path}</code>
           </div>
-          <SkillPathButton path={file.path}>打开</SkillPathButton>
+          <SkillPathButton path={file.path}>{t('skills.projectResources.open')}</SkillPathButton>
         </div>
       ))}
     </div>
@@ -690,13 +716,14 @@ function ProjectInstructions({ detail, agentFilter }: { detail: ProjectDetail; a
 }
 
 function ProjectConfig({ agents }: { agents: ProjectAgentDetail[] }) {
+  const { t } = useTranslation()
   const paths = agents.flatMap((agent) => [
-    ...agent.skillsDirs.map((path) => ({ agent, label: 'Skills 目录', path })),
-    ...agent.configPaths.map((path) => ({ agent, label: '配置', path })),
-    ...agent.mcpConfigPaths.map((path) => ({ agent, label: 'MCP 配置', path })),
-    ...agent.pluginConfigPaths.map((path) => ({ agent, label: 'Plugin 配置', path })),
+    ...agent.skillsDirs.map((path) => ({ agent, label: t('skills.projectResources.skillsDir'), path })),
+    ...agent.configPaths.map((path) => ({ agent, label: t('skills.projectResources.configuration'), path })),
+    ...agent.mcpConfigPaths.map((path) => ({ agent, label: t('skills.projectResources.mcpConfig'), path })),
+    ...agent.pluginConfigPaths.map((path) => ({ agent, label: t('skills.projectResources.pluginConfig'), path })),
   ])
-  if (paths.length === 0) return <div className="sm2__empty sm2__empty--compact">没有检测到项目级路径</div>
+  if (paths.length === 0) return <div className="sm2__empty sm2__empty--compact">{t('skills.projectResources.emptyPaths')}</div>
   return (
     <div className="sm2__project-object-list">
       {paths.map(({ agent, label, path }) => (
@@ -707,7 +734,7 @@ function ProjectConfig({ agents }: { agents: ProjectAgentDetail[] }) {
             <span>{agent.displayName}</span>
             <code>{path}</code>
           </div>
-          <SkillPathButton path={path} action="reveal">定位</SkillPathButton>
+          <SkillPathButton path={path} action="reveal">{t('skills.projectResources.reveal')}</SkillPathButton>
         </div>
       ))}
     </div>
@@ -721,21 +748,6 @@ function ProjectStat({ value, label }: { value: number; label: string }) {
       <span>{label}</span>
     </div>
   )
-}
-
-function projectSkillStatusLabel(status: string) {
-  const labels: Record<string, string> = {
-    projectOnly: '仅项目内',
-    centerSynced: '已同步中心库',
-    centerDiff: '与中心库不同',
-  }
-  return labels[status] || status
-}
-
-function instructionLabel(agentId: string) {
-  if (agentId === 'codex') return 'Codex 指令'
-  if (agentId === 'claude-code') return 'Claude 指令'
-  return '项目指令'
 }
 
 function formatDate(value: string) {

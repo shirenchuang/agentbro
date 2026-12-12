@@ -5707,6 +5707,45 @@ pub async fn get_chat_history(
         .map(|history| history.messages)
 }
 
+#[tauri::command]
+pub async fn get_chat_search_history(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<ParsedMessage>, String> {
+    if state.session_store.get_session(&session_id).is_none() {
+        return Err("Session not found".to_string());
+    }
+    if let Some(path) = resolve_transcript_path_for_session(&state, &session_id) {
+        // A separate reader leaves the live watcher's offset and bounded tail untouched.
+        return tokio::task::spawn_blocking(move || {
+            crate::hooks::conversation_parser::ConversationParser::new(path)
+                .parse_full()
+                .map(searchable_messages)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    parse_session_messages_for_command(&state, &session_id, true)
+        .await
+        .map(|history| searchable_messages(history.messages))
+}
+
+fn searchable_messages(mut messages: Vec<ParsedMessage>) -> Vec<ParsedMessage> {
+    messages.retain_mut(|message| {
+        message.blocks.retain(|block| {
+            matches!(
+                block,
+                MessageBlock::Text { .. }
+                    | MessageBlock::ToolUse { .. }
+                    | MessageBlock::ToolResult { .. }
+            )
+        });
+        !message.blocks.is_empty()
+    });
+    messages
+}
+
 const MAX_TAIL_LIMIT: usize = 500;
 
 #[tauri::command]
@@ -7536,6 +7575,41 @@ mod tests {
         );
         assert_eq!(response["scope"], "session");
         assert!(response["permissions"].get("network").is_some());
+    }
+
+    #[test]
+    fn chat_search_keeps_early_text_and_complete_tool_results_without_media() {
+        let mut history: Vec<_> = (0..550)
+            .map(|index| {
+                super::parsed_text_message(
+                    index.to_string(),
+                    ChatRole::User,
+                    None,
+                    &format!("line {index}"),
+                )
+            })
+            .collect();
+        history[0].blocks.push(MessageBlock::Image {
+            source: "data:image".into(),
+        });
+        history[1].blocks = vec![MessageBlock::Thinking {
+            thinking: "hidden".into(),
+        }];
+        let output = format!("{}needle", "x".repeat(1500));
+        history[2].blocks = vec![MessageBlock::ToolResult {
+            tool_use_id: "read".into(),
+            content: Some(output.clone()),
+            is_error: true,
+        }];
+
+        let filtered = super::searchable_messages(history);
+        assert_eq!(filtered.len(), 549);
+        assert!(
+            matches!(&filtered[0].blocks[..], [MessageBlock::Text { text }] if text == "line 0")
+        );
+        assert!(
+            matches!(&filtered[1].blocks[..], [MessageBlock::ToolResult { content: Some(text), .. }] if text == &output)
+        );
     }
 
     #[test]

@@ -16,12 +16,13 @@ import {
   endPetDrag,
   isCursorInWindowZones,
   isTauri,
-  jumpToTerminal,
   openSettingsWindow,
   sendMessage,
   setNotchIgnoreCursorEvents,
   startPetDrag,
 } from '../../services/tauriApi'
+import { jumpFromIsland } from '../../services/islandCommands'
+import { IslandActionError } from './IslandActionError'
 import { useConfigStore } from '../../stores/configStore'
 import { selectActivePet, usePetStore } from '../../stores/petStore'
 import { useUpdateStore } from '../../stores/updateStore'
@@ -622,10 +623,6 @@ export function PetSurface({ sessions, scale, hidden }: PetSurfaceProps) {
     })
   }
 
-  const openSessionInTerminal = (sessionId: string) => {
-    void jumpToTerminal(sessionId).catch((err) => console.warn('[PetSurface] jumpToTerminal:', err))
-  }
-
   const openSessionDetail = (sessionId: string) => {
     clearPanelLeaveTimer()
     setSelectedSessionId(sessionId)
@@ -643,6 +640,7 @@ export function PetSurface({ sessions, scale, hidden }: PetSurfaceProps) {
       style={{ '--pet-scale': displayScale } as CSSProperties}
     >
       <div className="pet-surface__stage">
+        <IslandActionError />
         {showHud && (
           <PetSessionPanel
             sessions={sortedSessions}
@@ -660,7 +658,7 @@ export function PetSurface({ sessions, scale, hidden }: PetSurfaceProps) {
               setHasInputDraft(false)
               useSessionStore.getState().setActiveSession(null)
             }}
-            onJumpToTerminal={openSessionInTerminal}
+            onJumpToTerminal={jumpFromIsland}
             onSelectSession={openSessionDetail}
             onInputDraftStateChange={setHasInputDraft}
             hoverHandlers={panelHoverHandlers}
@@ -981,7 +979,7 @@ function PetBlockingOverlay({
           key={overlay.id}
           overlay={overlay}
           session={session}
-          onJumpToTerminal={() => jumpToTerminal(session.id).catch((error) => console.warn('[PetSurface] jumpToTerminal:', error))}
+          onJumpToTerminal={() => jumpFromIsland(session.id)}
           onDismiss={onClose}
           onShowSessions={showSessions}
           sessionCount={sessionCount}
@@ -1045,7 +1043,7 @@ function PetMessageToast({
 
   const showSessions = sessionCount > 1 ? onShowSessions : undefined
   const jumpToSessionTerminal = () => {
-    void jumpToTerminal(session.id).catch((error) => console.warn('[PetSurface] jumpToTerminal:', error))
+    jumpFromIsland(session.id)
   }
 
   return (

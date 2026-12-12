@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open as openDialog, ask as askDialog } from '@tauri-apps/plugin-dialog'
+import { saveSoundPreference, type SoundPreferenceKey } from '../../../services/soundPreferences'
 import { useConfigStore } from '../../../stores/configStore'
 import type { SoundChoice, SoundRule } from '../../../stores/configStore'
 import { useThemeStore, COLOR_THEMES } from '../../../stores/themeStore'
@@ -19,9 +20,9 @@ import {
 } from '../../../utils/keyboardShortcuts'
 import {
   listDisplays, isTauri,
-  setSoundVolume, setSoundEnabled, setSoundPack, setProbeSessionFilter, setDisplayId, repositionNotch,
+  setDisplayId, repositionNotch,
   previewIslandLayout, clearIslandLayoutPreview,
-  setSoundQuietHours, setSoundEventRule, previewSound, importCustomSound as importCustomSoundFile, importSoundPack, setCustomSounds,
+  setSoundEventRule, previewSound, importCustomSound as importCustomSoundFile, importSoundPack, setCustomSounds,
   registerGlobalShortcut, setGlobalActionShortcuts, setIslandFeatureFlags, setIslandSurfaceOptions,
   setActiveBackendTheme,
   runHookDoctor, uninstallAllHooks,
@@ -564,18 +565,30 @@ function OverviewTab() {
     config.updateConfig('noSessionsHideDelay', preset.noSessionsHideDelay)
   }
 
-  const resetIslandDefaults = () => {
+  const [resetStatus, setResetStatus] = useState<'idle' | 'saving' | 'error'>('idle')
+  const resetIslandDefaults = async () => {
+    setResetStatus('saving')
     config.resetIslandDefaults()
-    setSoundEnabled(true)
-    setSoundVolume(80)
-    setSoundPack('synth')
-    setProbeSessionFilter(false)
-    setSoundQuietHours(false, '22:00', '08:00')
-    setDisplayId('auto')
-      .then(() => repositionNotch('auto', 0))
-      .catch((e) => console.error('Failed to reset island position:', e))
-    resetPetPosition()
-      .catch((e) => console.error('Failed to reset pet position:', e))
+    const defaults = useConfigStore.getState()
+    let failed = false
+    // These commands each save a full config snapshot. Concurrent resets can overwrite one another.
+    for (const key of ['soundEnabled', 'volume', 'soundPack', 'probeSessionFilter', 'quietHours'] as const) {
+      if (!await saveSoundPreference(key, defaults[key], config[key])) failed = true
+    }
+    try {
+      await setDisplayId('auto')
+      await repositionNotch('auto', 0)
+    } catch (error) {
+      console.error('Failed to reset island position:', error)
+      failed = true
+    }
+    try {
+      await resetPetPosition()
+    } catch (error) {
+      console.error('Failed to reset pet position:', error)
+      failed = true
+    }
+    setResetStatus(failed ? 'error' : 'idle')
   }
 
   return (
@@ -634,10 +647,13 @@ function OverviewTab() {
 
       <SettingGroup>
         <SettingRow label={t('settings.islandResetDefaults')} description={t('settings.islandResetDefaultsDesc')}>
-          <GlassButton variant="secondary" onClick={resetIslandDefaults}>
+          <GlassButton variant="secondary" onClick={resetIslandDefaults} disabled={resetStatus === 'saving'}>
             {t('settings.reset')}
           </GlassButton>
         </SettingRow>
+        {resetStatus === 'error' && (
+          <div className="sound-import-status sound-import-status--error" role="alert">{t('settings.islandResetFailed')}</div>
+        )}
       </SettingGroup>
 
       <SettingGroup>
@@ -1394,6 +1410,14 @@ function AgentDefaultPetButton({ agentName, registry, map, onChange }: AgentDefa
 function SoundTab() {
   const { t } = useTranslation()
   const config = useConfigStore()
+  const [failedPreference, setFailedPreference] = useState<SoundPreferenceKey | null>(null)
+  const savePreference = async <K extends SoundPreferenceKey>(key: K, value: (typeof config)[K]) => {
+    const saved = await saveSoundPreference(key, value)
+    setFailedPreference(current => saved ? (current === key ? null : current) : key)
+  }
+  const saveWarning = (
+    <div className="sound-import-status sound-import-status--error" role="alert">{t('settings.soundSaveFailed')}</div>
+  )
   const [soundImportNotice, setSoundImportNotice] = useState<{ tone: 'success' | 'error'; message: string } | null>(null)
   const [soundPackImporting, setSoundPackImporting] = useState(false)
   const sessionEvents = config.soundEvents.filter((e) => e.group === 'session')
@@ -1576,19 +1600,17 @@ function SoundTab() {
     <>
       <SettingGroup>
         <SettingRow label={t('settings.enableSounds')} description={t('settings.enableSoundsDesc')}>
-          <Toggle checked={config.soundEnabled} onChange={(v) => { config.updateConfig('soundEnabled', v); setSoundEnabled(v) }} />
+          <Toggle checked={config.soundEnabled} onChange={(v) => savePreference('soundEnabled', v)} />
         </SettingRow>
         <SettingRow label={t('settings.volume')}>
           <Slider value={config.volume} min={0} max={100}
-            onCommit={(v) => { config.updateConfig('volume', v); setSoundVolume(v) }} unit="%" />
+            onCommit={(v) => savePreference('volume', v)} unit="%" />
         </SettingRow>
         <SettingRow label={t('settings.soundPack')} description={t('settings.soundPackDesc')}>
           <Dropdown value={config.soundPack} options={soundPackOptions}
-            onChange={(v) => {
-              config.updateConfig('soundPack', v as 'eight-bit' | 'subtle' | 'synth' | 'system' | 'none' | 'custom')
-              setSoundPack(v)
-            }} minWidth={130} />
+            onChange={(v) => savePreference('soundPack', v as typeof config.soundPack)} minWidth={130} />
         </SettingRow>
+        {(failedPreference === 'soundEnabled' || failedPreference === 'volume' || failedPreference === 'soundPack') && saveWarning}
       </SettingGroup>
 
       <SettingGroup label={t('settings.sessionEvents')}>
@@ -1635,9 +1657,7 @@ function SoundTab() {
           <Toggle checked={config.quietHours.enabled}
             onChange={(v) => {
               const next = { ...config.quietHours, enabled: v }
-              config.updateConfig('quietHours', next)
-              setSoundQuietHours(next.enabled, next.start, next.end)
-                .catch((e) => console.error('Failed to set quiet hours:', e))
+              void savePreference('quietHours', next)
             }} />
         </SettingRow>
         {config.quietHours.enabled && (
@@ -1646,31 +1666,26 @@ function SoundTab() {
               <input type="time" className="glass-input" value={config.quietHours.start}
                 onChange={(e) => {
                   const next = { ...config.quietHours, start: e.target.value }
-                  config.updateConfig('quietHours', next)
-                  setSoundQuietHours(next.enabled, next.start, next.end)
-                    .catch((err) => console.error('Failed to set quiet hours:', err))
+                  void savePreference('quietHours', next)
                 }} style={{ minWidth: 120 }} />
             </SettingRow>
             <SettingRow label={t('settings.quietHoursEnd', { defaultValue: 'End Time' })} description={config.quietHours.end}>
               <input type="time" className="glass-input" value={config.quietHours.end}
                 onChange={(e) => {
                   const next = { ...config.quietHours, end: e.target.value }
-                  config.updateConfig('quietHours', next)
-                  setSoundQuietHours(next.enabled, next.start, next.end)
-                    .catch((err) => console.error('Failed to set quiet hours:', err))
+                  void savePreference('quietHours', next)
                 }} style={{ minWidth: 120 }} />
             </SettingRow>
           </>
         )}
+        {failedPreference === 'quietHours' && saveWarning}
       </SettingGroup>
 
       <SettingGroup>
         <SettingRow label={t('settings.probeFilter')} description={t('settings.probeFilterDesc')}>
-          <Toggle checked={config.probeSessionFilter} onChange={(v) => {
-            config.updateConfig('probeSessionFilter', v)
-            setProbeSessionFilter(v)
-          }} />
+          <Toggle checked={config.probeSessionFilter} onChange={(v) => savePreference('probeSessionFilter', v)} />
         </SettingRow>
+        {failedPreference === 'probeSessionFilter' && saveWarning}
       </SettingGroup>
     </>
   )

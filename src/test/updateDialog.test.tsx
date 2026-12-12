@@ -118,6 +118,27 @@ describe('UpdateDialog non-blocking download', () => {
     expect(props.onMinimize).not.toHaveBeenCalled()
   })
 
+  it('offers a selectable download URL or Homebrew command after a failed handoff', () => {
+    const props = baseProps()
+    const url = 'https://example.org/installer.exe'
+    const { rerender } = render(<UpdateDialog {...props} status="available" manualDownloadUrl={url} error="Browser missing" />)
+    expect(screen.getByRole('alert')).toHaveTextContent('update.openFailed')
+    expect(screen.getByText(url)).toHaveClass('selectable')
+
+    rerender(<UpdateDialog {...props} status="available" installChannel="homebrew" error="Clipboard denied" />)
+    expect(screen.getByRole('alert')).toHaveTextContent('update.copyFailed')
+    expect(screen.getByText('brew upgrade --cask agentbro')).toHaveClass('selectable')
+  })
+
+  it('reveals a failed restart even when minimized and keeps retry available', () => {
+    const props = baseProps()
+    render(<UpdateDialog {...props} status="ready" minimized error="Restart denied" />)
+
+    expect(screen.getByRole('alert')).toHaveTextContent('update.restartFailed')
+    fireEvent.click(screen.getByRole('button', { name: 'Restart Now' }))
+    expect(props.onInstall).toHaveBeenCalledOnce()
+  })
+
   it('keeps the ready hint outside the scrollable release notes area', () => {
     const props = baseProps()
     const { container } = render(<UpdateDialog {...props} status="ready" downloadProgress={null} />)

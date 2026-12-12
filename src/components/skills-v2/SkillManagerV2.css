@@ -5854,16 +5854,26 @@
 }
 
 .sm2__project-stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
 .sm2__project-stat {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 11px 12px;
   border: 1px solid var(--border, rgba(15, 23, 42, 0.08));
   border-radius: 8px;
   background: var(--card-bg, rgba(248, 250, 252, 0.78));
+}
+
+@container (max-width: 490px) {
+  .sm2__project-stat {
+    flex-basis: 28%;
+  }
 }
 
 .sm2__project-stat strong {
@@ -5884,6 +5894,11 @@
   border: 1px solid var(--border, rgba(15, 23, 42, 0.08));
   border-radius: 8px;
   background: var(--card-bg, rgba(248, 250, 252, 0.78));
+}
+
+.sm2__project-install-panel > p {
+  margin: 10px 0 0;
+  overflow-wrap: anywhere;
 }
 
 .sm2__project-skill-lock {
