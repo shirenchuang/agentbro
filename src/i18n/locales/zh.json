@@ -1,5 +1,15 @@
 {
   "notch": {
+    "sessionSearch": {
+      "label": "搜索会话",
+      "placeholder": "搜索项目、Agent 或会话",
+      "clear": "清空搜索",
+      "pending": "待处理",
+      "attention": "待处理会话 {{count}} 个",
+      "noMatches": "没有匹配的会话",
+      "caughtUp": "待处理会话已清空",
+      "reset": "显示全部"
+    },
     "waitingForSessions": "等待会话...",
     "slogan": "让 Agent 更好用",
     "noSessionInFocus": "当前焦点终端没有会话。",

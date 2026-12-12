@@ -1,5 +1,15 @@
 {
   "notch": {
+    "sessionSearch": {
+      "label": "세션 검색",
+      "placeholder": "프로젝트, 에이전트 또는 세션",
+      "clear": "검색어 지우기",
+      "pending": "확인 필요",
+      "attention": "확인이 필요한 세션 {{count}}개",
+      "noMatches": "일치하는 세션이 없습니다",
+      "caughtUp": "확인이 필요한 세션이 없습니다",
+      "reset": "모두 보기"
+    },
     "waitingForSessions": "세션을 기다리는 중...",
     "slogan": "Agent를 더 쓰기 쉽게",
     "noSessionInFocus": "포커스된 터미널에 세션이 없습니다.",

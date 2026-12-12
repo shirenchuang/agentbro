@@ -1265,6 +1265,26 @@ describe('NotchPanel island shell', () => {
     expect(useSessionStore.getState().sessions.s2.chatHistory).toEqual([])
   })
 
+  it('keeps search keys inside the list and opens the matching session without answering the pending request', async () => {
+    mountIsland(null, { sessionTitle: 'Waiting task', phase: 'waiting_approval', pendingPermission: { toolName: 'Read', toolInput: '{}' } })
+    const current = useSessionStore.getState().sessions.s1
+    const other = session({ id: 's2', sessionTitle: 'Second task' })
+    act(() => useSessionStore.setState({ sessions: { s1: current, s2: other }, sessionList: [current, other] }))
+    const input = screen.getByRole('searchbox')
+    input.focus()
+    fireEvent.change(input, { target: { value: 'second' } })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    expect(input).toHaveValue('')
+    fireEvent.change(input, { target: { value: 'second' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(useSessionStore.getState().panelState).toBe('hover')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(tauriMocks.respondPermission).not.toHaveBeenCalled()
+    expect(await screen.findByRole('button', { name: 'notch.back' })).toHaveFocus()
+    expect(useSessionStore.getState().activeSessionId).toBe('s2')
+  })
+
   it.each(['Escape', 'Back'])('restores the original session title after a keyboard %s and list reordering', async (exit) => {
     const keyboard = userEvent.setup()
     useConfigStore.setState({ maxVisibleSessions: 1 })
@@ -3164,6 +3184,33 @@ describe('NotchPanel island shell', () => {
 
     expect(tauriMocks.jumpToTerminal).toHaveBeenCalledWith('s1')
     expect(useSessionStore.getState().activeOverlay).toBeNull()
+  })
+
+  it('keeps the panel open while typing a session search and allows it to collapse after leaving search', async () => {
+    mockIslandTimeouts()
+    try {
+      useConfigStore.setState({ autoCollapse: true, collapseDelay: 300 })
+      mountIsland()
+      const other = session({ id: 's2', project: 'Other project' })
+      act(() => useSessionStore.getState().replaceAllSessions([session(), other]))
+      const hitbox = screen.getByRole('region', { name: 'AgentBro' }).parentElement!
+      const input = screen.getByRole('searchbox')
+      await act(async () => { vi.advanceTimersByTime(1500) })
+      fireEvent.pointerLeave(hitbox)
+      input.focus()
+      fireEvent.change(input, { target: { value: 'other' } })
+      await act(async () => { vi.advanceTimersByTime(500) })
+      expect(useSessionStore.getState().panelState).toBe('hover')
+      fireEvent.keyDown(input, { key: 'Escape' })
+      fireEvent.keyDown(input, { key: 'Escape' })
+      expect(input).not.toHaveFocus()
+      fireEvent.pointerLeave(hitbox)
+      await act(async () => { vi.advanceTimersByTime(500) })
+      expect(useSessionStore.getState().panelState).toBe('collapsed')
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
   })
 
   it('auto-collapses after the cursor leaves the detail view', async () => {

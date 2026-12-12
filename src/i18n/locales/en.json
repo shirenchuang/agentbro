@@ -1,5 +1,15 @@
 {
   "notch": {
+    "sessionSearch": {
+      "label": "Search sessions",
+      "placeholder": "Project, Agent or session",
+      "clear": "Clear search",
+      "pending": "Needs you",
+      "attention": "Sessions needing attention ({{count}})",
+      "noMatches": "No matching sessions",
+      "caughtUp": "All caught up",
+      "reset": "Show all"
+    },
     "waitingForSessions": "Waiting for sessions...",
     "slogan": "Make agents easier to use",
     "noSessionInFocus": "No session in focused terminal.",

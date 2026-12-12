@@ -1,5 +1,15 @@
 {
   "notch": {
+    "sessionSearch": {
+      "label": "Oturumları ara",
+      "placeholder": "Proje, aracı veya oturum",
+      "clear": "Aramayı temizle",
+      "pending": "İlgi gerekli",
+      "attention": "İlgi gerektiren oturumlar ({{count}})",
+      "noMatches": "Eşleşen oturum yok",
+      "caughtUp": "İlgi gerektiren oturum kalmadı",
+      "reset": "Tümünü göster"
+    },
     "waitingForSessions": "Oturumlar bekleniyor...",
     "slogan": "Agentleri daha kullanışlı yap",
     "noSessionInFocus": "Odaktaki terminalde oturum yok.",
