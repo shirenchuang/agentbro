@@ -7,6 +7,8 @@ import remarkGfm from 'remark-gfm'
 import type { DiffContent, OverlayItem, PermissionRequest, SessionNotice, SessionState, SubagentInfo, TaskInfo } from '../../types/agent'
 import { computePriority } from '../../types/priority'
 import { PixelIndicator } from './PixelIndicator'
+import { PlanComments, PlanCommentToggle } from './PlanComments'
+import { usePlanReview } from '../../hooks/usePlanReview'
 import { MascotRouter } from './mascots'
 import { useConfigStore } from '../../stores/configStore'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planKey, planReplyError, questionKey, questionReplyError, useSessionStore } from '../../stores/sessionStore'
@@ -1066,19 +1068,17 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
 
 function InlinePlanPreview({ session }: { session: SessionState }) {
   const { t } = useTranslation()
-  const [feedback, setFeedback] = useState('')
+  const review = usePlanReview(session.id, session)
   const error = useSessionStore((state) => planReplyError(state, session.id, session))
   if (!session.planTitle && !session.planContent) return null
   const permissions = session.planPermissions || []
-  const trimmedFeedback = feedback.trim()
 
   const submitPlan = (mode: string, message?: string) => {
     void answerDisplayedPlan(session.id, session, mode, message)
   }
 
   const submitFeedback = () => {
-    if (!trimmedFeedback) return
-    submitPlan('feedback', trimmedFeedback)
+    if (review.message) submitPlan('feedback', review.message)
   }
 
   return (
@@ -1092,13 +1092,16 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
         <div className="hover-list__inline-plan-title">
           {session.planTitle || 'Plan'}
         </div>
+        <PlanCommentToggle review={review} />
         <span className="hover-list__inline-plan-badge">{t('notch.plan', { defaultValue: 'Plan' })}</span>
       </div>
       {session.planContent && (
         <div className="hover-list__inline-plan-content">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ExternalLink }}>
-            {formatPlanMarkdown(session.planContent)}
-          </ReactMarkdown>
+          {review.open ? <PlanComments review={review} /> : (
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ExternalLink }}>
+              {formatPlanMarkdown(session.planContent)}
+            </ReactMarkdown>
+          )}
         </div>
       )}
       {permissions.length > 0 && (
@@ -1124,16 +1127,16 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
       <div className="hover-list__inline-plan-feedback">
         <input
           className="hover-list__inline-plan-input"
-          data-has-draft={trimmedFeedback ? 'true' : 'false'}
+          data-has-draft={Boolean(review.message)}
           placeholder={t('notch.planFeedback', { defaultValue: 'Tell Claude what to change...' })}
-          value={feedback}
-          onChange={(e) => setFeedback(e.target.value)}
+          value={review.feedback}
+          onChange={(e) => review.setFeedback(e.target.value)}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           onFocus={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
             e.stopPropagation()
-            if (e.key === 'Enter' && trimmedFeedback && !isComposingKey(e.nativeEvent)) {
+            if (e.key === 'Enter' && !isComposingKey(e.nativeEvent)) {
               submitFeedback()
             }
           }}
@@ -1141,7 +1144,7 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
         <button
           type="button"
           className="hover-list__inline-plan-send"
-          disabled={!trimmedFeedback}
+          disabled={!review.message}
           {...islandActionProps(submitFeedback)}
         >
           {t('notch.sendFeedback', { defaultValue: 'Send Feedback' })}
@@ -1543,7 +1546,7 @@ export function HoverList({
   const isLimited = !filtering && maxVisibleSessions > 0 && !showAll && totalSessions > maxVisibleSessions
   const visibleSessions = attentionOnly ? attention : matches ?? (isLimited ? sorted.slice(0, maxVisibleSessions) : sorted)
   const visibleIds = new Set(visibleSessions.map((session) => session.id))
-  // Inline question and plan drafts live inside their cards. Keep those mounted while filtered out.
+  // Inline question drafts and the active plan editor must survive filtering.
   const mountedSessions = sorted.filter((session) => visibleIds.has(session.id)
     || session.pendingQuestion || session.planTitle || session.planContent)
   if (filtering && (!selectedSessionId || !visibleIds.has(selectedSessionId))) {

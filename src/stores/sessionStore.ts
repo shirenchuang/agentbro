@@ -34,6 +34,7 @@ export type QuestionIdentity = Pick<AskQuestion, 'question' | 'toolUseId' | 'mul
 type QuestionReply = { question: QuestionIdentity; error?: string }
 export type PlanIdentity = Pick<SessionState, 'planRequestId' | 'planTitle' | 'planContent'>
 type PlanReply = { plan: PlanIdentity; error?: string }
+type PlanDraft = { plan: PlanIdentity; feedback: string; comments: Record<number, string> }
 type FollowUpDraft = { draft?: { text: string }; sending?: symbol; error?: string }
 type InteractionKind = 'permission' | 'question' | 'plan'
 type AcknowledgedIds = Partial<Record<InteractionKind, readonly string[]>>
@@ -45,6 +46,7 @@ interface SessionStore {
   permissionReplies: ReadonlyMap<string, PermissionReply>
   questionReplies: ReadonlyMap<string, QuestionReply>
   planReplies: ReadonlyMap<string, PlanReply>
+  planDrafts: ReadonlyMap<string, PlanDraft>
   followUpDrafts: ReadonlyMap<string, FollowUpDraft>
   sessionList: SessionState[]
   activeSessionId: string | null
@@ -272,8 +274,36 @@ export function planKey(plan: PlanIdentity): string {
 
 function samePlan(first: PlanIdentity | undefined, second: PlanIdentity | undefined): boolean {
   if (!first || !second || (!second.planTitle && !second.planContent && !second.planRequestId)) return false
-  if (first.planRequestId || second.planRequestId) return first.planRequestId === second.planRequestId
+  if (first.planRequestId || second.planRequestId) {
+    return first.planRequestId === second.planRequestId && (first.planContent ?? '') === (second.planContent ?? '')
+  }
   return planKey(first) === planKey(second)
+}
+
+function retainPlanDrafts(drafts: SessionStore['planDrafts'], sessions: SessionStore['sessions']) {
+  if (!drafts.size) return drafts
+  const remaining = [...drafts].filter(([id, draft]) => samePlan(draft.plan, sessions[id]))
+  return remaining.length === drafts.size ? drafts : new Map(remaining)
+}
+
+export function getPlanDraft(state: SessionStore, sessionId: string, plan: PlanIdentity) {
+  const draft = state.planDrafts.get(sessionId)
+  return draft && samePlan(draft.plan, plan) ? draft : undefined
+}
+
+export function setPlanDraft(sessionId: string, plan: PlanIdentity, update: Partial<Pick<PlanDraft, 'feedback' | 'comments'>>) {
+  useSessionStore.setState((state) => {
+    if (!samePlan(plan, state.sessions[sessionId])) return state
+    const { planTitle, planContent, planRequestId } = plan
+    const draft = getPlanDraft(state, sessionId, plan) ?? {
+      plan: { planTitle, planContent, planRequestId }, feedback: '', comments: {},
+    }
+    const next = { ...draft, ...update }
+    const planDrafts = new Map(state.planDrafts)
+    if (next.feedback || Object.keys(next.comments).length) planDrafts.set(sessionId, next)
+    else planDrafts.delete(sessionId)
+    return { planDrafts }
+  })
 }
 
 export function planReplyError(state: SessionStore, sessionId: string, plan: PlanIdentity) {
@@ -684,6 +714,7 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
   permissionReplies: new Map(),
   questionReplies: new Map(),
   planReplies: new Map(),
+  planDrafts: new Map(),
   followUpDrafts: new Map(),
   sessionList: [],
   activeSessionId: null,
@@ -1056,7 +1087,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
 
       const permissionReplies = retainPermissionReplies(state.permissionReplies, sessions)
       const followUpDrafts = event.type === 'session_end' ? retainFollowUpDrafts(state.followUpDrafts, sessions) : state.followUpDrafts
-      return { sessions, sessionList: toList(sessions), panelState, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, permissionReplies, followUpDrafts }
+      const planDrafts = retainPlanDrafts(state.planDrafts, sessions)
+      return { sessions, sessionList: toList(sessions), panelState, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, permissionReplies, followUpDrafts, planDrafts }
     })
     // Trigger debounced save after update
     saveSessionsDebounced()
@@ -1102,7 +1134,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         activeSessionId = ids[0] ?? null
       }
       const followUpDrafts = retainFollowUpDrafts(state.followUpDrafts, sessions)
-      return { sessions, sessionList: toList(sessions), activeSessionId, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies, followUpDrafts }
+      const planDrafts = retainPlanDrafts(state.planDrafts, sessions)
+      return { sessions, sessionList: toList(sessions), activeSessionId, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies, followUpDrafts, planDrafts }
     })
     saveSessionsDebounced()
   },
@@ -1331,7 +1364,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         ? new Map([...state.planReplies].filter(([id, reply]) => samePlan(reply.plan, sessions[id])))
         : state.planReplies
       const followUpDrafts = retainFollowUpDrafts(state.followUpDrafts, sessions)
-      return { sessions, sessionList, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies, followUpDrafts }
+      const planDrafts = retainPlanDrafts(state.planDrafts, sessions)
+      return { sessions, sessionList, activeSessionId, overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds, permissionReplies, questionReplies, planReplies, followUpDrafts, planDrafts }
     })
     // Push new overlays after state update
     if (newOverlays.length > 0) {
@@ -1432,7 +1466,8 @@ export const useSessionStore: UseBoundStore<StoreApi<SessionStore>> = create<Ses
         }),
       }
       const overlayQueue = state.overlayQueue.filter((o) => !(o.sessionId === sessionId && o.type === 'plan'))
-      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds }
+      const planDrafts = retainPlanDrafts(state.planDrafts, sessions)
+      return { sessions, sessionList: toList(sessions), overlayQueue, activeOverlay: overlayQueue[0] ?? null, acknowledgedInteractionIds, planDrafts }
     })
   },
 

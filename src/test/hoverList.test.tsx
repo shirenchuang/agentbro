@@ -165,6 +165,7 @@ describe('HoverList interactions', () => {
   it('retains a hidden inline draft and shows incoming attention requests beyond the cap', async () => {
     useConfigStore.setState({ maxVisibleSessions: 1 })
     const plan = session({ sessionTitle: 'Design review', phase: 'waiting_approval', planTitle: 'Check changes' })
+    useSessionStore.setState({ sessions: { s1: plan }, planDrafts: new Map() })
     const busy = session({ id: 'busy', sessionTitle: 'Build server' })
     const problem = session({ id: 'broken', sessionTitle: 'Failed task', phase: 'error' })
     const list = (rows: SessionState[]) => <HoverList sessions={rows} onSessionClick={vi.fn()} />

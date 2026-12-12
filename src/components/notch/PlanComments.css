@@ -1,0 +1,115 @@
+.plan-comments__toggle,
+.plan-comments__line,
+.plan-comments__remove {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--island-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.plan-comments__toggle {
+  flex-shrink: 0;
+  padding: 5px 8px;
+  background: var(--island-btn-bg);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.plan-comments__toggle span {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--island-card);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-comments__toggle:hover,
+.plan-comments__toggle[aria-pressed="true"],
+.plan-comments__line:hover,
+.plan-comments__line[aria-expanded="true"] {
+  background: var(--island-btn-hover);
+}
+
+.plan-comments__toggle:focus-visible,
+.plan-comments :focus-visible {
+  outline: 2px solid var(--island-accent);
+  outline-offset: -2px;
+}
+
+.approval-bar--plan .plan-comments {
+  max-height: 154px;
+  overflow-y: auto;
+}
+
+.plan-comments {
+  color: var(--island-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.plan-comments__hint {
+  color: var(--island-text-secondary);
+  font-size: 11px;
+  margin-bottom: 6px;
+}
+
+.plan-comments__line {
+  width: 100%;
+  text-align: left;
+  padding: 5px;
+  align-items: baseline;
+}
+
+.plan-comments__number {
+  min-width: 3ch;
+  text-align: right;
+  font: 11px var(--font-mono);
+  color: var(--island-text-secondary);
+}
+
+.plan-comments__text {
+  flex: 1;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.plan-comments__editor {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 5px 0 8px 14px;
+}
+
+.plan-comments__editor textarea {
+  min-width: 0;
+  flex: 1;
+  resize: none;
+  field-sizing: content;
+  min-height: 34px;
+  max-height: 102px;
+  font: inherit;
+  color: var(--island-text);
+  background: var(--island-input-bg);
+  padding: 6px 8px;
+  border: 1px solid var(--island-border);
+  border-radius: 7px;
+  user-select: text;
+}
+
+.plan-comments__remove {
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  font-size: 16px;
+  color: var(--island-text-secondary);
+}
+
+.plan-comments__remove:hover {
+  color: var(--island-danger-text);
+  background: var(--island-danger-bg);
+}

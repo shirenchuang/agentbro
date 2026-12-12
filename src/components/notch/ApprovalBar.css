@@ -86,6 +86,16 @@
   white-space: nowrap;
 }
 
+.approval-bar--plan .approval-bar__input {
+  min-width: 0;
+}
+
+.approval-bar--plan .approval-bar__btn {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .approval-bar__btn:hover {
   opacity: 0.96;
   transform: translateY(-1px);

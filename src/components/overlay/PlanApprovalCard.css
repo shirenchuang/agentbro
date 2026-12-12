@@ -429,9 +429,9 @@
 
 .plan-approval__btn {
   flex: 1;
-  height: 30px;
+  min-height: 30px;
   min-width: 0;
-  padding: 0 8px;
+  padding: 4px 6px;
   border: 1px solid var(--island-action-neutral-border);
   border-radius: 8px;
   background: var(--island-action-neutral-bg);
@@ -442,7 +442,9 @@
   cursor: pointer;
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--island-card) 70%, transparent);
   transition: opacity 0.15s, filter 0.15s, transform 0.15s, border-color 0.15s, background 0.15s;
-  white-space: nowrap;
+  line-height: 1.15;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .plan-approval__btn:hover {
