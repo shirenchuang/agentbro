@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TaskBoardSection } from '../components/settings/sections/TaskBoardSection'
@@ -18,10 +18,12 @@ vi.mock('../services/tauriApi', async (original) => ({
   respondQuestion: vi.fn(async () => {}),
 }))
 
+const sessionStart = Date.now() - 600_000
+
 function session(id: string, props: Partial<SessionState> = {}): SessionState {
   return {
     id, agentType: 'codex', sessionTitle: id, phase: 'processing', project: 'store', cwd: '/apps/store',
-    terminal: 'iTerm2', startedAt: Date.now() - 600_000, duration: 600,
+    terminal: 'iTerm2', startedAt: sessionStart, duration: 600,
     tokens: { input: 800, output: 200, cacheRead: 0, cacheCreate: 0 },
     activeTools: [], chatHistory: [], subagents: [], ...props,
   }
@@ -299,5 +301,151 @@ describe('parallel task board', () => {
     await user.click(screen.getByText('Switch to window'))
     expect(jumpToTerminal).toHaveBeenCalledExactlyOnceWith('host')
     expect(respondPermission).not.toHaveBeenCalled()
+  })
+
+  it('keeps multi-part drafts separate across sessions, restores after a skip and clears on submit', async () => {
+    const user = userEvent.setup()
+    const question = {
+      toolUseId: 'shared', question: 'Targets?', options: [], questions: [
+        { question: 'Targets?', options: [{ label: 'Win' }, { label: 'Mac' }], multiSelect: true },
+        { question: 'Notes?', options: [] },
+      ],
+    }
+    const a = session('alpha', { phase: 'waiting_input', pendingQuestion: question })
+    const b = session('beta', { phase: 'waiting_input', pendingQuestion: question })
+    update(a, b)
+    const view = render(<TaskBoardSection />)
+    const start = screen.getByRole('button', { name: 'Review queue (2)' })
+    start.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('dialog', { name: 'alpha' })).toBeVisible()
+    await user.click(screen.getByLabelText('Win'))
+    await user.type(screen.getAllByRole('textbox')[1], 'Keep line breaks{Enter}OK')
+    await user.click(screen.getByRole('button', { name: 'Skip for now' }))
+    expect(screen.getByRole('dialog', { name: 'beta' })).toBeVisible()
+    expect(screen.getByLabelText('Win')).not.toBeChecked()
+    expect(screen.getAllByRole('textbox')[1]).toHaveValue('')
+    await user.click(screen.getByLabelText('Mac'))
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+    expect(start).toHaveFocus()
+    expect(screen.getAllByText('Draft')).toHaveLength(2)
+    expect(respondQuestion).not.toHaveBeenCalled()
+    view.unmount()
+    update({ ...a, pendingQuestion: structuredClone(question) }, b)
+    render(<TaskBoardSection />)
+    await user.click(screen.getByText('beta'))
+    expect(screen.getByLabelText('Mac')).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Clear draft' }))
+    expect(screen.getByLabelText('Mac')).not.toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+    expect(screen.getAllByText('Draft')).toHaveLength(1)
+    await user.click(screen.getByText('alpha'))
+    expect(screen.getByLabelText('Win')).toBeChecked()
+    expect(screen.getAllByRole('textbox')[1]).toHaveValue('Keep line breaks\nOK')
+    await user.click(screen.getByRole('button', { name: 'Submit All' }))
+    expect(respondQuestion).toHaveBeenCalledExactlyOnceWith('alpha', JSON.stringify({
+      'Targets?': 'Win', 'Notes?': 'Keep line breaks\nOK',
+    }), 'shared')
+    expect(useSessionStore.getState().questionDrafts.size).toBe(0)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('drops drafts when the choices change, the request is replaced, withdrawn or removed', async () => {
+    const user = userEvent.setup()
+    const question = { toolUseId: 'first', question: 'Pick', options: ['One', 'Two'] }
+    const work = session('work', { phase: 'waiting_input', pendingQuestion: question })
+    update(work)
+    render(<TaskBoardSection />)
+    await user.click(screen.getByText('work'))
+    await user.click(screen.getByLabelText('Two'))
+    update({ ...work, pendingQuestion: { ...question, options: ['Three'] } })
+    expect(screen.getByLabelText('Three')).not.toBeChecked()
+    expect(screen.queryByText('Draft')).toBeNull()
+    await user.type(screen.getByRole('textbox'), 'draft')
+    update({ ...work, pendingQuestion: { ...question, toolUseId: 'second' } })
+    expect(screen.queryByText('Draft')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+    await user.click(screen.getByText('work'))
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    await user.click(screen.getByLabelText('One'))
+    update(session('work'))
+    expect(useSessionStore.getState().questionDrafts.size).toBe(0)
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+    update(work)
+    await user.click(screen.getByText('work'))
+    await user.click(screen.getByLabelText('Two'))
+    act(() => useSessionStore.getState().removeSession('work'))
+    expect(useSessionStore.getState().questionDrafts.size).toBe(0)
+    expect(respondQuestion).not.toHaveBeenCalled()
+  })
+
+  it('reviews only the initial filtered requests, skipping replacements and ignoring new arrivals', async () => {
+    const user = userEvent.setup()
+    const perm = (id: string, toolUseId = id) => session(id, {
+      phase: 'waiting_approval', pendingPermission: { toolUseId, toolName: 'Read', toolInput: id },
+    })
+    const otherProject = { ...perm('other'), project: 'docs', cwd: '/docs' }
+    const otherAgent = { ...perm('claude'), agentType: 'claude-code' as const }
+    const ignored = [session('host', { permissionInHostApp: true }), session('failure', { phase: 'error' }), otherProject, otherAgent]
+    update(perm('a'), perm('b'), perm('c'), perm('d'), ...ignored)
+    render(<TaskBoardSection />)
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'Codex')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Project' }), screen.getByRole('option', { name: 'store' }))
+    await user.click(screen.getByRole('button', { name: 'Review queue (4)' }))
+    expect(screen.getByRole('dialog', { name: 'a' })).toBeVisible()
+    let finish!: () => void
+    vi.mocked(respondPermission).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    await user.click(screen.getByRole('button', { name: 'Allow Once' }))
+    expect(screen.getByRole('button', { name: 'Skip for now' })).toBeDisabled()
+    update(perm('a'), perm('b', 'replaced'), { ...perm('d'), lastActivityAt: Date.now() }, perm('c'), perm('new'), ...ignored)
+    await act(async () => finish())
+    expect(screen.getByRole('dialog', { name: 'c' })).toBeVisible()
+    expect(screen.getByText('Previous request submitted')).toBeVisible()
+    const allow = screen.getByRole('button', { name: 'Allow Once' })
+    expect(allow).toBeDisabled()
+    await user.click(allow)
+    expect(respondPermission).toHaveBeenCalledExactlyOnceWith('a', true, false, 'a')
+    await user.click(screen.getByRole('button', { name: 'Skip for now' }))
+    expect(screen.getByRole('dialog', { name: 'd' })).toBeVisible()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'Deny' }))
+    expect(respondPermission).toHaveBeenCalledTimes(2)
+    expect(respondPermission).toHaveBeenLastCalledWith('d', false, false, 'd')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Review queue (3)' })).toHaveFocus()
+    expect(jumpToTerminal).not.toHaveBeenCalled()
+  })
+
+  it('stays on a failed reply, continues after retry and never submits a replacement or a skipped plan', async () => {
+    const user = userEvent.setup()
+    const question = session('ask', { phase: 'waiting_input', pendingQuestion: { toolUseId: 'q', question: 'Where?', options: [] } })
+    const plan = session('plan', { phase: 'waiting_approval', planTitle: 'Deploy', planRequestId: 'p' })
+    update(question, plan)
+    render(<TaskBoardSection />)
+    await user.click(screen.getByRole('button', { name: 'Review queue (2)' }))
+    vi.mocked(respondQuestion).mockRejectedValueOnce(new Error('offline'))
+    await user.type(screen.getByRole('textbox'), 'Staging')
+    await user.click(screen.getByText('Send'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('offline')
+    expect(screen.getByRole('textbox')).toHaveValue('Staging')
+    await user.click(screen.getByText('Send'))
+    expect(screen.getByRole('dialog', { name: 'plan' })).toBeVisible()
+    await user.type(screen.getByRole('textbox'), 'Check migrations')
+    await user.click(screen.getByRole('button', { name: 'Skip for now' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText('Draft')).toBeVisible()
+    update({ ...question, pendingQuestion: { ...question.pendingQuestion!, toolUseId: 'q2' } }, plan)
+    await user.click(screen.getByRole('button', { name: 'Review queue (2)' }))
+    update(plan)
+    expect(screen.getByRole('textbox')).toHaveValue('Check migrations')
+    const clear = screen.getByRole('button', { name: 'Clear draft' })
+    await waitFor(() => expect(clear).toBeEnabled())
+    await user.click(clear)
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    update({ ...plan, planRequestId: 'new-plan' })
+    expect(screen.queryByRole('button', { name: 'Approve plan' })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Skip for now' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(respondPlan).not.toHaveBeenCalled()
   })
 })

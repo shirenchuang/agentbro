@@ -93,6 +93,18 @@
 .task-board__focus[aria-pressed="true"] { color: #9c4a06; border-color: #f0c188; background: #fff4e1; }
 .task-board__filters .task-board__reset { color: var(--settings-accent-strong); padding: 6px; }
 
+.task-board__filters .task-board__start {
+  margin-left: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-weight: 650;
+  background: var(--settings-accent-strong);
+  color: #fff;
+}
+
+.task-board__start:enabled:hover { filter: brightness(.93); }
+
 .task-board__lanes {
   display: grid;
   align-items: start;
@@ -278,3 +290,32 @@
 @container (max-width: 480px) {
   .task-board__lanes { grid-template-columns: minmax(0, 1fr); }
 }
+
+.task-details__queue {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 18px;
+  flex: none;
+  background: #f0f6ff;
+  font-size: 12px;
+  color: #1653a0;
+}
+
+.task-details__queue > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-details__queue strong { color: #087558; }
+.task-board .task-details__queue button {
+  flex: none;
+  padding: 6px 9px;
+  font-weight: 650;
+  border-radius: 6px;
+}
+
+.task-details__queue button:hover { background: var(--settings-accent-soft); }

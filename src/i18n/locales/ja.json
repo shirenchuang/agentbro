@@ -188,6 +188,13 @@
     "children": "サブエージェント",
     "tools": "実行中のツール",
     "lastTool": "直近のツール",
+    "startReview": "順番に確認（{{total}} 件）",
+    "reviewStep": "{{current}} / {{total}} 件目",
+    "previousSent": "前の依頼を送信しました",
+    "skip": "スキップ",
+    "draft": "下書き",
+    "clearDraft": "下書きを消去",
+    "queueReplaced": "依頼が変わりました。新しい依頼はボードで確認してください。",
     "review": {
       "permission": "承認依頼を確認",
       "question": "質問に回答",

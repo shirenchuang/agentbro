@@ -1,7 +1,6 @@
-import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { usePlanReview } from '../../../hooks/usePlanReview'
-import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, useSessionStore } from '../../../stores/sessionStore'
+import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, setQuestionDraft, useSessionStore, type QuestionAnswers } from '../../../stores/sessionStore'
 import type { AskQuestion, PermissionRequest } from '../../../types/agent'
 import { parseToolInput } from '../../../utils/permissionPreview'
 import type { BoardRequest } from './taskBoard'
@@ -11,20 +10,15 @@ interface ReplyProps {
   sessionId: string
   request: BoardRequest
   disabled: boolean
+  lockDecision: boolean
+  reply?: { error?: string }
   onSent: () => void
 }
 
 type Submit = (result: Promise<boolean>) => void
 
-export function TaskBoardReply({ sessionId, request, disabled, onSent }: ReplyProps) {
+export function TaskBoardReply({ sessionId, request, disabled, lockDecision, reply, onSent }: ReplyProps) {
   const { t } = useTranslation()
-  const reply = useSessionStore(state => {
-    switch (request.kind) {
-      case 'permission': return state.permissionReplies.get(sessionId)
-      case 'question': return state.questionReplies.get(sessionId)
-      case 'plan': return state.planReplies.get(sessionId)
-    }
-  })
   const sending = reply !== undefined && reply.error === undefined
   const submit: Submit = async result => {
     if (await result) onSent()
@@ -33,12 +27,12 @@ export function TaskBoardReply({ sessionId, request, disabled, onSent }: ReplyPr
   return (
     <fieldset className="task-reply" disabled={disabled || sending} aria-busy={sending} aria-label={t(`taskBoard.review.${request.kind}`)}>
       {request.kind === 'permission' && (
-        <PermissionReview permission={request.permission}
+        <PermissionReview permission={request.permission} locked={lockDecision}
           decide={allowed => submit(answerDisplayedPermission(sessionId, request.permission, allowed, false))} />
       )}
-      {request.kind === 'plan' && <PlanReview sessionId={sessionId} request={request} submit={submit} />}
+      {request.kind === 'plan' && <PlanReview sessionId={sessionId} request={request} submit={submit} locked={lockDecision} />}
       {request.kind === 'question' && (
-        <QuestionReview question={request.question} keys={request.keys}
+        <QuestionReview locked={lockDecision} sessionId={sessionId} question={request.question} keys={request.keys}
           send={answer => submit(answerDisplayedQuestion(sessionId, request.question, answer))} />
       )}
       {sending && <p role="status">{t('taskBoard.submitting')}</p>}
@@ -48,7 +42,7 @@ export function TaskBoardReply({ sessionId, request, disabled, onSent }: ReplyPr
   )
 }
 
-function PermissionReview({ permission, decide }: { permission: PermissionRequest; decide: (allowed: boolean) => void }) {
+function PermissionReview({ permission, decide, locked }: { permission: PermissionRequest; locked: boolean; decide: (allowed: boolean) => void }) {
   const { t } = useTranslation()
   const { toolName, toolInput, diff } = permission
   const input = parseToolInput(toolInput)
@@ -69,14 +63,15 @@ function PermissionReview({ permission, decide }: { permission: PermissionReques
         </details>
       )}
       <div className="task-reply__actions">
-        <button type="button" className="task-reply__deny" onClick={() => decide(false)}>{t('notch.deny')}</button>
-        <button type="button" onClick={() => decide(true)}>{t('notch.allowOnce')}</button>
+        <button type="button" className="task-reply__deny" disabled={locked} onClick={() => decide(false)}>{t('notch.deny')}</button>
+        <button type="button" disabled={locked} onClick={() => decide(true)}>{t('notch.allowOnce')}</button>
       </div>
     </>
   )
 }
 
-function PlanReview({ sessionId, request, submit }: {
+function PlanReview({ sessionId, request, submit, locked }: {
+  locked: boolean
   sessionId: string
   request: Extract<BoardRequest, { kind: 'plan' }>
   submit: Submit
@@ -97,10 +92,11 @@ function PlanReview({ sessionId, request, submit }: {
       <textarea rows={2} value={review.feedback} onChange={e => review.setFeedback(e.target.value)}
         aria-label={t('taskBoard.feedback')} placeholder={t('taskBoard.feedback')} />
       <div className="task-reply__actions">
+        {review.feedback && <button type="button" className="task-reply__clear" disabled={locked} onClick={() => review.setFeedback('')}>{t('taskBoard.clearDraft')}</button>}
         <button type="button" onClick={() => submit(answerDisplayedPlan(sessionId, plan, 'feedback', review.message))}
-          disabled={!review.message}>{t('notch.sendFeedback')}</button>
+          disabled={locked || !review.message}>{t('notch.sendFeedback')}</button>
         <button type="button" onClick={() => submit(answerDisplayedPlan(sessionId, plan, 'manual'))}
-          disabled={Boolean(review.message)}>{t('taskBoard.approvePlan')}</button>
+          disabled={locked || Boolean(review.message)}>{t('taskBoard.approvePlan')}</button>
       </div>
     </>
   )
@@ -116,15 +112,19 @@ function promptsFor(question: AskQuestion) {
   }]
 }
 
-type Draft = { selected: number[]; text: string }
-
-function QuestionReview({ question, keys, send }: { question: AskQuestion; keys: string[]; send: (answer: string) => void }) {
+function QuestionReview({ sessionId, question, keys, send, locked }: {
+  locked: boolean
+  sessionId: string
+  question: AskQuestion
+  keys: string[]
+  send: (answer: string) => void
+}) {
   const { t } = useTranslation()
   const prompts = promptsFor(question)
-  const [drafts, setDrafts] = useState<Record<number, Draft>>({})
+  const drafts = useSessionStore(state => state.questionDrafts.get(sessionId)?.answers)
   const codex = question.source === 'codex_app_server_request_user_input' || question.source === 'codex_rollout_request_user_input'
   const answers = prompts.map((prompt, index) => {
-    const draft = drafts[index]
+    const draft = drafts?.[index]
     if (!draft) return ''
     const selected = draft.selected.map(i => prompt.options[i].label)
     const parts = [...selected, draft.text.trim()].filter(value => value.trim())
@@ -145,8 +145,8 @@ function QuestionReview({ question, keys, send }: { question: AskQuestion; keys:
   return (
     <>
       {prompts.map((prompt, index) => {
-        const draft = drafts[index] ?? { selected: [], text: '' }
-        const update = (next: Draft) => setDrafts(previous => ({ ...previous, [index]: next }))
+        const draft = drafts?.[index] ?? { selected: [], text: '' }
+        const update = (next: QuestionAnswers[number]) => setQuestionDraft(sessionId, question, { ...drafts, [index]: next })
         const choose = (i: number, checked: boolean) => {
           if (!prompt.multiSelect) return update({ selected: [i], text: '' })
           update({ ...draft, selected: checked ? [...draft.selected, i] : draft.selected.filter(n => n !== i) })
@@ -173,7 +173,8 @@ function QuestionReview({ question, keys, send }: { question: AskQuestion; keys:
         )
       })}
       <div className="task-reply__actions">
-        <button type="button" onClick={submit} disabled={!complete}>{t(prompts.length > 1 ? 'notch.submitAll' : 'notch.send')}</button>
+        {drafts && <button type="button" className="task-reply__clear" disabled={locked} onClick={() => setQuestionDraft(sessionId, question, {})}>{t('taskBoard.clearDraft')}</button>}
+        <button type="button" onClick={submit} disabled={locked || !complete}>{t(prompts.length > 1 ? 'notch.submitAll' : 'notch.send')}</button>
       </div>
     </>
   )

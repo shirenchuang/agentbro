@@ -12,6 +12,16 @@
   font-weight: 650;
 }
 
+.task-card__draft {
+  margin-left: auto;
+  color: #84500a;
+  background: #fff1cf;
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 11px;
+  flex: none;
+}
+
 .task-card__open:is(:hover, :focus-visible) .task-card__action {
   background: var(--settings-accent-strong);
   color: white;
@@ -103,6 +113,15 @@
   background: var(--settings-accent-strong);
   font-weight: 650;
 }
+
+.task-board .task-reply__actions .task-reply__clear {
+  margin-right: auto;
+  padding-inline: 5px;
+  background: transparent;
+  color: var(--board-muted);
+}
+
+.task-board .task-reply__actions .task-reply__clear:hover { color: #b92e34; }
 
 .task-board .task-reply__actions .task-reply__deny {
   background: white;

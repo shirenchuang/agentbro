@@ -113,7 +113,13 @@ Each visible session has one card that moves as its status changes. Open a card 
 
 **Handle requests on the board.** Select **Review request** to inspect the tool and its arguments before choosing **Allow Once** or **Deny**. Select **Answer question** to choose options, type a reply or submit a set of answers together. You can also approve a plan under the existing permission settings or send feedback to request changes.
 
-After a successful submission, you return to the board. If sending fails, edit your answer and retry in the same dialog. Use the arrow to return to the original window for host-only requests or requests without an ID.
+**Review a queue.** When at least two requests in the current view can be handled on the board, select **Review queue** to work through them in order. Each submission applies to one request and opens the next. Choose **Skip for now** to leave a request pending or press `Esc` to exit. New and replacement requests stay on the board for later. The queue skips requests that have already ended.
+
+Cards marked **Draft** keep your choices, text and plan feedback while you switch tasks. Use **Clear draft** to start over. Drafts stay in memory until the request ends or you close the settings window.
+
+<img src="docs/assets/screenshots/task-board-queue.png" alt="Filtered task board showing the review queue and a card with an unsent draft" width="100%" />
+
+Opening a single card still returns you to the board after submission. If sending fails, edit your answer and retry in the same dialog. Use the arrow to return to the original window for host-only requests or requests without an ID.
 
 <p>
   <img src="docs/assets/screenshots/task-board-permission.png" alt="Inspect a tool request and decide whether to allow it once" width="47%" />

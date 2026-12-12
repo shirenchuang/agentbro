@@ -187,6 +187,13 @@
     "children": "Subagents",
     "tools": "Running tools",
     "lastTool": "Last tool",
+    "startReview": "Review queue ({{total}})",
+    "reviewStep": "Request {{current}} of {{total}}",
+    "previousSent": "Previous request submitted",
+    "skip": "Skip for now",
+    "draft": "Draft",
+    "clearDraft": "Clear draft",
+    "queueReplaced": "The request changed. Review the new one on the board.",
     "review": {
       "permission": "Review request",
       "question": "Answer question",
