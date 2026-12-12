@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { AnimatePresence, motion } from 'framer-motion'
 import type { OverlayItem, SessionState } from '../../types/agent'
 import { OverlayCard } from './OverlayCard'
-import { setNotchFocusable } from '../../services/tauriApi'
+import { requestNotchFocus } from '../../services/islandCommands'
 import { answerDisplayedQuestion, questionReplyError, useSessionStore, type QuestionIdentity } from '../../stores/sessionStore'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
@@ -201,7 +201,7 @@ function MultiQuestionView({ data, onAnswer, onDraftStateChange }: { data: Quest
                     onChange={(e) => setInputTexts(prev => ({ ...prev, [qi]: e.target.value }))}
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={(e) => e.stopPropagation()}
-                    onFocus={() => { void setNotchFocusable(true) }}
+                    onFocus={() => { void requestNotchFocus(true) }}
                     onCompositionStart={() => setComposing(true)}
                     onCompositionEnd={() => setComposing(false)}
                     onKeyDown={(e) => {
@@ -229,7 +229,7 @@ function MultiQuestionView({ data, onAnswer, onDraftStateChange }: { data: Quest
                     type="button"
                     className="question-card__chip question-card__chip--other"
                     {...islandActionProps(() => {
-                      void setNotchFocusable(true).catch(() => undefined).then(() => {
+                      void requestNotchFocus(true).then(() => {
                         setInputStates(prev => ({ ...prev, [qi]: true }))
                       })
                     })}
@@ -292,7 +292,7 @@ export function QuestionCard({ overlay, session, onShowSessions, onDismiss, onDr
   }, [isMultiQuestionSet, onDraftStateChange])
 
   useEffect(() => {
-    return () => { setNotchFocusable(false) }
+    return () => { requestNotchFocus(false) }
   }, [])
 
   useEffect(() => {
@@ -338,7 +338,7 @@ export function QuestionCard({ overlay, session, onShowSessions, onDismiss, onDr
 
   const showCustomInput = async () => {
     setResponseState({ overlayId: overlay.id, selected, showCustom: true, customText })
-    await setNotchFocusable(true).catch(() => undefined)
+    await requestNotchFocus(true)
     window.requestAnimationFrame(() => customInputRef.current?.focus())
     if (customRefocusTimerRef.current) clearTimeout(customRefocusTimerRef.current)
     customRefocusTimerRef.current = setTimeout(() => {
@@ -428,7 +428,7 @@ export function QuestionCard({ overlay, session, onShowSessions, onDismiss, onDr
               value={customText}
               onChange={(e) => setResponseState({ overlayId: overlay.id, selected, showCustom: true, customText: e.target.value })}
               placeholder={t('notch.typePlaceholder', { defaultValue: 'Type your response...' })}
-              onFocus={() => { void setNotchFocusable(true) }}
+              onFocus={() => { void requestNotchFocus(true) }}
               onCompositionStart={() => setCustomComposing(true)}
               onCompositionEnd={() => setCustomComposing(false)}
               onKeyDown={(e) => {
@@ -439,7 +439,7 @@ export function QuestionCard({ overlay, session, onShowSessions, onDismiss, onDr
                   if (val) onAnswer(val)
                 } else if (e.key === 'Escape') {
                   setResponseState({ overlayId: overlay.id, selected, showCustom: false, customText: '' })
-                  setNotchFocusable(false)
+                  requestNotchFocus(false)
                 }
               }}
             />

@@ -4,7 +4,7 @@ import { skillApiV2, type ProjectActivity, type ProjectConversationHistory, type
 import { captureProjectView } from '../../stores/skillStoreV2'
 import { PreviewDialog } from './PreviewDialog'
 import { projectSourceNames } from './projectSources'
-import { writeClipboardText } from './clipboard'
+import { writeClipboardText } from '../../utils/clipboard'
 
 export function ProjectActivityPanel({ project }: { project: ProjectDetail }) {
   const { t } = useTranslation()

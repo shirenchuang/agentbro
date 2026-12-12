@@ -65,6 +65,7 @@ function session(overrides: Partial<SessionState> = {}): SessionState {
 }
 
 function renderBar(s: SessionState, extra: Partial<React.ComponentProps<typeof ApprovalBar>> = {}) {
+  useSessionStore.setState({ sessions: { [s.id]: s }, planDrafts: new Map() })
   return render(
     <ApprovalBar
       session={s}

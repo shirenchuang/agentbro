@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -8,6 +8,8 @@ import { formatPlanMarkdown, parsePlanPermission } from '../../utils/plan'
 import { islandActionProps } from '../../utils/islandActions'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { OverlayCard } from './OverlayCard'
+import { usePlanReview } from '../../hooks/usePlanReview'
+import { PlanComments, PlanCommentToggle } from '../notch/PlanComments'
 import './PlanApprovalCard.css'
 
 interface PlanApprovalCardProps {
@@ -60,9 +62,8 @@ export function PlanApprovalCard({ overlay, session, onJumpToTerminal, onShowSes
   const { t } = useTranslation()
   const data = overlay.data as PlanIdentity & { planContent: string; requestedPermissions?: Array<string | { tool: string; prompt: string }> }
   const error = useSessionStore((state) => planReplyError(state, session.id, data))
-  const [feedback, setFeedback] = useState('')
-  const inputRef = useRef<HTMLInputElement>(null)
-  const hasDraft = feedback.trim().length > 0
+  const review = usePlanReview(session.id, data)
+  const hasDraft = Boolean(review.message)
 
   useEffect(() => {
     onDraftStateChange?.(hasDraft)
@@ -75,8 +76,7 @@ export function PlanApprovalCard({ overlay, session, onJumpToTerminal, onShowSes
   }
 
   const handleSendFeedback = () => {
-    const val = feedback.trim()
-    if (val) submitPlan('feedback', val)
+    if (review.message) submitPlan('feedback', review.message)
   }
 
   return (
@@ -92,12 +92,11 @@ export function PlanApprovalCard({ overlay, session, onJumpToTerminal, onShowSes
         <div className="plan-approval__controls">
           <div className="plan-approval__input-row">
             <input
-              ref={inputRef}
               className="plan-approval__input"
               data-has-draft={hasDraft ? 'true' : 'false'}
               placeholder={t('notch.planFeedback', { defaultValue: 'Tell Claude what to change...' })}
-              value={feedback}
-              onChange={(e) => setFeedback(e.target.value)}
+              value={review.feedback}
+              onChange={(e) => review.setFeedback(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !isComposingKey(e.nativeEvent)) handleSendFeedback()
               }}
@@ -135,14 +134,17 @@ export function PlanApprovalCard({ overlay, session, onJumpToTerminal, onShowSes
       {/* Plan header */}
       <div className="plan-approval__header">
         {data.planTitle && <span className="plan-approval__title">{data.planTitle}</span>}
+        <PlanCommentToggle review={review} />
         <span className="plan-approval__tag">{t('notch.plan', { defaultValue: '\u8BA1\u5212' })}</span>
       </div>
 
       {/* Markdown content */}
-      <div className="plan-approval__content">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-          {formatPlanMarkdown(data.planContent)}
-        </ReactMarkdown>
+      <div className="plan-approval__content" data-no-jump={review.open ? '' : undefined}>
+        {review.open ? <PlanComments review={review} /> : (
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>
+            {formatPlanMarkdown(data.planContent)}
+          </ReactMarkdown>
+        )}
       </div>
 
       {/* Requested permissions */}

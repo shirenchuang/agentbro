@@ -10,6 +10,7 @@ interface UpdateDialogProps {
   notes: string | null
   date: string | null
   status: UpdateStatus
+  error?: string | null
   installChannel: UpdateInstallChannel
   manualDownloadUrl?: string | null
   downloadProgress?: {
@@ -32,6 +33,7 @@ export function UpdateDialog({
   notes,
   date,
   status,
+  error = null,
   installChannel,
   manualDownloadUrl,
   downloadProgress,
@@ -58,7 +60,7 @@ export function UpdateDialog({
 
   // When minimized during an in-flight download (or once it's ready) we collapse
   // the modal into a small floating bar so the user can keep using Settings.
-  if (minimized && (isDownloading || isReady)) {
+  if (minimized && error === null && (isDownloading || isReady)) {
     return (
       <button
         type="button"
@@ -126,7 +128,7 @@ export function UpdateDialog({
 
         </div>
 
-        {(isDownloading || isReady || isHomebrew) && (
+        {(isDownloading || isReady || isHomebrew || error !== null) && (
           <div className="update-dialog__status">
             {isDownloading && (
               <div className="update-dialog__progress">
@@ -143,7 +145,7 @@ export function UpdateDialog({
               </div>
             )}
 
-            {isReady && (
+            {isReady && error === null && (
               <div className="update-dialog__ready">
                 {restartBlockedByActivity
                   ? t('update.restartWhenIdleHint', { count: blockingSessionCount, defaultValue: 'The update is ready. AgentBro will restart automatically after active sessions become idle.' })
@@ -156,7 +158,17 @@ export function UpdateDialog({
             {isHomebrew && (
               <div className="update-dialog__ready">
                 {t('update.homebrewHint')}
-                <code className="update-dialog__command">{HOMEBREW_UPDATE_COMMAND}</code>
+                <code className="update-dialog__command selectable">{HOMEBREW_UPDATE_COMMAND}</code>
+              </div>
+            )}
+
+            {error !== null && (
+              <div className="update-dialog__error" role="alert">
+                {isReady ? t('update.restartFailed')
+                  : isHomebrew ? t('update.copyFailed')
+                    : isManualDownload ? t('update.openFailed')
+                      : t('update.installFailed')}
+                {isManualDownload && <code className="update-dialog__command selectable">{manualDownloadUrl}</code>}
               </div>
             )}
           </div>

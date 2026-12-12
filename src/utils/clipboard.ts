@@ -12,7 +12,9 @@ export async function writeClipboardText(text: string): Promise<void> {
   textarea.value = text
   textarea.style.position = 'fixed'
   textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
+  // Outside a modal dialog the temporary selection would be inert.
+  const container = previousFocus?.closest('dialog[open]') ?? document.body
+  container.appendChild(textarea)
   textarea.select()
   try {
     if (!document.execCommand('copy')) throw new Error('剪贴板不可用')

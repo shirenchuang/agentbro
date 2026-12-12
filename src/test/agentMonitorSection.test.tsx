@@ -365,6 +365,15 @@ describe('AgentMonitorSection', () => {
     expect(await screen.findByText('event #1')).toBeInTheDocument()
   })
 
+  it('opens the task board directly without starting the network inspector', async () => {
+    render(<SettingsApp onClose={vi.fn()} />)
+    const entry = screen.getByRole('button', { name: 'taskBoard.title' })
+    fireEvent.keyDown(entry, { key: 'Enter' })
+    expect(await screen.findByRole('heading', { name: 'taskBoard.title' })).toBeInTheDocument()
+    expect(monitorMocks.getMonitorSessions).not.toHaveBeenCalled()
+    expect(monitorMocks.getNetworkMonitorStatus).not.toHaveBeenCalled()
+  })
+
   it('keeps unfinished modules out of the settings menu', async () => {
     monitorMocks.getMonitorSessions.mockResolvedValue([])
     monitorMocks.getMonitorSessionDetail.mockResolvedValue(null)

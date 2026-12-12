@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   isHomebrewInstall: vi.fn(),
   isWindowsPlatform: vi.fn(),
   open: vi.fn(),
+  restartApp: vi.fn(),
 }))
 
 vi.mock('@tauri-apps/plugin-updater', () => ({ check: mocks.check }))
@@ -20,6 +21,7 @@ vi.mock('../services/tauriApi', async (importOriginal) => ({
   ...await importOriginal<typeof import('../services/tauriApi')>(),
   isTauri: () => true,
   isHomebrewInstall: mocks.isHomebrewInstall,
+  restartApp: mocks.restartApp,
   getCurrentAppVersion: async () => '3.7.0',
 }))
 
@@ -103,6 +105,67 @@ describe('useUpdater checks for a published installer', () => {
     expect(result.current.status).toBe('available')
     await act(() => result.current.installUpdate())
     expect(mocks.open).toHaveBeenCalledExactlyOnceWith(assets[2].browser_download_url)
+  })
+
+  it('keeps the installer available for retry when opening the download fails', async () => {
+    fetchRelease.mockResolvedValueOnce(releaseResponse(assets))
+    mocks.open.mockRejectedValueOnce('Browser unavailable')
+    const { result } = renderHook(() => useUpdater())
+    await act(() => result.current.checkForUpdate())
+
+    await act(() => result.current.installUpdate())
+    expect(result.current).toMatchObject({ status: 'available', error: 'Browser unavailable' })
+    await act(() => result.current.installUpdate())
+    expect(mocks.open).toHaveBeenCalledTimes(2)
+    expect(result.current.error).toBeNull()
+  })
+
+  it('returns to the available update after a download error and lets the user retry', async () => {
+    const downloadAndInstall = vi.fn().mockRejectedValueOnce(new Error('Connection interrupted')).mockResolvedValueOnce(undefined)
+    mocks.check.mockResolvedValue({ version: '3.7.1', downloadAndInstall })
+    const { result } = renderHook(() => useUpdater())
+    await act(() => result.current.checkForUpdate())
+
+    await act(() => result.current.installUpdate())
+    expect(result.current).toMatchObject({ status: 'available', error: 'Connection interrupted', downloadProgress: null })
+    await act(() => result.current.installUpdate())
+    expect(result.current).toMatchObject({ status: 'ready', error: null })
+    expect(downloadAndInstall).toHaveBeenCalledTimes(2)
+  })
+
+  it('preserves an installed update after a failed restart and retries without downloading again', async () => {
+    const downloadAndInstall = vi.fn().mockResolvedValue(undefined)
+    mocks.check.mockResolvedValue({ version: '3.7.1', downloadAndInstall })
+    mocks.restartApp.mockRejectedValueOnce(new Error('Restart denied'))
+    const { result } = renderHook(() => useUpdater())
+    await act(() => result.current.checkForUpdate())
+    await act(() => result.current.installUpdate({ automatic: true }))
+
+    await act(() => result.current.installUpdate())
+    expect(result.current).toMatchObject({ status: 'ready', error: 'Restart denied', restartPending: false })
+    await act(() => result.current.installUpdate())
+    expect(mocks.restartApp).toHaveBeenCalledTimes(2)
+    expect(downloadAndInstall).toHaveBeenCalledOnce()
+    expect(result.current.error).toBeNull()
+  })
+
+  it('reports unsuccessful fallback copies and removes the temporary input', async () => {
+    mocks.isHomebrewInstall.mockResolvedValue(true)
+    fetchRelease.mockResolvedValueOnce(releaseResponse([]))
+    const { result } = renderHook(() => useUpdater())
+    await act(() => result.current.checkForUpdate())
+    const copy = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: copy })
+    try {
+      await act(() => result.current.installUpdate())
+      expect(result.current.error).toBeTruthy()
+      expect(document.querySelector('textarea')).toBeNull()
+      await act(() => result.current.installUpdate())
+      expect(result.current.error).toBeNull()
+      expect(copy).toHaveBeenCalledTimes(2)
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand')
+    }
   })
 
   it('checks the Windows release even when the signed feed returns no update', async () => {

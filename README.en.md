@@ -1,24 +1,31 @@
 <div align="center">
-  <img src="public/agentbro-logo.png" alt="AgentBro Logo" width="148" />
+  <h1><img src="public/agentbro-logo.png" alt="" width="48" align="absmiddle" /> AgentBro</h1>
 
-  <h1>AgentBro</h1>
-
-  <p><strong>Your desktop control center for AI coding agents</strong></p>
+  <p><strong>Claude Code needs approval while Codex keeps working. Review the command and allow or deny it without switching terminals.</strong></p>
 
   <p>
-    Spend less time watching terminals and switching windows.<br />
-    Handle agent sessions, approvals, and questions from a floating workspace, then manage hooks, skills, MCP servers, plugins, API providers, and remote hosts in the same app.
+    A desktop Dynamic Island for AI coding agents on macOS and Windows.
+    <a href="README.md"><strong>中文说明 →</strong></a>
   </p>
 
   <p>
+    <a href="https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_universal.dmg"><strong>macOS (DMG)</strong></a>
+    ·
+    <a href="https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64-setup.exe"><strong>Windows x64 (EXE)</strong></a>
+    ·
+    <a href="https://github.com/shirenchuang/agentbro/releases">All releases</a>
+    ·
     <a href="https://www.agentbro.net">Website</a>
     ·
-    <a href="https://github.com/shirenchuang/agentbro/releases">Download</a>
-    ·
     <a href="docs/privacy-policy.md">Privacy</a>
-    ·
-    <a href="README.md">中文</a>
   </p>
+
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/agentbro-approval-en.png" />
+    <img src="docs/assets/agentbro-approval-en.gif" alt="In two sample sessions, Claude Code requests permission to run pnpm test checkout while Codex edits docs. After Allow Once, both tasks run." width="100%" />
+  </picture>
+  <br />
+  <sub>8-second demo · Sample sessions, no commands executed · <a href="docs/assets/agentbro-approval-en.png">View still</a></sub>
 
   <p>
     <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-111820" />
@@ -26,13 +33,7 @@
     <img alt="Release" src="https://img.shields.io/github/v/release/shirenchuang/agentbro?color=0c6b63" />
     <img alt="Built with Tauri" src="https://img.shields.io/badge/Tauri-React%20%2B%20Rust-0c6b63" />
   </p>
-
-  <p>
-    <strong>Available for macOS and Windows, with integrations for Claude Code, Codex, Gemini CLI, Cursor, Copilot, Kimi, OpenCode, ZCode, and more.</strong>
-  </p>
 </div>
-
-<img src="docs/assets/screenshots/island-expanded.png" alt="AgentBro expanded Dynamic Island" width="100%" />
 
 ## Download and get started
 
@@ -41,7 +42,15 @@
 | macOS | `brew tap shirenchuang/tap && brew install --cask agentbro` | [Universal DMG](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_universal.dmg) · [China mirror](https://agentbro.oss-cn-hangzhou.aliyuncs.com/AgentBro_latest_universal.dmg) |
 | Windows x64 | [Download the EXE installer](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64-setup.exe) | [MSI](https://github.com/shirenchuang/agentbro/releases/latest/download/AgentBro_latest_x64.msi) |
 
-After installing, open **Island -> Integration**, run **Hook Doctor**, and install the hook for the agent you use. The Windows build is an early MVP: the floating workspace, hook transport, path detection, and Agent Management work, but unsigned installers may trigger a SmartScreen warning.
+### Try your first session
+
+1. Make sure Claude Code or Codex CLI works in your terminal. In AgentBro, open **Island → Integration** and install the hook for that CLI.
+2. Leave AgentBro running and **start a new CLI session** in a project with a README. Ask it to “Read the README and describe this project in one sentence without changing files.”
+3. Hover over the island to see the project and task status. The approval buttons in the demo only appear when the agent requests permission.
+
+No session? Open **Island → Integration → Hook Doctor**, select **Run diagnostics**, and check the hook and local service results.
+
+Windows x64 is an early preview. Unsigned installers may trigger a SmartScreen warning.
 
 ## What does AgentBro solve?
 
@@ -49,13 +58,13 @@ AI coding agents can work for long stretches, but people still end up watching t
 
 | When you are... | AgentBro can... |
 | --- | --- |
-| Running several agent sessions | Collect status, tool calls, subagents, token usage, and completion notices in the island. |
+| Running several agent sessions | Show status, tool calls, subagents, token usage, and completion notices in the [expanded island](docs/assets/screenshots/island-expanded.png). |
 | Waiting on an approval or question | Approve a permission, answer a question, confirm a plan, or send a quick reply without finding the original terminal. |
 | Maintaining several agent environments | Scan versions, paths, and hooks, then manage skills, MCP servers, plugins, and config files together. |
 | Switching models or API providers | Manage, test, and switch provider configs for Claude, Codex, Gemini, OpenCode, and Hermes. |
 | Running agents on a server | Bring remote sessions and hook events back over SSH and diagnose the connection in the same app. |
 
-Agent session events and local configuration do not need a cloud relay. The hook server uses a per-user local Unix socket on macOS and a local TCP endpoint on Windows. Update checks, marketplace downloads, SSH, and webhooks contact their respective services only when you use those features.
+AgentBro processes hook events locally over a per-user Unix socket on macOS or a local TCP endpoint on Windows. Anonymous usage stats are on by default for new configurations. You can turn them off in Settings. They exclude prompts, code and terminal output. [See what is collected](docs/privacy-policy.md).
 
 ## Demo videos
 
@@ -73,7 +82,11 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
 
 - Sessions have compact, hover, expanded, and detail views. Quiet Assistant mode keeps the island hidden until something needs you.
 - Handle permission requests, questions, plan approvals, completions, and errors in the floating window. Supported agents also accept quick replies.
+- Open a conversation and click the magnifying glass or press `⌘F` / `Ctrl+F` to search its available history, including code and tool output. Press `Enter` or `Shift+Enter` to move between matches, expand the surrounding messages for context, and press `Esc` to return. [See an example of finding an error](docs/assets/screenshots/island-search.png)
+- Copy a message or the original Markdown of a reply with the icon beside it. Choose **Copy code** to keep the indentation and line breaks without the surrounding text. In the search bar, the copy icon copies the full matching passage. [See an example](docs/assets/screenshots/island-copy.png)
+- To review a plan, select **Comment** and choose the lines you want changed. Use **Send Feedback** to send all comments with line numbers and excerpts. Drafts stay in memory for the current plan and are included even when comments are hidden.
 - Tool calls, file diffs, subagents, task summaries, context pressure, tokens, and rate limits update with the session.
+- With multiple sessions in the island or pet list, press `/` to search by project, Agent, title, latest user message, directory, terminal or remote host. Combine terms like `codex payments`, move with ↑ and ↓, press Enter to open a result, or Esc to clear. Choose **Needs you** to see sessions that need attention.
 - Global shortcuts, sounds, quiet hours, multi-display placement, and terminal-focus suppression keep the window useful without making it noisy.
 - Important events can also be forwarded to DingTalk or Feishu webhooks.
 
@@ -89,6 +102,31 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
     </td>
   </tr>
 </table>
+
+### Multi-agent task board
+
+Open **Settings → Task board** to see which sessions need attention, are running, have finished or are idle. Filter by project and agent, or select **Needs attention only** to find pending approvals, plans, questions, errors and interruptions.
+
+Each visible session has one card that moves as its status changes. Open a card to inspect the tasks, subagents and tools reported by the agent. Use the arrow in the upper right to return to the original window. The board follows the island’s session visibility rules and works with network monitoring off.
+
+<img src="docs/assets/screenshots/task-board.png" alt="Example task board showing nine sessions across five agents grouped by status" width="100%" />
+
+**Handle requests on the board.** Select **Review request** to inspect the tool and its arguments before choosing **Allow Once** or **Deny**. Select **Answer question** to choose options, type a reply or submit a set of answers together. You can also approve a plan under the existing permission settings or send feedback to request changes.
+
+**Review a queue.** When at least two requests in the current view can be handled on the board, select **Review queue** to work through them in order. Each submission applies to one request and opens the next. Choose **Skip for now** to leave a request pending or press `Esc` to exit. New and replacement requests stay on the board for later. The queue skips requests that have already ended.
+
+Cards marked **Draft** keep your choices, text and plan feedback while you switch tasks. Use **Clear draft** to start over. Drafts stay in memory until the request ends or you close the settings window.
+
+<img src="docs/assets/screenshots/task-board-queue.png" alt="Filtered task board showing the review queue and a card with an unsent draft" width="100%" />
+
+**Check the conversation before deciding.** In task details, select **View conversation** or press `⌘ F` / `Ctrl F` to read recent messages and tool output alongside the request. Type to search the full session, use `Enter` / `Shift + Enter` to move between matches, and copy any matching passage. Press `Esc` to return to your draft without losing your place in the queue.
+
+Opening a single card still returns you to the board after submission. If sending fails, edit your answer and retry in the same dialog. Use the arrow to return to the original window for host-only requests or requests without an ID.
+
+<p>
+  <img src="docs/assets/screenshots/task-board-permission.png" alt="Inspect a tool request and decide whether to allow it once" width="47%" />
+  <img src="docs/assets/screenshots/task-board-question.png" alt="Choose a response or enter a custom answer in the task board" width="47%" />
+</p>
 
 ### Agent Monitor shows what an agent is doing
 
@@ -168,6 +206,7 @@ AgentBro supports agents at two levels. Runtime hook adapters send session event
 
 On macOS and Windows, Agent Management recognizes DeepSeek Harness and QwenWork CN as separate desktop apps and manages skill folders under `~/.dsh/skills` and `~/.qwenworkcn/skills`. DeepSeek Harness also shows inherited skills from the default `~/.agents/skills` directory.
 
+- **Cursor IDE**. Install the hook under Island → Integrations. If an older installation needs repair, select Reinstall and open a new conversation in Cursor. AgentBro registers session, stop, shell and MCP results, and response hooks in the user's [`~/.cursor/hooks.json`](https://cursor.com/docs/agent/hooks), preserving existing hooks. Approvals stay in Cursor. These steps apply to the IDE only.
 - **DeepSeek Harness**. Open the desktop app once to initialize its profile, then quit it completely. Install the DeepSeek Harness Hook in AgentBro's Island integration settings and reopen the desktop app. The Island displays turn activity and eligible approvals. Choose Allow once or Deny in the Island. If AgentBro is unavailable, handle the prompt in the desktop app.
 - **QwenWork CN**. The Island observes the desktop app's recorded task phases through read-only access, including queued, running, finished, and waiting for interaction. Open QwenWork from the session to handle prompts and approvals in the desktop app.
 - **WorkBuddy / WorkBuddy AI**. Agent Management installs hooks in each edition’s profile, `~/.workbuddy` or `~/.workbuddy-ai`. The Island shows WorkBuddy AI activity and prompts that need attention. Open the desktop app to handle those confirmations.
@@ -266,14 +305,9 @@ pnpm tauri:build:windows                           # Build Windows NSIS / MSI in
 
 ## Use with an agent
 
-1. Open AgentBro settings.
-2. If you only want the island integration, go to **Island -> Integration** and run **Hook Doctor**.
-3. Click **Install All Hooks**, or install the hook for the agent you use.
-4. If you want unified agent, skills, MCP, and plugin management, open **Agent Management**, then choose the **Agent Management** page.
-5. Select an agent to install or update it, then use the **Hooks**, **Skills**, **MCP**, or **Plugins** pages as needed.
-6. Restart the corresponding CLI session, then start Claude Code, Codex, Gemini CLI, or another supported agent.
+To see sessions in the island, follow [Try your first session](#try-your-first-session). To connect several CLIs at once, choose **Install All** under **Island → Integration**.
 
-AgentBro will then show session state, tool activity, approvals, questions, plans, and completions in the island.
+To manage several agents, open **Agent Management**, select an agent to install or update, then configure **Hooks**, **Skills**, **MCP**, or **Plugins** as needed. Start a new CLI session after changing hooks.
 
 ## Contributing
 

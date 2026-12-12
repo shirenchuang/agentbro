@@ -1,19 +1,23 @@
 /* ChatView — Conversation-style message list for active session */
-import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useIsPresent } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, dismissFollowUpError, getPermissionReply, planReplyError, questionReplyError, sendDisplayedFollowUp, useSessionStore, selectActiveSession } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
-import { getChatHistoryTail, getSubagentChatHistory } from '../../services/tauriApi'
+import { getChatHistoryTail, getSubagentChatHistory, type ParsedMessage } from '../../services/tauriApi'
 import { mapParsedMessages } from '../../hooks/useTauri'
+import { ChatSearch } from './ChatSearch'
+import { displayedRows, transcriptRows } from './chatSearchRows'
+import { remoteDisplayMessages } from './remoteDisplayMessages'
+import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { ChatHeader } from './ChatHeader'
 import { SubagentList } from './SubagentList'
 import { MessageBubble } from './MessageBubble'
 import { CollapsedGroup } from './CollapsedGroup'
 import { ApprovalBar } from './ApprovalBar'
 import { TokenBar } from './TokenBar'
-import type { ChatMessage, SessionState, SubagentInfo, ToolStatus } from '../../types/agent'
-import { jumpToTerminal, setNotchFocusable } from '../../services/tauriApi'
+import type { ChatMessage, SubagentInfo } from '../../types/agent'
+import { jumpFromIsland, requestNotchFocus } from '../../services/islandCommands'
 import { getAgentDisplayName } from '../../utils/sessionDisplay'
 import './ChatView.css'
 
@@ -54,54 +58,8 @@ function groupMessages(messages: ChatMessage[]): MessageGroup[] {
   return groups
 }
 
-function remoteDisplayMessages(session: SessionState): ChatMessage[] {
-  const pendingToolId = session.pendingPermission?.toolUseId
-  const isPendingTool = (tool: { status: ToolStatus; toolUseId?: string }) =>
-    pendingToolId !== undefined && tool.status === 'running' && tool.toolUseId === pendingToolId
-  const messages = session.chatHistory
-    .filter((message) => message.role !== 'tool_use' || !isPendingTool(message))
-    .map((message) => {
-      if (message.role !== 'assistant' || !message.toolCalls?.some(isPendingTool)) return message
-      return { ...message, toolCalls: message.toolCalls.filter((tool) => !isPendingTool(tool)) }
-    })
-
-  if (!messages.some((message) => message.role === 'user')) {
-    const text = session.lastUserMessage?.trim()
-    if (text) {
-      messages.push({
-        role: 'user',
-        content: text,
-        timestamp: session.lastUserMessageAt || session.lastActivityAt || Date.now(),
-      })
-    }
-  }
-
-  if (!messages.some((message) => message.role === 'assistant')) {
-    const text = (session.responseText || session.description || '').trim()
-    if (text) {
-      messages.push({
-        role: 'assistant',
-        content: text,
-        timestamp: session.taskCompletedAt || session.lastActivityAt || Date.now(),
-      })
-    }
-  }
-
-  for (const tool of (session.activeTools || [])) {
-    if (isPendingTool(tool)) continue
-    if (!messages.some((m) => m.role === 'tool_use' && m.toolName === tool.toolName && m.toolUseId === tool.toolUseId)) {
-      messages.push({
-        role: 'tool_use',
-        toolName: tool.toolName,
-        toolInput: tool.toolInput,
-        status: tool.status as ToolStatus,
-        timestamp: tool.startedAt || tool.completedAt || Date.now(),
-        toolUseId: tool.toolUseId,
-      })
-    }
-  }
-
-  return messages
+function focusNotchSearch() {
+  void requestNotchFocus(true)
 }
 
 interface ChatViewProps {
@@ -148,13 +106,52 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
     agentId: string
     title: string
     subtitle?: string
-    messages: ChatMessage[]
+    messages: ParsedMessage[]
     loading: boolean
     error?: string
   } | null>(null)
   const activeSessionId = activeSession?.id
   const activeSessionChatLength = activeSession?.chatHistory.length ?? 0
   const subagentHistoryLength = subagentHistory?.sessionId === activeSessionId ? subagentHistory?.messages.length : undefined
+
+  const currentSubagentHistory = subagentHistory?.sessionId === activeSessionId ? subagentHistory : null
+  const subagentMessages = currentSubagentHistory?.messages
+  const displayedMessages = useMemo(() => subagentMessages
+    ? mapParsedMessages(subagentMessages)
+    : activeSession ? remoteDisplayMessages(activeSession) : [], [activeSession, subagentMessages])
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const searchButtonRef = useRef<HTMLButtonElement>(null)
+  const [searchScope, setSearchScope] = useState<string | null>(null)
+  const scope = JSON.stringify([activeSessionId, currentSubagentHistory?.agentId])
+  if (searchScope && searchScope !== scope) setSearchScope(null)
+  const searchOpen = searchScope === scope
+  const searchRows = useMemo(() => {
+    if (!searchOpen) return []
+    return subagentMessages ? transcriptRows(subagentMessages) : displayedRows(displayedMessages)
+  }, [searchOpen, subagentMessages, displayedMessages])
+  const closeSearch = useCallback(() => {
+    setSearchScope(null)
+    searchButtonRef.current?.focus({ preventScroll: true })
+  }, [])
+
+  useEffect(() => {
+    if (!activeSessionId || !isPresent) return
+    const handleFind = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isComposingKey(event)) return
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        event.stopPropagation()
+        setSearchScope(scope)
+        searchInputRef.current?.select()
+      } else if (searchOpen && event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeSearch()
+      }
+    }
+    window.addEventListener('keydown', handleFind, true)
+    return () => window.removeEventListener('keydown', handleFind, true)
+  }, [activeSessionId, closeSearch, isPresent, scope, searchOpen])
 
   useLayoutEffect(() => {
     if (!isPresent || !activeSessionId) return
@@ -200,10 +197,10 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
 
   // Auto-scroll to bottom
   useEffect(() => {
-    if (!userScrolled && contentRef.current) {
+    if (!searchOpen && !userScrolled && contentRef.current) {
       contentRef.current.scrollTop = contentRef.current.scrollHeight
     }
-  }, [activeSessionChatLength, subagentHistoryLength, userScrolled])
+  }, [activeSessionChatLength, subagentHistoryLength, userScrolled, searchOpen])
 
   const handleScroll = useCallback(() => {
     if (!contentRef.current) return
@@ -276,8 +273,8 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
 
   const handleJump = () => {
     if (!activeSession) return
-    setNotchFocusable(false).catch(() => {})
-    jumpToTerminal(activeSession.id).catch((error) => console.warn('[ChatView] jumpToTerminal:', error))
+    requestNotchFocus(false)
+    jumpFromIsland(activeSession.id)
   }
 
   const handleOpenSubagentHistory = useCallback((subagent: SubagentInfo) => {
@@ -304,7 +301,7 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
           if (!current || current.sessionId !== activeSessionId || current.agentId !== subagent.agentId) return current
           return {
             ...current,
-            messages: mapParsedMessages(parsed),
+            messages: parsed,
             loading: false,
           }
         })
@@ -336,17 +333,33 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
     return null
   }
 
-  const currentSubagentHistory = subagentHistory?.sessionId === activeSession.id ? subagentHistory : null
-  const displayedMessages = currentSubagentHistory?.messages ?? remoteDisplayMessages(activeSession)
   const agentName = getAgentDisplayName(activeSession)
   const showHistoryLimitNotice = !currentSubagentHistory && activeSession.chatHistoryMeta?.hasMore
 
   return (
     <div className="chat-view" data-inline-reply-session-id={currentSubagentHistory ? undefined : activeSession.id}>
-      <ChatHeader session={activeSession} backRef={backRef} onBack={onBack} onJump={handleJump} />
+      <ChatHeader
+        session={activeSession} backRef={backRef} onBack={onBack} onJump={handleJump}
+        searchButtonRef={searchButtonRef} searchOpen={searchOpen}
+        onSearch={() => searchOpen ? closeSearch() : setSearchScope(scope)}
+      />
 
       {islandMonitorSubagents && showAgentActivityDetails && activeSession.subagents && activeSession.subagents.length > 0 && (
         <SubagentList subagents={activeSession.subagents} onOpenHistory={handleOpenSubagentHistory} />
+      )}
+
+      {searchOpen && (
+        <ChatSearch
+          inputRef={searchInputRef}
+          rows={searchRows}
+          beforeFocus={focusNotchSearch}
+          fontSize={contentFontSize}
+          historyCount={activeSession.chatHistoryMeta?.totalCount}
+          historySessionId={!currentSubagentHistory && (showHistoryLimitNotice || activeSession.chatHistoryMeta?.transcriptPath)
+            ? activeSession.id : undefined}
+          agentName={currentSubagentHistory?.title ?? agentName}
+          onClose={closeSearch}
+        />
       )}
 
       <div className="chat-view__messages glass-scroll" ref={contentRef} onScroll={handleScroll} style={{ fontSize: contentFontSize }}>
@@ -455,7 +468,7 @@ export function ChatView({ onBack, focusBack, onFocusRestored, initialSubagentId
           onAutoApprove={handleAutoApprove}
           onSendMessage={handleSend}
           onDraftStateChange={onInputDraftStateChange}
-          onJumpToHostApp={() => jumpToTerminal(activeSession.id).catch((error) => console.warn('[ChatView] jumpToTerminal:', error))}
+          onJumpToHostApp={() => jumpFromIsland(activeSession.id)}
         />
       )}
 

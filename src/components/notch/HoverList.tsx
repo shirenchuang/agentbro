@@ -7,12 +7,15 @@ import remarkGfm from 'remark-gfm'
 import type { DiffContent, OverlayItem, PermissionRequest, SessionNotice, SessionState, SubagentInfo, TaskInfo } from '../../types/agent'
 import { computePriority } from '../../types/priority'
 import { PixelIndicator } from './PixelIndicator'
+import { PlanComments, PlanCommentToggle } from './PlanComments'
+import { usePlanReview } from '../../hooks/usePlanReview'
 import { MascotRouter } from './mascots'
 import { useConfigStore } from '../../stores/configStore'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, getPermissionReply, planKey, planReplyError, questionKey, questionReplyError, useSessionStore } from '../../stores/sessionStore'
 import { isDarkColorTheme, useThemeStore } from '../../stores/themeStore'
-import { setNotchFocusable } from '../../services/tauriApi'
+import { requestNotchFocus } from '../../services/islandCommands'
 import { islandActionProps, runIslandAction } from '../../utils/islandActions'
+import { sessionNeedsAttention } from '../../utils/islandInteraction'
 import { isComposingKey } from '../../utils/keyboardShortcuts'
 import { formatDurationShort } from '../../utils/time'
 import { getToolActivityLabel, getToolDisplayName } from '../../utils/toolLabels'
@@ -208,17 +211,32 @@ function latestAssistantPreview(session: SessionState): string | undefined {
   return undefined
 }
 
-function getHoverSessionTitle(session: SessionState, recentUserMessage?: string): string {
-  const project = (session.project || '').trim()
+function sessionTitleText(session: SessionState, recentUserMessage?: string) {
   const explicitTitle = normalizeCodexPreviewText(stripMarkdown(session.sessionTitle || ''))
-  const title = explicitTitle && !isInternalCodexPrompt(explicitTitle)
+  return explicitTitle && !isInternalCodexPrompt(explicitTitle)
     ? explicitTitle
     : (recentUserMessage || '')
+}
+
+function getHoverSessionTitle(session: SessionState, recentUserMessage?: string): string {
+  const project = (session.project || '').trim()
+  const title = sessionTitleText(session, recentUserMessage)
 
   if (project && title && title !== project && !title.startsWith(`${project} ·`)) {
     return `${project} · ${truncateText(title, 80)}`
   }
   return title || project || 'Session'
+}
+
+function sessionMatches(session: SessionState, terms: string[]) {
+  const prompt = latestUserMessage(session)
+  const fields = [
+    session.project, session.cwd, sessionTitleText(session), prompt,
+    session.agentType, getAgentDisplayName(session), session.engineLabel,
+    session.terminal, getSessionTerminalLabel(session), getSessionAppLabel(session),
+    session.remoteHostName, session.remoteHostId, session.wslDistribution,
+  ].join(' ').normalize('NFKC').toLowerCase()
+  return terms.every((term) => fields.includes(term))
 }
 
 function isGenericProcessingDescription(text: string | undefined): boolean {
@@ -756,7 +774,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
   }, [anyInputActive, onDraftStateChange])
   useEffect(() => () => onDraftStateChange?.(false), [onDraftStateChange])
   useEffect(() => {
-    if (anyInputActive) return () => { void setNotchFocusable(false) }
+    if (anyInputActive) return () => { void requestNotchFocus(false) }
   }, [anyInputActive])
 
   if (!q) return null
@@ -902,7 +920,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
                       type="button"
                       className="hover-list__inline-chip hover-list__inline-chip--other"
                       {...islandActionProps(() => {
-                        setNotchFocusable(true)
+                        requestNotchFocus(true)
                         setNestedInputStates((prev) => ({ ...prev, [qi]: true }))
                       })}
                     >
@@ -1011,7 +1029,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
                   } else if (e.key === 'Escape') {
                     setShowCustomInput(false)
                     setCustomText('')
-                    setNotchFocusable(false)
+                    requestNotchFocus(false)
                   }
                 }}
               />
@@ -1021,7 +1039,7 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
               type="button"
               className="hover-list__inline-question-opt hover-list__inline-question-opt--other"
               {...islandActionProps(() => {
-                setNotchFocusable(true)
+                requestNotchFocus(true)
                 setShowCustomInput(true)
               })}
             >
@@ -1050,19 +1068,17 @@ function InlineQuestionPreview({ session, onDraftStateChange }: { session: Sessi
 
 function InlinePlanPreview({ session }: { session: SessionState }) {
   const { t } = useTranslation()
-  const [feedback, setFeedback] = useState('')
+  const review = usePlanReview(session.id, session)
   const error = useSessionStore((state) => planReplyError(state, session.id, session))
   if (!session.planTitle && !session.planContent) return null
   const permissions = session.planPermissions || []
-  const trimmedFeedback = feedback.trim()
 
   const submitPlan = (mode: string, message?: string) => {
     void answerDisplayedPlan(session.id, session, mode, message)
   }
 
   const submitFeedback = () => {
-    if (!trimmedFeedback) return
-    submitPlan('feedback', trimmedFeedback)
+    if (review.message) submitPlan('feedback', review.message)
   }
 
   return (
@@ -1076,13 +1092,16 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
         <div className="hover-list__inline-plan-title">
           {session.planTitle || 'Plan'}
         </div>
+        <PlanCommentToggle review={review} />
         <span className="hover-list__inline-plan-badge">{t('notch.plan', { defaultValue: 'Plan' })}</span>
       </div>
       {session.planContent && (
         <div className="hover-list__inline-plan-content">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ExternalLink }}>
-            {formatPlanMarkdown(session.planContent)}
-          </ReactMarkdown>
+          {review.open ? <PlanComments review={review} /> : (
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ExternalLink }}>
+              {formatPlanMarkdown(session.planContent)}
+            </ReactMarkdown>
+          )}
         </div>
       )}
       {permissions.length > 0 && (
@@ -1108,16 +1127,16 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
       <div className="hover-list__inline-plan-feedback">
         <input
           className="hover-list__inline-plan-input"
-          data-has-draft={trimmedFeedback ? 'true' : 'false'}
+          data-has-draft={Boolean(review.message)}
           placeholder={t('notch.planFeedback', { defaultValue: 'Tell Claude what to change...' })}
-          value={feedback}
-          onChange={(e) => setFeedback(e.target.value)}
+          value={review.feedback}
+          onChange={(e) => review.setFeedback(e.target.value)}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           onFocus={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
             e.stopPropagation()
-            if (e.key === 'Enter' && trimmedFeedback && !isComposingKey(e.nativeEvent)) {
+            if (e.key === 'Enter' && !isComposingKey(e.nativeEvent)) {
               submitFeedback()
             }
           }}
@@ -1125,7 +1144,7 @@ function InlinePlanPreview({ session }: { session: SessionState }) {
         <button
           type="button"
           className="hover-list__inline-plan-send"
-          disabled={!trimmedFeedback}
+          disabled={!review.message}
           {...islandActionProps(submitFeedback)}
         >
           {t('notch.sendFeedback', { defaultValue: 'Send Feedback' })}
@@ -1169,6 +1188,7 @@ function SessionCard({
   animDuration,
   animDelay,
   selected,
+  hidden,
   activeOverlay,
 }: {
   session: SessionState
@@ -1179,6 +1199,7 @@ function SessionCard({
   animDuration: number
   animDelay: number
   selected: boolean
+  hidden: boolean
   activeOverlay?: OverlayItem | null
 }) {
   const { t } = useTranslation()
@@ -1249,9 +1270,10 @@ function SessionCard({
   return (
     <motion.div
       key={session.id}
-      inert={!isPresent}
-      aria-hidden={!isPresent || undefined}
-      initial={{ opacity: 0 }}
+      hidden={hidden}
+      inert={hidden || !isPresent}
+      aria-hidden={hidden || !isPresent || undefined}
+      initial={animDuration === 0 ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: animDuration, delay: animDelay }}
@@ -1493,6 +1515,9 @@ export function HoverList({
 
   const [showAll, setShowAll] = useState(false)
   const listRef = useRef<HTMLDivElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState('')
+  const [attentionOnly, setAttentionOnly] = useState(false)
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const selectedSessionIdRef = useRef<string | null>(null)
 
@@ -1504,10 +1529,74 @@ export function HoverList({
   }, [sessions])
 
   const totalSessions = sorted.length
+  const attention = useMemo(() => sorted.filter((session) => sessionNeedsAttention(session)
+    || getOverlayPermissionForSession(session, activeOverlay)), [activeOverlay, sorted])
+  const matches = useMemo(() => {
+    const terms = query.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean)
+    return terms.length ? sorted.filter((session) => sessionMatches(session, terms)) : null
+  }, [query, sorted])
+  const filtering = attentionOnly || matches !== null
+  const showSearch = totalSessions > 1 || !!query || attentionOnly
+  if (!totalSessions && showSearch) {
+    setQuery('')
+    setAttentionOnly(false)
+  }
   const restoreIndex = restoreFocusTo ? sorted.findIndex(({ id }) => id === restoreFocusTo) : -1
   if (!showAll && maxVisibleSessions > 0 && restoreIndex >= maxVisibleSessions) setShowAll(true)
-  const isLimited = maxVisibleSessions > 0 && !showAll && totalSessions > maxVisibleSessions
-  const visibleSessions = isLimited ? sorted.slice(0, maxVisibleSessions) : sorted
+  const isLimited = !filtering && maxVisibleSessions > 0 && !showAll && totalSessions > maxVisibleSessions
+  const visibleSessions = attentionOnly ? attention : matches ?? (isLimited ? sorted.slice(0, maxVisibleSessions) : sorted)
+  const visibleIds = new Set(visibleSessions.map((session) => session.id))
+  // Inline question drafts and the active plan editor must survive filtering.
+  const mountedSessions = sorted.filter((session) => visibleIds.has(session.id)
+    || session.pendingQuestion || session.planTitle || session.planContent)
+  if (filtering && (!selectedSessionId || !visibleIds.has(selectedSessionId))) {
+    const firstId = visibleSessions[0]?.id ?? null
+    if (firstId !== selectedSessionId) setSelectedSessionId(firstId)
+  }
+
+  const changeFilter = (value: string, pending = false) => {
+    setQuery(value)
+    setAttentionOnly(pending)
+    selectedSessionIdRef.current = null
+    setSelectedSessionId(null)
+    listRef.current?.scrollIntoView?.({ block: 'start' })
+  }
+
+  const clearSearch = (event: MouseEvent<HTMLButtonElement>) => {
+    runIslandAction(event, () => {
+      changeFilter('')
+      searchRef.current?.focus()
+    })
+  }
+
+  const toggleAttention = (event: MouseEvent<HTMLButtonElement>) => {
+    runIslandAction(event, () => changeFilter('', !attentionOnly))
+  }
+
+  const handleSearchKey = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation()
+    if (!isPresent || isComposingKey(event.nativeEvent)) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (query || attentionOnly) changeFilter('')
+      else listRef.current?.focus({ preventScroll: true })
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      if (!event.repeat && selectedSessionId && visibleIds.has(selectedSessionId)) {
+        onSessionClick(selectedSessionId, { fromKeyboard: true })
+      }
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      const index = visibleSessions.findIndex((session) => session.id === selectedSessionId)
+      const step = event.key === 'ArrowDown' ? 1 : -1
+      const next = visibleSessions[Math.max(0, Math.min(index + step, visibleSessions.length - 1))]
+      if (!next || !listRef.current) return
+      selectedSessionIdRef.current = next.id
+      setSelectedSessionId(next.id)
+      sessionTitleButtons(listRef.current).find((title) => title.dataset.sessionTitleId === next.id)
+        ?.scrollIntoView?.({ block: 'nearest' })
+    }
+  }
 
   useLayoutEffect(() => {
     if (!isPresent || restoreFocusTo === undefined || !listRef.current) return
@@ -1518,12 +1607,19 @@ export function HoverList({
   }, [isPresent, onFocusRestored, restoreFocusTo])
 
   useLayoutEffect(() => {
-    if (!isPresent || visibleSessions.length === 0) return
+    if (!isPresent) return
 
     const handler = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || isComposingKey(event)) return
       const target = event.target
       if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return
+      if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey && searchRef.current) {
+        event.preventDefault()
+        searchRef.current.focus()
+        searchRef.current.select()
+        return
+      }
+      if (visibleSessions.length === 0) return
       const control = target instanceof Element ? target.closest('button, [role="button"], a[href]') : null
 
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -1594,7 +1690,53 @@ export function HoverList({
   }
 
   return (
-    <div className="hover-list" ref={listRef} tabIndex={-1}>
+    <div className={`hover-list${filtering ? ' hover-list--filtered' : ''}`} ref={listRef} tabIndex={-1}>
+      {showSearch && (
+        <div className="hover-list__filters" data-no-drag>
+          <div className="hover-list__search">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+              <circle cx="7" cy="7" r="4.8" />
+              <path d="m10.6 10.6 3.5 3.5" strokeLinecap="round" />
+            </svg>
+            <input
+              ref={searchRef}
+              type="search"
+              autoComplete="off"
+              spellCheck={false}
+              value={query}
+              aria-label={t('notch.sessionSearch.label')}
+              aria-keyshortcuts="/"
+              placeholder={t('notch.sessionSearch.placeholder')}
+              onChange={(event) => changeFilter(event.target.value)}
+              onKeyDown={handleSearchKey}
+            />
+            {query ? (
+              <>
+                <span className="hover-list__result-count" role="status">{visibleSessions.length}/{totalSessions}</span>
+                <button
+                  type="button"
+                  aria-label={t('notch.sessionSearch.clear')}
+                  className="hover-list__clear-search"
+                  onMouseDown={clearSearch}
+                  onClick={clearSearch}
+                >×</button>
+              </>
+            ) : <kbd aria-hidden>/</kbd>}
+          </div>
+          {(attention.length > 0 || attentionOnly) && (
+            <button
+              type="button"
+              className="hover-list__attention"
+              aria-pressed={attentionOnly}
+              aria-label={t('notch.sessionSearch.attention', { count: attention.length })}
+              onMouseDown={toggleAttention}
+              onClick={toggleAttention}
+            >
+              {t('notch.sessionSearch.pending')} <span>{attention.length}</span>
+            </button>
+          )}
+        </div>
+      )}
       {hookNotification && (
         <div className={`hover-list__hook-notice hover-list__hook-notice--${hookNotification}`}>
           <span className="hover-list__hook-dot" />
@@ -1605,8 +1747,14 @@ export function HoverList({
           </span>
         </div>
       )}
+      {visibleSessions.length === 0 && (
+        <div className="hover-list__no-results" role="status">
+          {t(attentionOnly ? 'notch.sessionSearch.caughtUp' : 'notch.sessionSearch.noMatches')}
+          <button type="button" onMouseDown={clearSearch} onClick={clearSearch}>{t('notch.sessionSearch.reset')}</button>
+        </div>
+      )}
       <AnimatePresence initial={false}>
-        {visibleSessions.map((session, index) => (
+        {mountedSessions.map((session, index) => (
           <SessionCard
             key={session.id}
             session={session}
@@ -1614,9 +1762,10 @@ export function HoverList({
             onSubagentClick={onSubagentClick}
             onJumpToTerminal={onJumpToTerminal}
             onInputDraftStateChange={onInputDraftStateChange}
-            animDuration={animDuration}
-            animDelay={index * 0.03 * islandAnimationScale}
+            animDuration={filtering ? 0 : animDuration}
+            animDelay={filtering ? 0 : index * 0.03 * islandAnimationScale}
             selected={session.id === selectedSessionId}
+            hidden={!visibleIds.has(session.id)}
             activeOverlay={activeOverlay}
           />
         ))}

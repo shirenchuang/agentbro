@@ -6,7 +6,7 @@ import { skillApiV2, type ConversationMigrationDirection, type ConversationMigra
 import { agentApi } from '../../services/agentApi'
 import { captureProjectView } from '../../stores/skillStoreV2'
 import { PreviewDialog } from './PreviewDialog'
-import { writeClipboardText } from './clipboard'
+import { writeClipboardText } from '../../utils/clipboard'
 import './ProjectConversationMigration.css'
 
 const agents = { codex: 'Codex', zcode: 'ZCode', 'claude-code': 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode' }

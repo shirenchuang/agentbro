@@ -867,6 +867,35 @@ fn hook_input_data(input: &str, forced_event: Option<&str>) -> Option<serde_json
     }
 }
 
+fn copy_cursor_observation(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    data: &serde_json::Value,
+    event: &str,
+) {
+    if let Some(id) = string_field(data, &["conversation_id"]).filter(|id| !id.is_empty()) {
+        obj.insert("session_id".into(), id.into());
+    }
+    if string_field(data, &["cwd"]).is_none_or(str::is_empty) {
+        if let Some(root) = first_string_array_field(data, "workspace_roots") {
+            obj.insert("cwd".into(), root.into());
+        }
+    }
+    match event {
+        "Stop" => copy_optional_field(obj, data, "outcome", &["status"]),
+        "afterShellExecution" => {
+            copy_optional_field(obj, data, "command", &["command"]);
+            copy_optional_field(obj, data, "stdout", &["output"]);
+            copy_optional_field(obj, data, "duration_ms", &["duration"]);
+        }
+        "afterMCPExecution" => {
+            copy_optional_field(obj, data, "mcp_server", &["mcp_server_name"]);
+            copy_optional_field(obj, data, "mcp_result", &["result_json"]);
+            copy_optional_field(obj, data, "duration_ms", &["duration"]);
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     let source = arg_value("--source")
         .or_else(|| std::env::var("AGENTBRO_AGENT").ok())
@@ -1691,6 +1720,10 @@ fn main() {
         }
     }
 
+    if source == "cursor" {
+        copy_cursor_observation(obj, &data, hook_event);
+    }
+
     // Send event (non-PermissionRequest path)
     send_and_maybe_receive(&state, false);
     if is_antigravity_source(&source) {
@@ -1701,6 +1734,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_native_fields_reach_the_adapter() {
+        use agentbro_lib::agents::{cursor::CursorAdapter, AgentAdapter, AgentEvent};
+        let parse = |event: &str, data: serde_json::Value| {
+            let event = normalize_hook_event(event);
+            let mut state = serde_json::json!({"event": event, "session_id": "unknown"});
+            copy_cursor_observation(state.as_object_mut().unwrap(), &data, event);
+            CursorAdapter::new().parse_event(&state).unwrap()
+        };
+        assert!(matches!(
+            parse("sessionStart", serde_json::json!({
+                "conversation_id": "chat-1", "workspace_roots": ["/work/app", "/work/lib"]
+            })),
+            AgentEvent::SessionStart { session_id, cwd, .. } if session_id == "chat-1" && cwd == "/work/app"
+        ));
+        assert!(matches!(
+            parse("afterShellExecution", serde_json::json!({
+                "conversation_id": "chat-1", "command": "pwd", "output": "/work/app", "duration": 15
+            })),
+            AgentEvent::ShellExecutionEnd { session_id, command, stdout, duration_ms: 15, .. }
+                if session_id == "chat-1" && command == "pwd" && stdout.as_deref() == Some("/work/app")
+        ));
+        assert!(matches!(
+            parse("afterMCPExecution", serde_json::json!({
+                "conversation_id": "chat-2", "mcp_server_name": "docs", "result_json": "[]", "duration": 8
+            })),
+            AgentEvent::MCPExecutionEnd { session_id, server_name, result, duration_ms: 8, .. }
+                if session_id == "chat-2" && server_name == "docs" && result.as_deref() == Some("[]")
+        ));
+        assert!(matches!(
+            parse("stop", serde_json::json!({"conversation_id": "chat-1", "status": "aborted"})),
+            AgentEvent::Interrupt { session_id } if session_id == "chat-1"
+        ));
+    }
 
     #[test]
     fn hook_requests_waiting_for_replies_advertise_an_open_write_half() {

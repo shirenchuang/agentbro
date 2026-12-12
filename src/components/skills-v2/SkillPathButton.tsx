@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { LOCAL_RUNTIME_ENVIRONMENT_ID, useRuntimeEnvironmentStore } from '../../stores/runtimeEnvironmentStore'
 import { useSkillStoreV2 } from '../../stores/skillStoreV2'
 import { skillApiV2 } from '../../services/skillApiV2'
-import { writeClipboardText } from './clipboard'
+import { writeClipboardText } from '../../utils/clipboard'
 
 export type SkillPathAction = 'open' | 'reveal' | 'link'
 

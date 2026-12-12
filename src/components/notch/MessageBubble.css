@@ -9,6 +9,8 @@
 .msg--user {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
 }
 
 .msg__pill {
@@ -108,7 +110,17 @@
   max-width: 100%;
 }
 
+.msg__answer {
+  display: flex;
+  gap: 4px;
+}
+
+.msg--user > .chat-copy {
+  align-self: center;
+}
+
 .msg__content {
+  flex: 1;
   min-width: 0;
   max-width: 100%;
   font-size: 12px;
@@ -286,6 +298,39 @@
   border: 1px solid var(--island-code-border);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.msg__code {
+  margin: 6px 0;
+  border: 1px solid var(--island-code-border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--island-code-block-bg, var(--island-code-bg));
+}
+
+.msg__code-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 10px;
+  background: var(--island-subtle);
+  border-bottom: 1px solid var(--island-code-border);
+}
+
+.msg__code-bar > span {
+  font: 11px var(--font-mono, monospace);
+  color: var(--island-text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.markdown-body .msg__code > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .msg__content.markdown-body pre code,

@@ -1,9 +1,10 @@
 /* MessageBubble — Renders a single chat message by type */
 import { useEffect, useState, type ImgHTMLAttributes } from 'react'
 import { useTranslation } from 'react-i18next'
-import Markdown, { defaultUrlTransform, type UrlTransform } from 'react-markdown'
+import Markdown, { defaultUrlTransform, type ExtraProps, type UrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { ChatMessage, ChatToolCall } from '../../types/agent'
+import { ChatCopyButton } from './ChatCopyButton'
 import { DiffView } from './DiffView'
 import { StatusDot } from '../shared'
 import { PlatformIcon } from '../platform/PlatformIcon'
@@ -24,6 +25,7 @@ export function MessageBubble({ message, agentType = 'claude-code', agentName }:
     case 'user':
       return (
         <div className="msg msg--user">
+          {message.content && <ChatCopyButton kind="message" text={message.content} />}
           <div className="msg__pill">
             {message.content && (
               <div className="msg__user-content">
@@ -113,7 +115,7 @@ function AssistantMessage({
                 )}
                 {hasIntermediateText && (
                   <div className="msg__process-section markdown-body">
-                    <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} urlTransform={markdownUrlTransform}>{message.content}</Markdown>
+                    <Markdown remarkPlugins={[remarkGfm]} components={answerComponents} urlTransform={markdownUrlTransform}>{message.content}</Markdown>
                   </div>
                 )}
                 {toolCalls.length > 0 && (
@@ -129,8 +131,11 @@ function AssistantMessage({
         )}
 
         {finalContent && (
-          <div className="msg__content selectable markdown-body">
-            <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} urlTransform={markdownUrlTransform}>{finalContent}</Markdown>
+          <div className="msg__answer">
+            <div className="msg__content selectable markdown-body">
+              <Markdown remarkPlugins={[remarkGfm]} components={answerComponents} urlTransform={markdownUrlTransform}>{finalContent}</Markdown>
+            </div>
+            <ChatCopyButton kind="reply" text={finalContent} />
           </div>
         )}
         {message.images && message.images.length > 0 && (
@@ -186,6 +191,31 @@ function AssistantToolCall({ tool }: { tool: ChatToolCall }) {
 const markdownComponents = {
   a: ExternalLink,
   img: MarkdownImage,
+}
+
+const answerComponents = { ...markdownComponents, pre: CodeBlock }
+
+function CodeBlock({ node, children }: ExtraProps & { children?: React.ReactNode }) {
+  const code = node?.children[0]
+  if (code?.type !== 'element' || code.tagName !== 'code') return <pre>{children}</pre>
+  const body = code.children[0]
+  if (body?.type !== 'text') return <pre>{children}</pre>
+
+  const classes = code.properties.className
+  const language = Array.isArray(classes)
+    ? classes.find(name => typeof name === 'string' && name.startsWith('language-'))
+    : undefined
+  // The Markdown renderer appends one newline to each code block.
+  const text = body.value.replace(/\n$/, '')
+  return (
+    <div className="msg__code">
+      <div className="msg__code-bar">
+        <span>{typeof language === 'string' && language.slice('language-'.length)}</span>
+        {text && <ChatCopyButton kind="code" text={text} />}
+      </div>
+      <pre>{children}</pre>
+    </div>
+  )
 }
 
 const markdownUrlTransform: UrlTransform = (url, key) => {

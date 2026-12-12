@@ -2013,7 +2013,7 @@
 }
 
 .sound-import-status--error {
-  color: var(--settings-danger);
+  color: color-mix(in srgb, var(--settings-danger) 65%, var(--settings-text-primary));
   background: rgba(255, 59, 48, 0.12);
 }
 
@@ -3548,6 +3548,16 @@
   border-color: rgba(52, 199, 89, 0.18);
   background: rgba(52, 199, 89, 0.08);
   font-size: 13px;
+}
+
+.update-dialog__error {
+  color: color-mix(in srgb, var(--settings-danger) 65%, var(--settings-text-primary));
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.update-dialog__ready + .update-dialog__error {
+  margin-top: 10px;
 }
 
 .update-dialog__command {

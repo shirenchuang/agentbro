@@ -73,6 +73,7 @@ export function getAgentDisplayName(session: SessionState): string {
   switch (session.agentType) {
     case 'claude-code': return 'Claude'
     case 'gemini-cli': return 'Gemini'
+    case 'opencode': return 'OpenCode'
     case 'gemini-desktop': return 'Gemini Desktop'
     case 'deepseek-harness': return 'DeepSeek Harness'
     case 'qoder-desktop': return 'Qoder Desktop'

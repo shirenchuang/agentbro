@@ -17,6 +17,9 @@ const tauriMocks = vi.hoisted(() => ({
   updateIslandPreferences: vi.fn<(patch: IslandPreferencesPatch) => Promise<void>>(),
   previewIslandLayout: vi.fn(() => Promise.resolve()),
   clearIslandLayoutPreview: vi.fn(() => Promise.resolve()),
+  setSoundVolume: vi.fn<(volume: number) => Promise<void>>(() => Promise.resolve()),
+  setSoundEnabled: vi.fn<(enabled: boolean) => Promise<void>>(() => Promise.resolve()),
+  setProbeSessionFilter: vi.fn<(enabled: boolean) => Promise<void>>(() => Promise.resolve()),
   previewSound: vi.fn(() => Promise.resolve()),
   setSoundEventRule: vi.fn(() => Promise.resolve()),
   registerGlobalShortcut: vi.fn(() => Promise.resolve()),
@@ -45,6 +48,9 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
     updateIslandPreferences: tauriMocks.updateIslandPreferences,
     previewIslandLayout: tauriMocks.previewIslandLayout,
     clearIslandLayoutPreview: tauriMocks.clearIslandLayoutPreview,
+    setSoundVolume: tauriMocks.setSoundVolume,
+    setSoundEnabled: tauriMocks.setSoundEnabled,
+    setProbeSessionFilter: tauriMocks.setProbeSessionFilter,
     previewSound: tauriMocks.previewSound,
     setSoundEventRule: tauriMocks.setSoundEventRule,
     registerGlobalShortcut: tauriMocks.registerGlobalShortcut,
@@ -519,6 +525,47 @@ describe('settings island menu', () => {
     expect(tauriMocks.previewIslandLayout).toHaveBeenCalledWith('expanded', expect.objectContaining({
       detailPanelMaxHeight: 420,
     }))
+  })
+
+  it('sends an unambiguous normalized volume even at one percent', () => {
+    useConfigStore.setState({ volume: 70 })
+    render(<IslandSection activeView="notify" />)
+    const slider = screen.getByRole('slider')
+    for (const volume of [1, 0, 70, 100]) {
+      fireEvent.change(slider, { target: { value: String(volume) } })
+      fireEvent.pointerUp(slider)
+      expect(tauriMocks.setSoundVolume).toHaveBeenLastCalledWith(volume / 100)
+      expect(useConfigStore.getState().volume).toBe(volume)
+    }
+  })
+
+  it('restores the sound switch on failure and clears the warning on retry', async () => {
+    useConfigStore.setState({ soundEnabled: true })
+    tauriMocks.setSoundEnabled.mockRejectedValueOnce('Read-only configuration')
+    render(<IslandSection activeView="notify" />)
+    const toggle = screen.getByRole('switch', { name: 'settings.enableSounds' })
+
+    fireEvent.click(toggle)
+    expect(await screen.findByRole('alert')).toHaveTextContent('settings.soundSaveFailed')
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(toggle)
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    act(() => useConfigStore.setState({ soundEnabled: true }))
+  })
+
+  it('uses the configured default volume and reports a partial reset without skipping later settings', async () => {
+    useConfigStore.setState({ volume: 35, soundEnabled: false })
+    tauriMocks.setSoundEnabled.mockRejectedValueOnce('Read-only configuration')
+    render(<IslandSection activeView="overview" />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.reset' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('settings.islandResetFailed')
+    expect(tauriMocks.setSoundVolume).toHaveBeenCalledWith(0.7)
+    expect(tauriMocks.setProbeSessionFilter).toHaveBeenCalledWith(false)
+    expect(tauriMocks.setDisplayId).toHaveBeenCalledWith('auto')
+    expect(useConfigStore.getState().soundEnabled).toBe(false)
+    act(() => useConfigStore.setState({ soundEnabled: true }))
   })
 
   it('localizes sound event labels and explains probe session filtering', async () => {

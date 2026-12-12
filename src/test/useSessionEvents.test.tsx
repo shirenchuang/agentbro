@@ -115,6 +115,35 @@ describe('useSessionEvents', () => {
     expect(useSessionStore.getState().sessions.session.phase).toBe('waiting_approval')
   })
 
+  it('reports a failed read, supports manual refresh and cannot let a late refresh hide a live update', async () => {
+    const status = vi.fn()
+    const late = deferred<BackendSessionSnapshot>()
+    tauri.getSessionSnapshot.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ revision: 1, sessions: [makeSession('processing')] })
+      .mockReturnValueOnce(late.promise)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { result } = renderHook(() => useSessionEvents('events', status))
+    await waitFor(() => expect(status).toHaveBeenLastCalledWith('error'))
+    act(() => result.current())
+    await waitFor(() => expect(status).toHaveBeenLastCalledWith('live'))
+    act(() => result.current())
+    expect(status).toHaveBeenLastCalledWith('loading')
+    act(() => tauri.listen.mock.calls[0][1]({ payload: { revision: 3, sessions: [makeSession('waiting_approval')] } }))
+    await act(async () => late.resolve({ revision: 2, sessions: [] }))
+    expect(status).toHaveBeenLastCalledWith('live')
+    expect(useSessionStore.getState().sessions.session.phase).toBe('waiting_approval')
+  })
+
+  it('can still load the board manually if event subscription fails', async () => {
+    const status = vi.fn()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    tauri.listen.mockRejectedValueOnce(new Error('unavailable'))
+    tauri.getSessionSnapshot.mockResolvedValueOnce({ revision: 1, sessions: [makeSession('processing')] })
+    renderHook(() => useSessionEvents('events', status))
+    await waitFor(() => expect(status).toHaveBeenLastCalledWith('manual'))
+    expect(useSessionStore.getState().sessionList).toHaveLength(1)
+  })
+
   it('keeps one fallback read in flight and drops it after a newer event', async () => {
     vi.useFakeTimers()
     const stalePoll = deferred<BackendSessionSnapshot>()

@@ -173,7 +173,10 @@ pub fn parse_cursor_execution_event(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let result = raw.get("mcp_result").map(|v| v.to_string());
+            let result = raw.get("mcp_result").map(|value| match value {
+                serde_json::Value::String(text) => text.clone(),
+                value => value.to_string(),
+            });
             let error = raw
                 .get("mcp_error")
                 .or_else(|| raw.get("error"))

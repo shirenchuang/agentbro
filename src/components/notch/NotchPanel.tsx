@@ -5,7 +5,9 @@ import { AnimatePresence, motion, useIsPresent } from 'framer-motion'
 import { answerDisplayedPermission, answerDisplayedPlan, answerDisplayedQuestion, useSessionStore, selectActiveSession, selectSessionList, selectPanelState, selectRateLimits, selectUsageSnapshots, selectActiveOverlay, type PlanIdentity, type QuestionIdentity } from '../../stores/sessionStore'
 import { useConfigStore } from '../../stores/configStore'
 import { useUpdateStore } from '../../stores/updateStore'
-import { sendMessage, jumpToTerminal, resizeNotch, setNotchOpacity, performHaptic, setNotchFocusable, setNotchIgnoreCursorEvents, openSettingsWindow, startNotchDrag, endNotchDrag, isCursorOverNotch, isTerminalFocused, isTauri } from '../../services/tauriApi'
+import { sendMessage, resizeNotch, setNotchOpacity, performHaptic, setNotchFocusable, setNotchIgnoreCursorEvents, openSettingsWindow, startNotchDrag, endNotchDrag, isCursorOverNotch, isTerminalFocused, isTauri } from '../../services/tauriApi'
+import { jumpFromIsland, requestNotchFocus } from '../../services/islandCommands'
+import { IslandActionError } from './IslandActionError'
 import { computePriority } from '../../types/priority'
 import type { OverlayItem, PanelState, PermissionRequest, SubagentInfo } from '../../types/agent'
 import { deriveIslandInteraction, getFollowFocusVisibleSessions, isBlockingOverlay, isNonBlockingOverlay, sessionHasVisibleActivity, sessionNeedsAttention } from '../../utils/islandInteraction'
@@ -80,6 +82,10 @@ function scaleTransitionDuration<T extends { duration?: number }>(transition: T,
   return typeof transition.duration === 'number'
     ? { ...transition, duration: transition.duration * scale }
     : transition
+}
+
+function sessionSearchFocused() {
+  return document.activeElement?.matches('.hover-list__search input, .chat-search input') && document.hasFocus()
 }
 
 function isDragIgnoredTarget(target: EventTarget | null): boolean {
@@ -161,7 +167,7 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <PlanApprovalCard
           overlay={overlay}
           session={session}
-          onJumpToTerminal={() => jumpToTerminal(session.id).catch((error) => console.warn('[notch] jumpToTerminal:', error))}
+          onJumpToTerminal={() => jumpFromIsland(session.id)}
           onShowSessions={onShowSessions}
           onDismiss={onDismiss}
           onDraftStateChange={onDraftStateChange}
@@ -184,7 +190,7 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <OverlayResponseCard
           overlay={overlay}
           session={session}
-          onJumpToTerminal={() => jumpToTerminal(session.id)}
+          onJumpToTerminal={() => jumpFromIsland(session.id)}
           onShowSessions={onShowSessions}
           onDismiss={onDismiss}
           onDraftStateChange={onDraftStateChange}
@@ -196,7 +202,7 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <OverlayCompletionCard
           overlay={overlay}
           session={session}
-          onJumpToTerminal={() => jumpToTerminal(session.id)}
+          onJumpToTerminal={() => jumpFromIsland(session.id)}
           onShowSessions={onShowSessions}
           onDismiss={onDismiss}
           onDraftStateChange={onDraftStateChange}
@@ -208,7 +214,7 @@ function OverlayRenderer({ overlay, onDismiss, onShowSessions, sessionCount, onD
         <OverlayCompactingCard
           overlay={overlay}
           session={session}
-          onJumpToTerminal={() => jumpToTerminal(session.id)}
+          onJumpToTerminal={() => jumpFromIsland(session.id)}
           onShowSessions={onShowSessions}
           onDismiss={onDismiss}
           sessionCount={sessionCount}
@@ -611,6 +617,7 @@ export function NotchPanel() {
         const current = useSessionStore.getState()
         if (current.panelState === 'hover'
           && !hasInputDraftRef.current
+          && !sessionSearchFocused()
           && !current.sessionList.some(sessionNeedsAttention)
           && !isBlockingOverlay(current.activeOverlay)) {
           setPanelState('collapsed')
@@ -712,7 +719,7 @@ export function NotchPanel() {
 
     detailModeRef.current = false
     detailBackGuardUntilRef.current = 0
-    setNotchFocusable(false).catch(() => {})
+    requestNotchFocus(false)
     if (useSessionStore.getState().panelState !== 'collapsed') {
       setPanelState('collapsed')
     }
@@ -918,7 +925,7 @@ export function NotchPanel() {
   const handleMouseLeave = useCallback(() => {
     if (previousBlockingHitboxRef.current) return
     if (Date.now() < interactionLockUntilRef.current) return
-    if (openedQuestionFromKeyboardRef.current && document.hasFocus()) return
+    if (sessionSearchFocused() || (openedQuestionFromKeyboardRef.current && document.hasFocus())) return
     openedQuestionFromKeyboardRef.current = false
     nativeHoverInsideRef.current = false
     if (isDragging) return
@@ -951,13 +958,17 @@ export function NotchPanel() {
       const delay = collapseDelay > 0 ? collapseDelay : dwellDuration
       leaveTimerRef.current = setTimeout(() => {
         leaveTimerRef.current = undefined
+        if (sessionSearchFocused()) {
+          nativeHoverInsideRef.current = true
+          return
+        }
         if (Date.now() < interactionLockUntilRef.current || hasInputDraftRef.current) return
         const current = useSessionStore.getState().panelState
         if (current === 'hover' || current === 'expanded') {
           detailModeRef.current = false
           detailBackGuardUntilRef.current = 0
           markActiveBlockingOverlayInline()
-          setNotchFocusable(false).catch(() => {})
+          requestNotchFocus(false)
           setPanelState('collapsed')
         }
       }, delay)
@@ -1120,7 +1131,7 @@ export function NotchPanel() {
       const nextIndex = (currentIndex + direction + sessions.length) % sessions.length
       latest.setActiveSession(sessions[nextIndex].id)
       if (latest.panelState === 'collapsed') {
-        setNotchFocusable(true).catch(() => {})
+        requestNotchFocus(true)
         setPanelState('hover')
       }
     }
@@ -1160,14 +1171,14 @@ export function NotchPanel() {
           } else {
             detailModeRef.current = false
             markActiveBlockingOverlayInline()
-            setNotchFocusable(false).catch(() => {})
+            requestNotchFocus(false)
             setPanelState('collapsed')
           }
         } else if (store.panelState === 'expanded') {
           returnToSessionList(true, { keepActiveSession: true })
         } else if (store.panelState === 'hover') {
           detailModeRef.current = false
-          setNotchFocusable(false).catch(() => {})
+          requestNotchFocus(false)
           setPanelState('collapsed')
         } else if (store.panelState === 'collapsed') {
           const escDuration = useConfigStore.getState().escSilenceDuration
@@ -1180,12 +1191,12 @@ export function NotchPanel() {
       if (toggleBinding && shortcutMatchesEvent(toggleBinding.keys, e)) {
         e.preventDefault()
         if (store.panelState === 'collapsed') {
-          setNotchFocusable(true).catch(() => {})
+          requestNotchFocus(true)
           setPanelState('hover')
         } else {
           detailModeRef.current = false
           markActiveBlockingOverlayInline()
-          setNotchFocusable(false).catch(() => {})
+          requestNotchFocus(false)
           setPanelState('collapsed')
         }
         return
@@ -1194,7 +1205,7 @@ export function NotchPanel() {
       const expandBinding = findShortcut('expand-panel')
       if (expandBinding && shortcutMatchesEvent(expandBinding.keys, e)) {
         e.preventDefault()
-        setNotchFocusable(true).catch(() => {})
+        requestNotchFocus(true)
         setPanelState('hover')
         return
       }
@@ -1205,7 +1216,7 @@ export function NotchPanel() {
         setWakeSilencedUntil(Date.now() + escSilenceDuration * 1000)
         detailModeRef.current = false
         markActiveBlockingOverlayInline()
-        setNotchFocusable(false).catch(() => {})
+        requestNotchFocus(false)
         setPanelState('collapsed')
         return
       }
@@ -1263,7 +1274,7 @@ export function NotchPanel() {
       if (primaryModifierPressed(e) && e.key.toLowerCase() === 'j') {
         e.preventDefault()
         const sid = store.activeSessionId
-        if (sid) jumpToTerminal(sid)
+        if (sid) jumpFromIsland(sid)
         return
       }
 
@@ -1289,8 +1300,8 @@ export function NotchPanel() {
 
   const handleSessionClick = (sessionId: string, options?: { forceDetail?: boolean; fromKeyboard?: boolean }) => {
     if (!clickToDetail && !options?.forceDetail) {
-      setNotchFocusable(false).catch(() => {})
-      jumpToTerminal(sessionId).catch((error) => console.warn('[notch] jumpToTerminal:', error))
+      requestNotchFocus(false)
+      jumpFromIsland(sessionId)
       return
     }
     if (pendingDetailOpenTimerRef.current) {
@@ -1298,7 +1309,7 @@ export function NotchPanel() {
       pendingDetailOpenTimerRef.current = undefined
     }
     requestNativeIgnoreCursorEvents(false, { force: true })
-    if (!options?.fromKeyboard || !document.hasFocus()) setNotchFocusable(true).catch(() => {})
+    if (!options?.fromKeyboard || !document.hasFocus()) requestNotchFocus(true)
     detailModeRef.current = true
     const now = Date.now()
     interactionLockUntilRef.current = now + 1200
@@ -1337,7 +1348,7 @@ export function NotchPanel() {
       pendingDetailOpenTimerRef.current = undefined
     }
     markActiveBlockingOverlayInline()
-    setNotchFocusable(false).catch(() => {})
+    requestNotchFocus(false)
     setPanelState('collapsed')
   }, [markActiveBlockingOverlayInline, setPanelState])
 
@@ -1407,7 +1418,7 @@ export function NotchPanel() {
     }
     nativeHoverInsideRef.current = true
     setPreparingOpen(false)
-    setNotchFocusable(true).catch(() => {})
+    requestNotchFocus(true)
     setPanelState('hover')
   }, [setPanelState])
 
@@ -1513,7 +1524,8 @@ export function NotchPanel() {
     const sorted = [...displayedSessions].sort((a, b) => computePriority(b) - computePriority(a))
     return maxVisibleSessions > 0 ? sorted.slice(0, maxVisibleSessions) : sorted
   }, [displayedSessions, maxVisibleSessions])
-  const hoverListHeight = 22 + Math.max(visibleHoverSessions.length, 1) * 74 + visibleHoverSessions.reduce((extra, session) => {
+  const filterHeight = displayedSessions.length > 1 ? 38 : 0
+  const hoverListHeight = 22 + filterHeight + Math.max(visibleHoverSessions.length, 1) * 74 + visibleHoverSessions.reduce((extra, session) => {
     if (session.pendingPermission || (activeOverlay?.type === 'permission' && activeOverlay.sessionId === session.id)) return extra + 260
     if (session.pendingQuestion) return extra + 120
     if (session.planTitle || session.planContent) return extra + 260
@@ -1654,9 +1666,9 @@ export function NotchPanel() {
     const element = hoverContentRef.current
     if (!element) return
 
+    const list = element.querySelector<HTMLElement>('.hover-list')
     const measure = () => {
-      const visibleHeight = element.getBoundingClientRect().height
-      const nextHeight = Math.ceil(Math.max(visibleHeight, element.scrollHeight))
+      const nextHeight = list?.offsetHeight || Math.ceil(Math.max(element.getBoundingClientRect().height, element.scrollHeight))
       if (nextHeight > 0) setMeasuredHoverContentHeight(nextHeight)
     }
 
@@ -1668,6 +1680,7 @@ export function NotchPanel() {
 
     const observer = new ResizeObserver(measure)
     observer.observe(element)
+    if (list) observer.observe(list)
     return () => {
       window.cancelAnimationFrame(frame)
       observer.disconnect()
@@ -2095,6 +2108,7 @@ export function NotchPanel() {
             null
           ) : (
             <>
+              <IslandActionError />
               <Confetti trigger={confettiEnabled && activeOverlay?.type === 'completion'} />
               <PixelCursor priority={activePriority} visible={pixelCursorEnabled && panelState !== 'collapsed'} />
 
@@ -2187,8 +2201,8 @@ export function NotchPanel() {
                       onSubagentClick={handleSubagentClick}
                       onInputDraftStateChange={setHasInputDraft}
                       onJumpToTerminal={(id) => {
-                        setNotchFocusable(false).catch(() => {})
-                        jumpToTerminal(id).catch((error) => console.warn('[notch] jumpToTerminal:', error))
+                        requestNotchFocus(false)
+                        jumpFromIsland(id)
                       }}
                       focusFilteredEmpty={focusFilteredEmpty}
                       restoreFocusTo={navigationFocus?.view === 'list' ? navigationFocus.sessionId : undefined}

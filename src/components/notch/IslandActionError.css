@@ -1,0 +1,28 @@
+.notch-panel > .island-action-error,
+.pet-surface__stage > .island-action-error {
+  position: absolute;
+  z-index: 100;
+  top: min(54px, 50%);
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: calc(100% - 36px);
+  width: max-content;
+  padding: 4px 10px;
+  border-radius: 10px;
+  color: var(--island-text);
+  background: var(--island-card);
+  border: 1px solid var(--island-border);
+  box-shadow: var(--island-pill-shadow);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: center;
+  pointer-events: none;
+}
+
+.notch-panel:is([data-island-state="compact"], [data-island-state="micro"]) > .island-action-error {
+  max-width: 100%;
+  padding: 1px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

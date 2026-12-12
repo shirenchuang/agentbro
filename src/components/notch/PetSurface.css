@@ -377,6 +377,10 @@
   padding: 2px 0 4px;
 }
 
+.pet-surface__hover-list .hover-list__filters {
+  padding-right: 40px;
+}
+
 .pet-surface__hover-list .hover-list__card {
   margin: 0 8px;
 }

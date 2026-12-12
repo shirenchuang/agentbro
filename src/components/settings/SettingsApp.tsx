@@ -8,6 +8,7 @@ import { UpdateDialog } from './UpdateDialog'
 import { FirstRunWelcome } from './FirstRunWelcome'
 import { GeneralSection } from './sections/GeneralSection'
 import { IslandSection } from './sections/IslandSection'
+import { TaskBoardSection } from './sections/TaskBoardSection'
 import { AgentMonitorSection } from './sections/AgentMonitorSection'
 import { AboutSection } from './sections/AboutSection'
 import { SwitchSection } from './sections/SwitchSection'
@@ -25,6 +26,7 @@ import '../../styles/settings.css'
 
 const sections: Record<string, () => ReactNode> = {
   'general': GeneralSection,
+  'task-board': TaskBoardSection,
   'remote-servers': RemoteServersSection,
   'skill-manager-v2': SkillManagerSection,
 }
@@ -185,6 +187,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
           notes={updater.notes}
           date={updater.date}
           status={updater.status}
+          error={updater.error}
           installChannel={updater.installChannel}
           manualDownloadUrl={updater.manualDownloadUrl}
           downloadProgress={updater.downloadProgress}

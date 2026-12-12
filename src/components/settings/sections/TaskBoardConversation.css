@@ -1,0 +1,105 @@
+.task-details footer { flex-wrap: wrap; }
+.task-board .task-details footer .task-details__conversation {
+  margin-right: auto;
+  padding: 6px 9px;
+  color: #1258b0;
+  background: var(--settings-accent-soft);
+  font-weight: 600;
+}
+.task-details__conversation:hover { filter: brightness(.94); }
+
+.task-details[open][data-conversation="true"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  width: min(1040px, 94vw);
+  height: min(720px, 82vh);
+}
+.task-details header { grid-area: 1 / 1 / 2 / -1; }
+.task-details__queue { grid-area: 2 / 1 / 3 / -1; }
+.task-details__body { grid-area: 3 / 1; }
+.task-details footer { grid-area: 4 / 1 / 5 / -1; }
+
+.task-conversation {
+  --island-text: var(--board-ink);
+  --island-text-secondary: var(--board-muted);
+  --island-text-muted: var(--board-muted);
+  --island-border: var(--board-line);
+  --island-link: var(--settings-accent-strong);
+  --island-accent: var(--settings-accent-strong);
+  --island-card: white;
+  --island-card-hover: var(--settings-accent-soft);
+  grid-area: 3 / 2;
+  background: #f6f8fc;
+  border-left: 1px solid var(--board-line);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.task-conversation__heading,
+.task-conversation__status,
+.task-conversation__source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.task-conversation__heading { padding: 16px 18px 4px; }
+.task-conversation__heading strong { flex: none; font-size: 14px; }
+.task-conversation__heading span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--board-muted);
+}
+
+.task-conversation .chat-search { flex: 1; }
+.task-conversation .chat-search__bar { padding: 8px 14px; border: 0; }
+.task-conversation .chat-search input { height: 30px; font-size: 13px; }
+.task-conversation .chat-search__source { font-size: 12px; }
+.task-conversation .chat-search__context button { justify-content: center; font-size: 12px; }
+.task-conversation .chat-search__notice,
+.task-conversation .chat-search__empty { font-size: 12px; }
+
+.task-conversation__status {
+  justify-content: space-between;
+  padding: 0 18px 6px;
+  color: var(--board-muted);
+  font-size: 12px;
+}
+.task-conversation__status button { flex: none; color: var(--settings-accent-strong); }
+.task-conversation__messages {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 14px 14px;
+}
+.task-conversation__message {
+  padding: 8px 12px 11px;
+  background: white;
+  border: 1px solid var(--board-line);
+  border-radius: 10px;
+  line-height: 1.55;
+}
+.task-conversation__message + .task-conversation__message { margin-top: 9px; }
+.task-conversation__message[data-role="user"] { background: #eaf2ff; border-color: #dceaff; }
+.task-conversation__message[data-role="user"] strong { color: #1653a0; }
+.task-conversation__message[data-role="error"] strong { color: #af3037; }
+.task-conversation__source { font-size: 12px; margin-bottom: 3px; }
+.task-conversation__source time { color: var(--board-muted); font-size: 11px; }
+.task-conversation .task-conversation__source .chat-copy { margin-left: auto; color: var(--board-muted); }
+.task-conversation .chat-copy[data-state="copied"] { color: #087558; }
+.task-conversation .chat-copy[data-state="failed"] { color: #af3037; }
+.task-conversation__message [dir] { white-space: pre-wrap; }
+.task-conversation__message:not([data-role="user"], [data-role="assistant"]) [dir],
+.task-conversation__message summary { font: 12px/1.55 var(--font-mono, monospace); }
+.task-conversation__message summary { cursor: pointer; color: var(--board-muted); }
+.task-conversation__message details:not([open]) summary span:last-child,
+.task-conversation__message details[open] summary span:first-child { display: none; }
+
+@media (max-width: 859px) {
+  .task-details[open][data-conversation="true"] { grid-template-columns: minmax(0, 1fr); width: min(540px, 94vw); }
+  .task-details[data-conversation="true"] .task-details__body { display: none; }
+  .task-conversation { grid-column: 1; border: 0; }
+}

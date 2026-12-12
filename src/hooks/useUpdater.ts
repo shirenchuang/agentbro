@@ -138,11 +138,24 @@ export function useUpdater(options: UseUpdaterOptions = {}) {
     }
   }, [])
 
+  const reportInstallError = useCallback((error: unknown) => {
+    console.error('[updater] update action failed', error)
+    setState(prev => ({
+      ...prev,
+      status: prev.status === 'downloading' ? 'available' : prev.status,
+      error: error instanceof Error ? error.message : String(error),
+      restartPending: false,
+      restartBlockedByActivity: false,
+      downloadProgress: prev.status === 'downloading' ? null : prev.downloadProgress,
+    }))
+  }, [])
+
   const installUpdate = useCallback(async (installOptions?: { automatic?: boolean }) => {
     const automatic = installOptions?.automatic ?? false
 
-    if (state.status === 'ready') {
-      if (automatic && hasBlockingUpdateActivityRef.current) {
+    const update = updateRef.current
+    if (state.status === 'ready' || !update) {
+      if (state.status === 'ready' && automatic && hasBlockingUpdateActivityRef.current) {
         setState(prev => ({
           ...prev,
           restartPending: true,
@@ -151,21 +164,20 @@ export function useUpdater(options: UseUpdaterOptions = {}) {
         }))
         return
       }
-      await restartApp()
-      return
-    }
-
-    if (installChannelRef.current === 'homebrew') {
-      await copyText(HOMEBREW_UPDATE_COMMAND)
-      return
-    }
-
-    const update = updateRef.current
-    if (!update) {
-      const manualDownloadUrl = manualDownloadUrlRef.current
-      if (!manualDownloadUrl) return
-      const { open } = await import('@tauri-apps/plugin-shell')
-      await open(manualDownloadUrl)
+      setState(prev => ({ ...prev, error: null }))
+      try {
+        if (state.status === 'ready') {
+          await restartApp()
+        } else if (installChannelRef.current === 'homebrew') {
+          await copyText(HOMEBREW_UPDATE_COMMAND)
+        } else if (manualDownloadUrlRef.current) {
+          const url = manualDownloadUrlRef.current
+          const { open } = await import('@tauri-apps/plugin-shell')
+          await open(url)
+        }
+      } catch (error) {
+        reportInstallError(error)
+      }
       return
     }
 
@@ -209,12 +221,10 @@ export function useUpdater(options: UseUpdaterOptions = {}) {
         restartBlockedByActivity: automatic && hasBlockingUpdateActivityRef.current,
         blockingSessionCount: automatic ? blockingSessionCount : 0,
       }))
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
-      console.error('[updater] install failed:', message)
-      setState(prev => ({ ...prev, status: 'available', error: message, restartPending: false, restartBlockedByActivity: false, downloadProgress: null }))
+    } catch (error) {
+      reportInstallError(error)
     }
-  }, [blockingSessionCount, state.status])
+  }, [blockingSessionCount, reportInstallError, state.status])
 
   const dismissUpdate = useCallback(() => {
     updateRef.current = null
@@ -289,20 +299,12 @@ export function useUpdater(options: UseUpdaterOptions = {}) {
 
     const timer = setTimeout(() => {
       if (!hasBlockingUpdateActivityRef.current) {
-        restartApp().catch((error) => {
-          console.error('[updater] automatic restart failed:', error)
-          setState(prev => ({
-            ...prev,
-            error: error instanceof Error ? error.message : String(error),
-            restartPending: false,
-            restartBlockedByActivity: false,
-          }))
-        })
+        void restartApp().catch(reportInstallError)
       }
     }, AUTO_RESTART_IDLE_GRACE_MS)
 
     return () => clearTimeout(timer)
-  }, [autoInstallUpdate, hasBlockingUpdateActivity, state.restartPending, state.status])
+  }, [autoInstallUpdate, hasBlockingUpdateActivity, reportInstallError, state.restartPending, state.status])
 
   return { ...state, checkForUpdate, installUpdate, dismissUpdate }
 }
@@ -434,7 +436,10 @@ async function copyText(text: string): Promise<void> {
   textarea.style.position = 'fixed'
   textarea.style.opacity = '0'
   document.body.appendChild(textarea)
-  textarea.select()
-  document.execCommand('copy')
-  document.body.removeChild(textarea)
+  try {
+    textarea.select()
+    if (!document.execCommand('copy')) throw new Error('Clipboard copy failed')
+  } finally {
+    textarea.remove()
+  }
 }

@@ -13,9 +13,12 @@ interface ChatHeaderProps {
   backRef?: Ref<HTMLButtonElement>
   onBack: (fromKeyboard: boolean) => void
   onJump?: () => void
+  onSearch?: () => void
+  searchOpen?: boolean
+  searchButtonRef?: Ref<HTMLButtonElement>
 }
 
-export function ChatHeader({ session, backRef, onBack, onJump }: ChatHeaderProps) {
+export function ChatHeader({ session, backRef, onBack, onJump, onSearch, searchOpen, searchButtonRef }: ChatHeaderProps) {
   const { t } = useTranslation()
   const agentName = getAgentDisplayName(session)
   const appLabel = getSessionAppLabel(session)
@@ -59,6 +62,16 @@ export function ChatHeader({ session, backRef, onBack, onJump }: ChatHeaderProps
           <span className="chat-header__badge chat-header__badge--model">{formatModelName(session.model)}</span>
         )}
         <span className="chat-header__badge chat-header__badge--time">{formatDurationShort(session.duration)}</span>
+        {onSearch && (
+          <button type="button" ref={searchButtonRef} className="chat-header__find" onClick={onSearch}
+            aria-expanded={searchOpen} aria-keyshortcuts="Meta+f Control+f"
+            aria-label={t('notch.chatSearch.label')} title={t('notch.chatSearch.label')}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden>
+              <circle cx="6.7" cy="6.7" r="4.8" />
+              <path d="M10.3 10.3L14 14" strokeLinecap="round" />
+            </svg>
+          </button>
+        )}
         {onJump && (
           <button className="chat-header__jump" onClick={onJump} aria-label={t('notch.jumpToTerminal')}>
             <svg width="10" height="10" viewBox="0 0 16 16" fill="none">

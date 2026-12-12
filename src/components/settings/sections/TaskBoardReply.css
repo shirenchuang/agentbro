@@ -1,0 +1,153 @@
+.task-card__action {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 6px 10px;
+  background: var(--settings-accent-soft);
+  border-radius: 7px;
+  color: #1058b7;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.task-card__draft {
+  margin-left: auto;
+  color: #84500a;
+  background: #fff1cf;
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 11px;
+  flex: none;
+}
+
+.task-card__open:is(:hover, :focus-visible) .task-card__action {
+  background: var(--settings-accent-strong);
+  color: white;
+}
+
+.task-details[data-review="true"] { width: min(540px, 92vw); }
+.task-details[data-review="true"] footer button {
+  color: var(--settings-accent-strong);
+  background: transparent;
+  padding: 4px 0;
+}
+
+.task-details__changed,
+.task-reply {
+  margin: 16px 0 0;
+  padding: 14px;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--board-line);
+  background: var(--settings-bg);
+  line-height: 1.5;
+}
+
+.task-board .task-details__changed button {
+  margin-top: 8px;
+  color: var(--settings-accent-strong);
+  font-weight: 600;
+}
+
+.task-reply__title, .task-reply legend { font-weight: 700; font-size: 14px; }
+.task-reply__field, .task-reply details { margin-top: 10px; }
+.task-reply__field code { font-weight: 600; }
+.task-reply summary { cursor: pointer; }
+.task-reply pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 5px 0 0;
+  font: 12px/1.6 ui-monospace, monospace;
+  padding: 10px;
+  border-radius: 8px;
+  background: white;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.task-reply__question { min-width: 0; margin: 0; padding: 0; border: 0; }
+.task-reply__question + .task-reply__question { margin-top: 18px; }
+.task-reply legend { padding: 0; max-width: 100%; white-space: pre-wrap; }
+.task-reply legend span, .task-reply small {
+  font-size: 12px;
+  color: var(--board-muted);
+  font-weight: 500;
+}
+.task-reply legend small { margin-left: 8px; }
+.task-reply label, .task-reply textarea {
+  display: flex;
+  align-items: start;
+  gap: 9px;
+  width: 100%;
+  margin-top: 8px;
+  border-radius: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--board-line);
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+
+.task-reply label { cursor: pointer; }
+.task-reply input { flex: none; margin: 3px 0 0; accent-color: var(--settings-accent-strong); }
+.task-reply label small { display: block; }
+.task-reply label:has(input:checked) { background: #eef6ff; border-color: #73abf1; }
+.task-reply textarea { resize: vertical; min-height: 54px; }
+.task-reply :is(textarea, input):focus-visible { outline: 2px solid var(--settings-accent-strong); outline-offset: 1px; }
+
+.task-reply__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.task-board .task-reply__actions button {
+  min-height: 34px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  color: #fff;
+  background: var(--settings-accent-strong);
+  font-weight: 650;
+}
+
+.task-board .task-reply__actions .task-reply__clear {
+  margin-right: auto;
+  padding-inline: 5px;
+  background: transparent;
+  color: var(--board-muted);
+}
+
+.task-board .task-reply__actions .task-reply__clear:hover { color: #b92e34; }
+
+.task-board .task-reply__actions .task-reply__deny {
+  background: white;
+  color: #b92e34;
+  border: 1px solid #f6cbce;
+}
+
+.task-reply__actions button:enabled:hover { filter: brightness(.95); }
+.task-reply__actions button:disabled { cursor: not-allowed; opacity: .48; }
+.task-reply p[role] { margin-top: 10px; }
+.task-reply p[role="alert"] { color: #af3037; }
+.task-receipt {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  max-width: min(85vw, 500px);
+  pointer-events: none;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  padding: 10px 18px;
+  font: 600 13px var(--font-sans), sans-serif;
+  border-radius: 12px;
+  background: #153e34;
+  color: white;
+  box-shadow: var(--settings-shadow-card);
+}

@@ -23,8 +23,8 @@ impl CursorAdapter {
         super::programs::detected_status_for_agent_program("cursor")
     }
 
-    fn settings_path(&self) -> PathBuf {
-        self.config_root.join("settings.json")
+    fn hooks_path(&self) -> PathBuf {
+        self.config_root.join("hooks.json")
     }
 }
 
@@ -40,13 +40,13 @@ impl AgentAdapter for CursorAdapter {
     }
 
     fn install_hooks(&self) -> Result<(), Box<dyn std::error::Error>> {
-        profiles::install_at(&profiles::cursor_profile(), &self.settings_path())?;
+        profiles::install_at(&profiles::cursor_profile(), &self.hooks_path())?;
         log::info!("Cursor hooks installed");
         Ok(())
     }
 
     fn remove_hooks(&self) -> Result<(), Box<dyn std::error::Error>> {
-        profiles::uninstall_at(&profiles::cursor_profile(), &self.settings_path())?;
+        profiles::uninstall_at(&profiles::cursor_profile(), &self.hooks_path())?;
         log::info!("Cursor hooks removed");
         Ok(())
     }
@@ -87,7 +87,12 @@ impl AgentAdapter for CursorAdapter {
                     .to_string(),
                 agent_type: "cursor".to_string(),
             }),
-            "session_end" => Ok(AgentEvent::SessionEnd { session_id }),
+            "session_end" | "SessionEnd" => Ok(AgentEvent::SessionEnd { session_id }),
+            "Stop" if raw["outcome"] == "aborted" => Ok(AgentEvent::Interrupt { session_id }),
+            "Stop" if raw["outcome"] == "error" => Ok(AgentEvent::Error {
+                session_id,
+                message: "Cursor reported an error".to_string(),
+            }),
             "Stop" => Ok(AgentEvent::AssistantResponseComplete {
                 session_id,
                 text: raw
@@ -124,8 +129,12 @@ impl AgentAdapter for CursorAdapter {
         }
     }
 
+    fn hooks_installed(&self) -> bool {
+        self.has_agentbro_hooks()
+    }
+
     fn hook_config_paths(&self) -> Vec<PathBuf> {
-        vec![self.settings_path()]
+        vec![self.hooks_path()]
     }
 }
 
@@ -135,7 +144,7 @@ impl CursorAdapter {
     }
 
     pub fn has_agentbro_hooks(&self) -> bool {
-        profiles::is_installed_at(&profiles::cursor_profile(), &self.settings_path())
+        profiles::is_installed_at(&profiles::cursor_profile(), &self.hooks_path())
     }
 }
 
@@ -305,6 +314,31 @@ mod tests {
             }
             other => panic!("expected AgentThought, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cursor_observes_the_native_hooks_file_and_normalized_event_names() {
+        let adapter = adapter();
+        assert_eq!(
+            adapter.hook_config_paths(),
+            vec![adapter.config_root.join("hooks.json")]
+        );
+        let parse = |event, outcome| {
+            adapter
+                .parse_event(&json!({
+                    "event": event, "session_id": "cursor-5", "outcome": outcome,
+                }))
+                .unwrap()
+        };
+        assert!(matches!(
+            parse("SessionEnd", ""),
+            AgentEvent::SessionEnd { .. }
+        ));
+        assert!(matches!(
+            parse("Stop", "aborted"),
+            AgentEvent::Interrupt { .. }
+        ));
+        assert!(matches!(parse("Stop", "error"), AgentEvent::Error { .. }));
     }
 
     /// The existing session / stop branches must keep working.
