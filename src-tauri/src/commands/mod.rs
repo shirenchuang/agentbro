@@ -883,13 +883,15 @@ async fn load_codex_usage_rate_limits_live_uncached() -> Option<UsageRateLimitSn
     }
 
     let binary = find_binary("codex")?;
-    let mut child = crate::platform::process::background_tokio_command(binary)
-        .args(["-s", "read-only", "-a", "untrusted", "app-server"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::agents::codex_app_server::local_app_server_command(
+        binary,
+        &["-s", "read-only", "-a", "on-request"],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .ok()?;
 
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
@@ -3676,8 +3678,7 @@ async fn submit_codex_request_user_input_output(
         .ok_or_else(|| "Could not find codex CLI for app-server".to_string())?;
     let output = codex_request_user_input_output(answers);
 
-    let mut child = crate::platform::process::background_tokio_command(binary)
-        .arg("app-server")
+    let mut child = crate::agents::codex_app_server::local_app_server_command(binary, &[])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -4868,6 +4869,7 @@ pub struct HookDoctorCheck {
 pub struct HookDoctorReport {
     pub generated_at: i64,
     pub checks: Vec<HookDoctorCheck>,
+    pub local_hook_receipts: BTreeMap<String, Option<u64>>,
 }
 
 #[tauri::command]
@@ -4952,21 +4954,26 @@ pub async fn run_hook_doctor(state: State<'_, AppState>) -> Result<HookDoctorRep
         recent_bridge_invocations(1).map(|mut entries| entries.pop()),
     ));
 
+    let received = state.hook_server.local_hook_receipts();
+    let mut local_hook_receipts = BTreeMap::new();
     let mut present_profiles = 0usize;
     let mut unhealthy_profiles = Vec::new();
     for adapter in &state.adapters {
         let Some(profile) = crate::agents::profiles::profile_for_agent(adapter.name()) else {
             continue;
         };
-        let Some((health, check)) = hook_profile_doctor_check(&profile, adapter.display_name())
+        let Some((health, check)) =
+            hook_profile_doctor_check(adapter.name(), &profile, adapter.display_name())
         else {
             continue;
         };
         present_profiles += 1;
-        checks.push(check);
         if health != crate::agents::profiles::HookInstallHealth::Installed {
             unhealthy_profiles.push(format!("{}={}", profile.id, health.as_status_str()));
+        } else if let Some(seen) = &received {
+            local_hook_receipts.insert(check.id.clone(), seen.get(adapter.name()).copied());
         }
+        checks.push(check);
     }
     checks.push(HookDoctorCheck {
         id: "hook-profile-health".to_string(),
@@ -5136,6 +5143,7 @@ pub async fn run_hook_doctor(state: State<'_, AppState>) -> Result<HookDoctorRep
     Ok(HookDoctorReport {
         generated_at: chrono::Utc::now().timestamp(),
         checks,
+        local_hook_receipts,
     })
 }
 
@@ -5211,6 +5219,7 @@ fn bridge_invocation_doctor_check(latest: std::io::Result<Option<String>>) -> Ho
 }
 
 pub(crate) fn hook_profile_doctor_check(
+    source: &str,
     profile: &crate::agents::profiles::AgentIntegrationProfile,
     display_name: &str,
 ) -> Option<(crate::agents::profiles::HookInstallHealth, HookDoctorCheck)> {
@@ -5222,7 +5231,7 @@ pub(crate) fn hook_profile_doctor_check(
         (
             health,
             HookDoctorCheck {
-                id: format!("hook-profile-{}", profile.id),
+                id: format!("hook-profile-{source}"),
                 label: format!("{display_name} hook profile"),
                 status: doctor_status_for_hook_health(health).to_string(),
                 detail: format!("{} ({})", health.as_status_str(), path.display()),

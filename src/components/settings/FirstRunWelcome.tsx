@@ -12,7 +12,7 @@ const surfaceOptions: Array<{ value: SurfaceMode; labelKey: string; mark: string
   { value: 'pet', labelKey: 'settings.surfacePet', mark: 'P' },
 ]
 
-export function FirstRunWelcome() {
+export function FirstRunWelcome({ onConnect }: { onConnect: () => void }) {
   const { t } = useTranslation()
   const initialSurfaceMode = useConfigStore((s) => s.islandSurfaceMode)
   const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(initialSurfaceMode)
@@ -20,7 +20,7 @@ export function FirstRunWelcome() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const complete = async () => {
+  const complete = async (connect: boolean) => {
     if (saving) return
     setSaving(true)
     setError(null)
@@ -35,6 +35,7 @@ export function FirstRunWelcome() {
         analyticsEnabled: config.analyticsEnabled,
         analyticsConsentPromptCompleted: config.analyticsConsentPromptCompleted,
       })
+      if (connect && config.analyticsConsentPromptCompleted) onConnect()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -98,10 +99,18 @@ export function FirstRunWelcome() {
 
         <div className="first-run-dialog__footer">
           <button
+            className="first-run-dialog__button first-run-dialog__button--later"
+            type="button"
+            disabled={saving}
+            onClick={() => complete(false)}
+          >
+            {t('settings.welcomeLater')}
+          </button>
+          <button
             className="first-run-dialog__button"
             type="button"
             disabled={saving}
-            onClick={complete}
+            onClick={() => complete(true)}
           >
             {saving ? t('settings.welcomeSaving') : t('settings.welcomeContinue')}
           </button>

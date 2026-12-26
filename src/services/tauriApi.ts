@@ -707,6 +707,7 @@ export interface HookDoctorCheck {
 export interface HookDoctorReport {
   generatedAt: number
   checks: HookDoctorCheck[]
+  localHookReceipts?: Record<string, number | null>
 }
 
 export async function runHookDoctor(): Promise<HookDoctorReport> {
