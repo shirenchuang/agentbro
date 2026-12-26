@@ -1,7 +1,7 @@
 use super::{ConversationAgent, HandoffBundle, MigratedConversation, PortableSession};
+use crate::agents::codex_app_server::local_app_server_command;
 use crate::agents::executable;
 use crate::hooks::conversation_parser::ChatRole;
-use crate::platform::process::background_tokio_command;
 use crate::skills::installer::TempInstallDir;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -259,13 +259,11 @@ struct Client {
 
 impl Client {
     async fn connect(binary: &Path) -> Result<Self, String> {
-        let mut command = background_tokio_command(binary);
+        let mut command = local_app_server_command(binary, &[]);
         command
-            .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
         if let Some(path) = executable::augmented_path_env() {
             command.env("PATH", path);
         }
