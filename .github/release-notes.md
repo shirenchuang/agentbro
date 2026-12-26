@@ -2,22 +2,16 @@
 
 ## English
 
-AgentBro v{{VERSION}} brings parallel Agent work into one task board. Check which sessions need you, read the conversation, and handle requests without leaving the board.
+AgentBro v{{VERSION}} walks you through connecting your first agent and shows you when its events reach the island.
 
 ### Highlights
 
-- **Multi-Agent task board.** In **Settings → Task board**, track running, completed, idle, and waiting sessions. Filter by project or Agent and inspect tasks, subagents, and tools. [#920](https://github.com/shirenchuang/agentbro/pull/920)
-- **Review requests and keep your place.** Approve a tool once or deny it, review a plan, or answer one or more questions directly from a card. Use **Review queue** to handle the filtered requests one at a time. Unsent answers and plan feedback stay available while the settings window is open. [#922](https://github.com/shirenchuang/agentbro/pull/922) · [#924](https://github.com/shirenchuang/agentbro/pull/924)
-- **Find and copy from the full conversation.** In the Island or a task's conversation panel, use `⌘F` or `Ctrl+F` to find messages, code, and tool output beyond the recent history. Copy matching passages, replies, and code. The Island also restores native tool results that were previously missing. [#916](https://github.com/shirenchuang/agentbro/pull/916) · [#918](https://github.com/shirenchuang/agentbro/pull/918) · [#926](https://github.com/shirenchuang/agentbro/pull/926)
-- **Find the right Island session.** Search by project, Agent, or session name and use the pending filter to see where a decision is needed. [#908](https://github.com/shirenchuang/agentbro/pull/908)
-- **Comment on plan lines.** Attach feedback to specific lines and send the review in one message. The draft is shared across the Island's review views. [#912](https://github.com/shirenchuang/agentbro/pull/912)
+- **Verify your first connection.** Choose **Connect an agent** on the welcome screen, install or repair the hooks for your tool, then send the sample prompt in a new session. Select **Check for an event** to confirm receipt. You can reopen the guide from **Island → Integration → Setup guide** at any time. [#938](https://github.com/shirenchuang/agentbro/pull/938)
+- **See which agents have sent events.** Under **Island → Integration → Hook Doctor**, run diagnostics to see when each configured agent last sent a local event since AgentBro started. If no event has arrived, follow the suggested checks. [#934](https://github.com/shirenchuang/agentbro/pull/934)
 
-### Fixes and onboarding
+### Fixes
 
-- Cursor IDE installs its native observation hooks and reports conversation and tool activity. If you see **Reinstall** under **Island → Integrations**, reinstall the hooks and start a new Cursor conversation. [#914](https://github.com/shirenchuang/agentbro/pull/914)
-- Project Skill installs stay scoped to the selected Agent, and local imports from GitHub install the exact commit shown during review. [#906](https://github.com/shirenchuang/agentbro/pull/906) · [#904](https://github.com/shirenchuang/agentbro/pull/904)
-- The Island reports failed window switches and other failed actions. Settings show sound preview failures, and app updates recover from failed install or restart actions. [#903](https://github.com/shirenchuang/agentbro/pull/903)
-- The README adds a two-Agent approval demo and directions for connecting your first session. [#910](https://github.com/shirenchuang/agentbro/pull/910)
+- **Keep your Codex remote connection available.** On supported Codex CLI versions, background processes launched by AgentBro no longer compete with the desktop app for remote control. Your Codex preferences and pairings stay intact. Restart AgentBro after updating. The fallback for checking usage limits also works with newer CLI approval options. [#937](https://github.com/shirenchuang/agentbro/pull/937)
 
 ### Install and update
 
@@ -33,26 +27,20 @@ AgentBro v{{VERSION}} brings parallel Agent work into one task board. Check whic
 
 ### Notes
 
-- [Full changes since v3.9.0](https://github.com/shirenchuang/agentbro/compare/v3.9.0...v{{VERSION}})
+- [Full changes since v3.10.0](https://github.com/shirenchuang/agentbro/compare/v3.10.0...v{{VERSION}})
 
 ## 中文
 
-AgentBro v{{VERSION}} 把并行运行的 Agent 放进同一个任务看板。你可以一眼看出哪些会话在等你，查阅对话，再直接处理请求。
+AgentBro v{{VERSION}} 会一步步引导你接入第一个 Agent，并显示灵动岛何时收到了它发来的事件。
 
 ### 亮点
 
-- **多 Agent 任务看板**。打开「设置 → 任务看板」，查看正在运行、已完成、空闲和待处理的会话。可以按项目或 Agent 筛选，并查看任务、子代理和工具。 [#920](https://github.com/shirenchuang/agentbro/pull/920)
-- **在看板里处理请求，保留草稿**。在卡片里允许一次或拒绝工具请求，审阅计划，或回答一道或多道问题。点「逐项处理」可以按筛选结果依次处理，未发送的回答和计划反馈在设置窗口保持打开时可继续编辑。 [#922](https://github.com/shirenchuang/agentbro/pull/922) · [#924](https://github.com/shirenchuang/agentbro/pull/924)
-- **全文查找和复制**。在灵动岛或任务的对话面板里按 `⌘F` 或 `Ctrl+F`，查找最近记录以外的消息、代码和工具输出。可以复制命中段落、回复和代码。灵动岛也恢复了此前缺失的原生工具结果。 [#916](https://github.com/shirenchuang/agentbro/pull/916) · [#918](https://github.com/shirenchuang/agentbro/pull/918) · [#926](https://github.com/shirenchuang/agentbro/pull/926)
-- **快速定位灵动岛会话**。按项目、Agent 或会话名称搜索，也可以只看需要处理的会话。 [#908](https://github.com/shirenchuang/agentbro/pull/908)
-- **给计划逐行批注**。可以在具体行上写反馈，再合并为一条消息发送。草稿在灵动岛的计划审阅界面之间共享。 [#912](https://github.com/shirenchuang/agentbro/pull/912)
+- **接入后就能验证。** 在欢迎页点 **接入 Agent**，按提示为所选工具安装或修复 Hook，再把示例消息发到新会话里。点 **验证接收** 即可确认事件是否到达。以后也可以随时从 **灵动岛 → 集成 → 接入向导** 重新打开。 [#938](https://github.com/shirenchuang/agentbro/pull/938)
+- **按 Agent 查看事件接收时间。** 在 **灵动岛 → 集成 → Hook 诊断** 中运行诊断，就能看到自 AgentBro 启动以来，各个已配置的 Agent 最近一次发来本地事件的时间。如果还没收到事件，可以按提示排查。 [#934](https://github.com/shirenchuang/agentbro/pull/934)
 
-### 修复与上手
+### 修复
 
-- Cursor IDE 可以注册原生观察 Hook，并上报对话和工具活动。如果「灵动岛 → 集成」显示「重新安装」，点选后在 Cursor 新开一次对话。 [#914](https://github.com/shirenchuang/agentbro/pull/914)
-- 项目 Skill 安装会保留你选定的 Agent。从 GitHub 导入本地 Skill 时，会安装预览时核对过的提交。 [#906](https://github.com/shirenchuang/agentbro/pull/906) · [#904](https://github.com/shirenchuang/agentbro/pull/904)
-- 灵动岛会显示切换窗口等操作的失败提示。设置会报告声音预览失败，应用更新遇到安装或重启失败时可以恢复。 [#903](https://github.com/shirenchuang/agentbro/pull/903)
-- README 新增双 Agent 审批演示和连接第一个会话的步骤。 [#910](https://github.com/shirenchuang/agentbro/pull/910)
+- **减少 Codex 远程连接冲突。** 在支持的 Codex CLI 版本上，AgentBro 启动的后台进程不再与桌面端争用远程控制连接，原有的 Codex 偏好设置和设备配对都会保留。更新后请重启 AgentBro。查询用量限额的备用方式也已适配新版 CLI 的审批选项。 [#937](https://github.com/shirenchuang/agentbro/pull/937)
 
 ### 安装与更新
 
@@ -68,4 +56,4 @@ AgentBro v{{VERSION}} 把并行运行的 Agent 放进同一个任务看板。你
 
 ### 说明
 
-- [自 v3.9.0 以来的完整改动](https://github.com/shirenchuang/agentbro/compare/v3.9.0...v{{VERSION}})
+- [自 v3.10.0 以来的完整改动](https://github.com/shirenchuang/agentbro/compare/v3.10.0...v{{VERSION}})
