@@ -883,13 +883,15 @@ async fn load_codex_usage_rate_limits_live_uncached() -> Option<UsageRateLimitSn
     }
 
     let binary = find_binary("codex")?;
-    let mut child = crate::platform::process::background_tokio_command(binary)
-        .args(["-s", "read-only", "-a", "untrusted", "app-server"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::agents::codex_app_server::local_app_server_command(
+        binary,
+        &["-s", "read-only", "-a", "on-request"],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .ok()?;
 
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
@@ -3676,8 +3678,7 @@ async fn submit_codex_request_user_input_output(
         .ok_or_else(|| "Could not find codex CLI for app-server".to_string())?;
     let output = codex_request_user_input_output(answers);
 
-    let mut child = crate::platform::process::background_tokio_command(binary)
-        .arg("app-server")
+    let mut child = crate::agents::codex_app_server::local_app_server_command(binary, &[])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
