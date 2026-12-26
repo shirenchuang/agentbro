@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { SettingsSidebar } from './SettingsSidebar'
 import { UpdateDialog } from './UpdateDialog'
 import { FirstRunWelcome } from './FirstRunWelcome'
+import { FirstAgentSetup } from './FirstAgentSetup'
 import { GeneralSection } from './sections/GeneralSection'
 import { IslandSection } from './sections/IslandSection'
 import { TaskBoardSection } from './sections/TaskBoardSection'
@@ -82,6 +83,11 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
     latestCloseRef.current = { confirmCloseWhileDownloading, onClose }
   })
 
+  const openFirstAgentSetup = () => {
+    setActiveIslandView('integration')
+    setActiveSection('first-agent')
+  }
+
   const openMarketplaceInstallTask = () => {
     const skillStore = useSkillStoreV2.getState()
     skillStore.setTab('install')
@@ -110,13 +116,16 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
   return (
     <div className="settings-app">
       <SettingsSidebar
-        activeSection={activeSection}
+        activeSection={activeSection === 'first-agent' ? 'island' : activeSection}
         activeIslandView={activeIslandView}
         activeMonitorView={activeMonitorView}
         collapsed={sidebarCollapsed}
         onCollapsedChange={setSidebarCollapsed}
         onSelect={setActiveSection}
-        onIslandViewChange={setActiveIslandView}
+        onIslandViewChange={(view) => {
+          setActiveIslandView(view)
+          setActiveSection('island')
+        }}
         onMonitorViewChange={setActiveMonitorView}
       />
       <div className={contentClassName}>
@@ -157,8 +166,10 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: 0.15 }}
           >
-            {activeSection === 'island' ? (
-              <IslandSection activeView={activeIslandView} />
+            {activeSection === 'first-agent' ? (
+              <FirstAgentSetup onExit={() => setActiveSection('island')} />
+            ) : activeSection === 'island' ? (
+              <IslandSection activeView={activeIslandView} onConnectAgent={openFirstAgentSetup} />
             ) : activeSection === 'monitor' ? (
               <AgentMonitorSection activeView={activeMonitorView} />
             ) : activeSection === 'switch' ? (
@@ -209,7 +220,7 @@ export function SettingsApp({ onClose }: SettingsAppProps) {
         setProviderImportRevision((revision) => revision + 1)
         setActiveSection('switch')
       }} />
-      {!analyticsConsentPromptCompleted && <FirstRunWelcome />}
+      {!analyticsConsentPromptCompleted && <FirstRunWelcome onConnect={openFirstAgentSetup} />}
       <MarketplaceInstallTaskDock
         hidden={activeSection === 'skill-manager-v2' && skillActiveTab === 'install' && skillInstallTab === 'official'}
         onOpen={openMarketplaceInstallTask}

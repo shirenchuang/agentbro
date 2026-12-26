@@ -1,12 +1,25 @@
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 use tokio::net::TcpStream;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+pub(crate) fn local_app_server_command(binary: impl AsRef<OsStr>, cli_args: &[&str]) -> Command {
+    let mut command = crate::platform::process::background_tokio_command(binary);
+    // Codex reads this before restoring the desktop's saved remote connection.
+    // Older CLIs ignore it. A non-ephemeral disable RPC would change the user's preference.
+    command
+        .env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1")
+        .args(cli_args)
+        .arg("app-server")
+        .kill_on_drop(true);
+    command
+}
 
 /// Holds the spawned `codex app-server --listen ws://...` child process plus
 /// the connected WebSocket client. Dropping this kills the child via
@@ -29,15 +42,13 @@ pub async fn spawn_and_connect_app_server(
     binary: &Path,
     startup_timeout: Duration,
 ) -> Result<CodexAppServerConnection, String> {
-    let mut command = crate::platform::process::background_tokio_command(binary);
+    let mut command = local_app_server_command(binary, &[]);
     command
-        .arg("app-server")
         .arg("--listen")
         .arg("ws://127.0.0.1:0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     if let Some(path) = crate::agents::executable::augmented_path_env() {
         command.env("PATH", path);
@@ -136,6 +147,22 @@ pub fn json_message(payload: &serde_json::Value) -> Result<Message, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_server_disables_remote_control_before_launch_without_changing_parent() {
+        let marker = "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED";
+        let parent = std::env::var_os(marker);
+        for args in [&[][..], &["-s", "read-only", "-a", "on-request"][..]] {
+            let command = local_app_server_command("codex", args);
+            let child = command.as_std();
+            assert!(child
+                .get_envs()
+                .any(|(name, value)| { name == marker && value == Some(OsStr::new("1")) }));
+            let expected = args.iter().copied().chain(["app-server"]);
+            assert!(child.get_args().eq(expected.map(OsStr::new)));
+        }
+        assert_eq!(std::env::var_os(marker), parent);
+    }
 
     #[test]
     fn parses_codex_listen_line() {

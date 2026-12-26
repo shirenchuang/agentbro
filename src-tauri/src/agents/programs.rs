@@ -172,9 +172,9 @@ impl ProgramMetadata {
     ) -> Result<Option<NpmInstallation>, String> {
         let installation = self.npm_installation(launcher);
         if expected_binary_path.is_some_and(|expected| {
-            !installation
+            installation
                 .as_ref()
-                .is_some_and(|selected| selected.launcher == Path::new(expected))
+                .is_none_or(|selected| selected.launcher != Path::new(expected))
         }) {
             return Err("The selected npm Agent launcher changed. Refresh Agent Management and review the installation again.".to_string());
         }
