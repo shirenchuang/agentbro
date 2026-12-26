@@ -3002,6 +3002,8 @@
 
 .first-run-dialog__footer {
   display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
   justify-content: flex-end;
 }
 
@@ -3017,6 +3019,61 @@
   font: inherit;
   font-size: 14px;
   font-weight: 760;
+}
+
+.first-run-dialog__button--later {
+  background: transparent;
+  border-color: var(--settings-separator);
+  color: var(--settings-text-secondary);
+}
+
+.first-agent {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 14px 0;
+  color: var(--settings-text-primary);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.first-agent p {
+  margin: 0;
+}
+
+.first-agent__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.first-agent__row select.glass-input {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.first-agent__prompt {
+  padding: 12px 14px;
+  background: var(--settings-bg);
+  border-radius: 12px;
+}
+
+.first-agent__prompt span {
+  flex: 1 1 220px;
+  user-select: text;
+}
+
+.first-agent__success {
+  color: var(--settings-status-active);
+}
+
+.first-agent__error {
+  color: var(--settings-danger);
+  user-select: text;
 }
 
 .first-run-dialog__button:disabled {
