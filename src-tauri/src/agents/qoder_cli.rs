@@ -117,6 +117,7 @@ mod tests {
 
             std::fs::write(&settings, r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"agentbro-bridge --source qoder-cli"},{"type":"command","command":"echo user-hook"}]}]}}"#).unwrap();
             let (health, check) = crate::commands::hook_profile_doctor_check(
+                "qoder-cli",
                 &profiles::qoder_cli_profile(),
                 "Qoder CLI",
             )
