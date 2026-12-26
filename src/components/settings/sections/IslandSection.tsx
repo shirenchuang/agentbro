@@ -1900,7 +1900,7 @@ function ShortcutsTab() {
 
 // ── Integration Tab ──
 function IntegrationTab() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const config = useConfigStore()
   const petRegistry = usePetStore((s) => s.registry)
   const loadPetRegistry = usePetStore((s) => s.loadRegistry)
@@ -2275,12 +2275,30 @@ function IntegrationTab() {
           <div className="hook-doctor-report">
             {hookDoctorReport.checks.map((check) => {
               const suggestion = hookDoctorSuggestion(t, check)
+              const receivedAt = hookDoctorReport.localHookReceipts?.[check.id]
+              const status = receivedAt === null ? 'info' : check.status
               return (
-                <div className={`hook-doctor-check hook-doctor-check--${check.status}`} key={check.id}>
-                  <strong>{check.status.toUpperCase()}</strong>
+                <div className={`hook-doctor-check hook-doctor-check--${status}`} key={check.id}>
+                  <strong>{status.toUpperCase()}</strong>
                   <div className="hook-doctor-check__body">
                     <div className="hook-doctor-check__label">{check.label}</div>
                     <div className="hook-doctor-check__detail">{check.detail}</div>
+                    {typeof receivedAt === 'number' && (
+                      <div className="hook-doctor-check__suggestion">
+                        {t('settings.hookDoctorLastLocalEvent', {
+                          defaultValue: 'Last local Hook since launch: {{time}}',
+                          time: new Date(receivedAt).toLocaleString(i18n.language),
+                        })}
+                      </div>
+                    )}
+                    {receivedAt === null && (
+                      <div className="hook-doctor-check__suggestion">
+                        {t('settings.hookDoctorNoLocalEvent', { defaultValue: 'Configured. No local Hook recorded since launch. Start a new session in an unmuted project, trigger an enabled event, then run diagnostics again.' })}
+                        {check.id === 'hook-profile-cursor-cli' && (
+                          <div>{t('settings.hookDoctorCursorCliSource', { defaultValue: 'If your CLI uses hooks.json, check the Cursor row too. It may receive events from both clients.' })}</div>
+                        )}
+                      </div>
+                    )}
                     {suggestion && (
                       <div className="hook-doctor-check__suggestion">
                         {t('settings.hookDoctorNextStep', { defaultValue: 'Next step: ' })}{suggestion}

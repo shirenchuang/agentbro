@@ -73,6 +73,7 @@ struct SubagentToolMetadata {
 
 struct RawHookEventStore {
     next_seq: u64,
+    last_local_hook_ms: HashMap<String, u64>,
     by_session: HashMap<String, VecDeque<RawHookEvent>>,
 }
 
@@ -80,6 +81,7 @@ impl RawHookEventStore {
     fn new() -> Self {
         Self {
             next_seq: 0,
+            last_local_hook_ms: HashMap::new(),
             by_session: HashMap::new(),
         }
     }
@@ -1564,6 +1566,23 @@ impl HookServer {
             .unwrap_or_default()
     }
 
+    pub(crate) fn local_hook_receipts(&self) -> Option<HashMap<String, u64>> {
+        self.raw_events
+            .lock()
+            .ok()
+            .map(|events| events.last_local_hook_ms.clone())
+    }
+
+    fn is_local_profile_event(raw: &serde_json::Value, session_id: &str) -> bool {
+        !Self::is_remote_hook_event(raw)
+            && raw.get("_wsl_distribution").is_none()
+            && raw.get("engine_config_root").is_none()
+            && raw.get("engine_label").is_none()
+            && !session_id.starts_with("simulate-")
+            && raw["terminal"] != "AgentBro Hook Tester"
+            && raw["tty"] != "AgentBro Hook Tester"
+    }
+
     fn record_raw_event(
         raw_events: &Arc<std::sync::Mutex<RawHookEventStore>>,
         raw: &serde_json::Value,
@@ -1599,7 +1618,22 @@ impl HookServer {
             raw: raw.clone(),
         };
 
+        let local_source = hook_event
+            .agent
+            .as_deref()
+            .filter(|id| {
+                event.is_some()
+                    && Self::is_local_profile_event(raw, &hook_event.session_id)
+                    && crate::agents::profiles::profile_for_agent(id).is_some()
+            })
+            .map(str::to_owned);
+
         if let Ok(mut events) = raw_events.lock() {
+            if let Some(source) = local_source {
+                events
+                    .last_local_hook_ms
+                    .insert(source, hook_event.timestamp_ms);
+            }
             events.push(hook_event);
         }
     }
@@ -3463,9 +3497,9 @@ impl HookServer {
             .ok_or_else(|| anyhow::anyhow!("The plan decision is missing its request ID."))?;
         let entry = {
             let mut pending_map = self.pending_plans.lock().await;
-            if !pending_map
+            if pending_map
                 .get(session_id)
-                .is_some_and(|entry| entry.request_id == request_id)
+                .is_none_or(|entry| entry.request_id != request_id)
                 || self
                     .session_store
                     .get_session(session_id)
@@ -3677,6 +3711,60 @@ impl Drop for HookServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_doctor_tracks_each_local_source_independently() {
+        let server = HookServer::new(Arc::new(SessionStore::new()), Arc::new(Vec::new()));
+        let adapters: Vec<Arc<dyn AgentAdapter>> = vec![
+            Arc::new(crate::agents::cursor::CursorAdapter::new()),
+            Arc::new(crate::agents::cursor_cli::CursorCliAdapter::new()),
+            Arc::new(crate::agents::codex::CodexAdapter::new()),
+        ];
+        let record = |mut raw: serde_json::Value| {
+            raw["event"] = "SessionStart".into();
+            let event = HookServer::parse_with_adapters(&adapters, &raw).unwrap();
+            HookServer::record_raw_event(&server.raw_events, &raw, Some(&event));
+        };
+        assert!(server.local_hook_receipts().unwrap().is_empty());
+        record(serde_json::json!({"agent": "cursor", "session_id": "ide"}));
+        let ide_time = server.raw_events_for_session("ide")[0].timestamp_ms;
+        let cli = serde_json::json!({"agent": "cursor-cli", "session_id": "cli"});
+        HookServer::record_raw_event(&server.raw_events, &cli, None);
+        for key in [
+            "_remote_host_id",
+            "_remote_host_name",
+            "_wsl_distribution",
+            "engine_label",
+            "engine_config_root",
+        ] {
+            let mut excluded = cli.clone();
+            excluded[key] = "other".into();
+            record(excluded);
+        }
+        for session in ["unknown", "", "simulate-123"] {
+            record(serde_json::json!({"agent": "cursor-cli", "session_id": session}));
+        }
+        record(serde_json::json!({"agent": "unregistered", "session_id": "other"}));
+        record(
+            serde_json::json!({"agent": "cursor-cli", "session_id": "tester", "tty": "AgentBro Hook Tester"}),
+        );
+        assert_eq!(
+            server.local_hook_receipts().unwrap(),
+            HashMap::from([("cursor".into(), ide_time)])
+        );
+
+        record(cli);
+        record(serde_json::json!({"agent": "cursor-cli", "session_id": "new-cli"}));
+        record(serde_json::json!({"agent": "openai.codex", "session_id": "codex-1"}));
+        let receipts = server.local_hook_receipts().unwrap();
+        assert_eq!(receipts["cursor"], ide_time);
+        assert_eq!(
+            receipts["cursor-cli"],
+            server.raw_events_for_session("new-cli")[0].timestamp_ms
+        );
+        assert!(receipts.contains_key("codex"));
+        assert_eq!(receipts.len(), 3);
+    }
 
     #[test]
     fn ensure_session_creates_codex_session_without_session_start() {

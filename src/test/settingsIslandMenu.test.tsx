@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { SettingsApp } from '../components/settings'
 import { PetVitalsLab } from '../components/dev/PetVitalsLab'
 import { IslandSection } from '../components/settings/sections/IslandSection'
-import type { BackendDisplayInfo, IslandPreferencesPatch } from '../services/tauriApi'
+import { runHookDoctor, type BackendDisplayInfo, type HookDoctorReport, type IslandPreferencesPatch } from '../services/tauriApi'
 import { useConfigStore } from '../stores/configStore'
 import { isApplePlatform } from '../utils/platform'
 
@@ -40,6 +40,7 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/tauriApi')>()
   return {
     ...actual,
+    runHookDoctor: vi.fn(actual.runHookDoctor),
     isTauri: tauriMocks.isTauri,
     listDisplays: tauriMocks.listDisplays,
     repositionNotch: tauriMocks.repositionNotch,
@@ -68,7 +69,7 @@ vi.mock('@tauri-apps/api/event', async (importOriginal) => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, options?: { defaultValue?: string; message?: string; count?: number; minutes?: number }) => {
+    t: (key: string, options?: { defaultValue?: string; message?: string; time?: string; count?: number; minutes?: number }) => {
       const translations: Record<string, string> = {
         'settings.soundEvents.session-start': '会话开始',
         'settings.soundEvents.permission-request': '权限请求',
@@ -79,6 +80,7 @@ vi.mock('react-i18next', () => ({
       }
       const value = translations[key] ?? options?.defaultValue ?? key
       return value
+        .replace('{{time}}', options?.time ?? '')
         .replace('{{message}}', options?.message ?? '')
         .replace('{{count}}', String(options?.count ?? ''))
         .replace('{{minutes}}', String(options?.minutes ?? ''))
@@ -270,6 +272,39 @@ describe('settings island menu', () => {
     expect(screen.queryByText('Hook Doctor')).not.toBeInTheDocument()
     expect(screen.queryByText('Session Launcher')).not.toBeInTheDocument()
     expect(screen.queryByText('Custom CLI Hook Templates')).not.toBeInTheDocument()
+  })
+
+  it('keeps local receipts separate from configuration and refreshes them on demand', async () => {
+    const ide = 'hook-profile-cursor'
+    const cli = 'hook-profile-cursor-cli'
+    const receivedAt = Date.UTC(2026, 11, 25, 8, 30, 12)
+    const report: HookDoctorReport = {
+      generatedAt: receivedAt / 1000,
+      checks: [
+        { id: ide, label: 'Cursor', status: 'ok', detail: 'installed' },
+        { id: cli, label: 'Cursor CLI', status: 'ok', detail: 'installed' },
+        { id: 'hook-profile-codex', label: 'Codex', status: 'warn', detail: 'needs_reinstall' },
+      ],
+    }
+    vi.mocked(runHookDoctor)
+      .mockResolvedValueOnce({ ...report, localHookReceipts: { [ide]: receivedAt, [cli]: null } })
+      .mockResolvedValueOnce({ ...report, localHookReceipts: { [ide]: receivedAt, [cli]: receivedAt + 1000 } })
+    render(<IslandSection activeView="integration" />)
+    const run = screen.getByRole('button', { name: 'Run diagnostics' })
+    fireEvent.click(run)
+    const cliRow = within((await screen.findByText('Cursor CLI')).closest('.hook-doctor-check')!)
+    const ideRow = within(screen.getByText('Cursor').closest('.hook-doctor-check')!)
+    expect(ideRow.getByText('Last local Hook since launch: ' + new Date(receivedAt).toLocaleString('en'))).toBeInTheDocument()
+    expect(cliRow.getByText('INFO')).toBeInTheDocument()
+    expect(cliRow.getByText(/trigger an enabled event/)).toBeInTheDocument()
+    expect(cliRow.getByText(/hooks.json/)).toBeInTheDocument()
+    expect(screen.getByText('needs_reinstall')).toBeInTheDocument()
+    expect(screen.getAllByText(/Last local Hook/)).toHaveLength(1)
+
+    fireEvent.click(run)
+    expect(await cliRow.findByText('Last local Hook since launch: ' + new Date(receivedAt + 1000).toLocaleString('en'))).toBeInTheDocument()
+    expect(cliRow.queryByText(/hooks.json/)).not.toBeInTheDocument()
+    expect(cliRow.getByText('OK')).toBeInTheDocument()
   })
 
   it('renders Advanced without removed debug and launcher controls', async () => {
