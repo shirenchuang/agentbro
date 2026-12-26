@@ -44,9 +44,9 @@
 
 ### Try your first session
 
-1. Make sure Claude Code or Codex CLI works in your terminal. In AgentBro, open **Island → Integration** and install the hook for that CLI.
-2. Leave AgentBro running and **start a new CLI session** in a project with a README. Ask it to “Read the README and describe this project in one sentence without changing files.”
-3. Hover over the island to see the project and task status. The approval buttons in the demo only appear when the agent requests permission.
+1. Make sure Claude Code or Codex CLI works in your terminal. Select **Connect an agent** on the welcome screen or open **Island → Integration → Setup guide**. Choose your tool and follow the prompts to install its hooks. In earlier versions, install hooks directly under **Integration**.
+2. Leave AgentBro running and **start a new CLI session**. Ask the agent to “Say hello without reading files, running commands or making changes.”
+3. In the setup guide, select **Check for an event** to see when AgentBro last heard from that tool. Hover over the island to see the project and task status. Approval buttons appear when the agent requests permission.
 
 No session? Open **Island → Integration → Hook Doctor**, select **Run diagnostics**, and check the hook and local service results.
 

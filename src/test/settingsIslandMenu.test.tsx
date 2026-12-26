@@ -1,11 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { SettingsApp } from '../components/settings'
+import { FirstAgentSetup } from '../components/settings/FirstAgentSetup'
 import { PetVitalsLab } from '../components/dev/PetVitalsLab'
 import { IslandSection } from '../components/settings/sections/IslandSection'
-import { runHookDoctor, type BackendDisplayInfo, type HookDoctorReport, type IslandPreferencesPatch } from '../services/tauriApi'
+import { getAllHookStatus, installAgentHook, runHookDoctor, type BackendDisplayInfo, type HookDoctorReport, type HookStatus, type IslandPreferencesPatch } from '../services/tauriApi'
 import { useConfigStore } from '../stores/configStore'
 import { isApplePlatform } from '../utils/platform'
+import { writeClipboardText } from '../utils/clipboard'
+
+vi.mock('../utils/clipboard', () => ({ writeClipboardText: vi.fn(async () => {}) }))
 
 const tauriMocks = vi.hoisted(() => ({
   isTauri: vi.fn(() => false),
@@ -41,6 +45,8 @@ vi.mock('../services/tauriApi', async (importOriginal) => {
   return {
     ...actual,
     runHookDoctor: vi.fn(actual.runHookDoctor),
+    getAllHookStatus: vi.fn(),
+    installAgentHook: vi.fn(),
     isTauri: tauriMocks.isTauri,
     listDisplays: tauriMocks.listDisplays,
     repositionNotch: tauriMocks.repositionNotch,
@@ -104,6 +110,7 @@ describe('settings island menu', () => {
       followFocus: false,
       tipsEnabled: true,
       islandEnabled: true,
+      islandExternalEnabled: true,
       sshHosts: [],
       analyticsEnabled: false,
       analyticsConsentPromptCompleted: true,
@@ -159,6 +166,25 @@ describe('settings island menu', () => {
     expect(tauriMocks.completeFirstRunSetup).toHaveBeenCalledWith('pet')
     expect(tauriMocks.setIslandSurfaceOptions).not.toHaveBeenCalled()
     expect(tauriMocks.setAnalyticsEnabled).not.toHaveBeenCalled()
+    expect(await screen.findByText('settings.firstAgent.title')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Integration/ })).toHaveClass('active')
+    fireEvent.click(screen.getByText('settings.firstAgent.all'))
+    expect(await screen.findByText('Hook Doctor')).toBeInTheDocument()
+  })
+
+  it('lets the user save the display choice and connect later', async () => {
+    useConfigStore.setState({ analyticsConsentPromptCompleted: false })
+    render(<SettingsApp onClose={vi.fn()} />)
+    fireEvent.click(screen.getByText('settings.welcomeLater'))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(tauriMocks.completeFirstRunSetup).toHaveBeenCalledOnce()
+    expect(screen.getByText('settings.language')).toBeInTheDocument()
+    expect(screen.queryByText('settings.firstAgent.title')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('settings.island.title'))
+    fireEvent.click(screen.getByRole('button', { name: /Integration/ }))
+    fireEvent.click(await screen.findByText('settings.firstAgent.guide'))
+    expect(await screen.findByText('settings.firstAgent.title')).toBeInTheDocument()
+    expect(tauriMocks.completeFirstRunSetup).toHaveBeenCalledOnce()
   })
 
   it('keeps first-run setup open until the native save finishes', async () => {
@@ -208,6 +234,124 @@ describe('settings island menu', () => {
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'settings.welcomeTitle' })).not.toBeInTheDocument())
     expect(tauriMocks.completeFirstRunSetup.mock.calls).toEqual([['pet'], ['pet']])
     expect(useConfigStore.getState().islandSurfaceMode).toBe('pet')
+  })
+
+  describe('connecting the first agent', () => {
+    const codex: HookStatus = { name: 'codex', displayName: 'Codex', installed: true, status: 'Available' }
+    const cursor: HookStatus = { name: 'cursor', displayName: 'Cursor', installed: true, status: 'Available' }
+    const report = (receipts: Record<string, number | null>): HookDoctorReport => ({
+      checks: [], generatedAt: Date.now() / 1000, localHookReceipts: receipts,
+    })
+
+    beforeEach(() => {
+      tauriMocks.isTauri.mockReturnValue(true)
+      vi.mocked(getAllHookStatus).mockResolvedValue([codex, cursor])
+    })
+
+    it('only installs the selected tool and requires a fresh matching local event', async () => {
+      vi.mocked(getAllHookStatus).mockResolvedValueOnce([
+        { ...cursor, status: 'Unavailable' }, { ...codex, name: 'custom', isCustom: true }, { ...codex, installed: false },
+      ])
+      const old = Date.now() - 1000
+      render(<FirstAgentSetup onExit={vi.fn()} />)
+      await screen.findByText('settings.firstAgent.install')
+      expect(screen.getAllByRole('option')).toHaveLength(1)
+      expect(installAgentHook).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByText('settings.install'))
+      const verify = await screen.findByText('settings.firstAgent.verify')
+      expect(installAgentHook).toHaveBeenCalledExactlyOnceWith('codex')
+      expect(writeClipboardText).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByText('settings.firstAgent.copy'))
+      await screen.findByText('notch.chatCopy.copied')
+      expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith('settings.firstAgent.prompt')
+      expect(runHookDoctor).not.toHaveBeenCalled()
+
+      vi.mocked(runHookDoctor)
+        .mockResolvedValueOnce(report({ 'hook-profile-codex': old, 'hook-profile-cursor': Date.now() }))
+        .mockResolvedValueOnce(report({ 'hook-profile-codex': Date.now() + 1000 }))
+      fireEvent.click(verify)
+      await screen.findByText('settings.firstAgent.pending')
+      fireEvent.click(verify)
+      await screen.findByText('settings.firstAgent.success')
+      vi.mocked(getAllHookStatus).mockResolvedValueOnce([{ ...codex, installStatus: 'needs_reinstall' }])
+      fireEvent.click(screen.getByText('settings.firstAgent.rescan'))
+      await screen.findByText('settings.firstAgent.repair')
+      expect(screen.queryByText('settings.firstAgent.success')).not.toBeInTheDocument()
+      const beforeReinstall = Date.now()
+      fireEvent.click(screen.getByText('settings.reinstall'))
+      vi.mocked(runHookDoctor).mockResolvedValueOnce(report({ 'hook-profile-codex': beforeReinstall }))
+      fireEvent.click(await screen.findByText('settings.firstAgent.verify'))
+      await screen.findByText('settings.firstAgent.pending')
+      expect(installAgentHook).toHaveBeenCalledTimes(2)
+    })
+
+    it('discards a delayed check after switching agents and distinguishes missing evidence from a failed check', async () => {
+      let resolve!: (value: HookDoctorReport) => void
+      vi.mocked(runHookDoctor)
+        .mockReturnValueOnce(new Promise((done) => { resolve = done }))
+        .mockResolvedValueOnce(report({ 'hook-profile-codex': Date.now(), 'hook-profile-cursor': null }))
+        .mockResolvedValueOnce(report({}))
+      render(<FirstAgentSetup onExit={vi.fn()} />)
+      fireEvent.click(await screen.findByText('settings.firstAgent.verify'))
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'cursor' } })
+      await act(async () => resolve(report({ 'hook-profile-codex': Date.now() })))
+      expect(screen.queryByText('settings.firstAgent.success')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByText('settings.firstAgent.verify'))
+      await screen.findByText('settings.firstAgent.pending')
+      fireEvent.click(screen.getByText('settings.firstAgent.verify'))
+      await screen.findByText('settings.firstAgent.unavailable')
+    })
+
+    it('ignores receipts from before this visit and explains shared Cursor configuration', async () => {
+      vi.mocked(getAllHookStatus).mockResolvedValueOnce([{ ...cursor, name: 'cursor-cli', displayName: 'Cursor CLI' }])
+      vi.mocked(runHookDoctor).mockResolvedValueOnce(report({
+        'hook-profile-cursor': Date.now(), 'hook-profile-cursor-cli': Date.now() - 1000,
+      }))
+      render(<FirstAgentSetup onExit={vi.fn()} />)
+      fireEvent.click(await screen.findByText('settings.firstAgent.verify'))
+      await screen.findByText('settings.firstAgent.pending')
+      expect(screen.getByRole('status')).toHaveTextContent('settings.hookDoctorCursorCliSource')
+      expect(screen.queryByText('settings.firstAgent.success')).not.toBeInTheDocument()
+    })
+
+    it('requires a fresh scan if a successful installation cannot be confirmed', async () => {
+      vi.mocked(getAllHookStatus)
+        .mockResolvedValueOnce([{ ...codex, installed: false }])
+        .mockRejectedValueOnce('Scan failed')
+      render(<FirstAgentSetup onExit={vi.fn()} />)
+      fireEvent.click(await screen.findByText('settings.install'))
+      expect(await screen.findByRole('alert')).toHaveTextContent('Scan failed')
+      expect(screen.queryByText('settings.install')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByText('settings.firstAgent.rescan'))
+      await screen.findByText('settings.firstAgent.verify')
+      expect(installAgentHook).toHaveBeenCalledOnce()
+    })
+
+    it('keeps the current agent when installation fails and supports a retry', async () => {
+      vi.mocked(getAllHookStatus).mockResolvedValueOnce([{ ...codex, installed: false }])
+      vi.mocked(installAgentHook).mockRejectedValueOnce('No write access')
+      render(<FirstAgentSetup onExit={vi.fn()} />)
+      fireEvent.click(await screen.findByText('settings.install'))
+      expect(await screen.findByRole('alert')).toHaveTextContent('No write access')
+      expect(runHookDoctor).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByText('settings.install'))
+      await screen.findByText('settings.firstAgent.verify')
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
+    it('handles disabled tracking, an empty scan and broken settings without installing anything', async () => {
+      useConfigStore.setState({ islandExternalEnabled: false })
+      vi.mocked(getAllHookStatus)
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ ...codex, installStatus: 'settings_corrupted', configPath: '~/.codex/config.toml' }])
+      render(<FirstAgentSetup onExit={vi.fn()} />)
+      expect(getAllHookStatus).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByText('settings.firstAgent.enable'))
+      await screen.findByText('settings.firstAgent.empty')
+      fireEvent.click(screen.getByText('settings.firstAgent.rescan'))
+      expect(await screen.findByRole('alert')).toHaveTextContent('~/.codex/config.toml')
+      expect(installAgentHook).not.toHaveBeenCalled()
+    })
   })
 
   it('keeps SSH server management out of the Dynamic Island menu', async () => {

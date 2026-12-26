@@ -517,9 +517,10 @@ function WebhookProviderSection({
 
 interface IslandSectionProps {
   activeView: IslandSettingsView
+  onConnectAgent?: () => void
 }
 
-export function IslandSection({ activeView }: IslandSectionProps) {
+export function IslandSection({ activeView, onConnectAgent }: IslandSectionProps) {
   const { t } = useTranslation()
 
   if (activeView === 'market') {
@@ -531,7 +532,7 @@ export function IslandSection({ activeView }: IslandSectionProps) {
       {activeView === 'overview' && <OverviewTab />}
       {activeView === 'display' && <DisplayTab />}
       {activeView === 'behavior' && <BehaviorTab />}
-      {activeView === 'integration' && <IntegrationTab />}
+      {activeView === 'integration' && <IntegrationTab onConnectAgent={onConnectAgent} />}
       {activeView === 'notify' && <SoundTab />}
       {activeView === 'keys' && <ShortcutsTab />}
       {activeView === 'advanced' && <AdvancedTab />}
@@ -1899,7 +1900,7 @@ function ShortcutsTab() {
 }
 
 // ── Integration Tab ──
-function IntegrationTab() {
+function IntegrationTab({ onConnectAgent }: { onConnectAgent?: () => void }) {
   const { t, i18n } = useTranslation()
   const config = useConfigStore()
   const petRegistry = usePetStore((s) => s.registry)
@@ -2262,9 +2263,16 @@ function IntegrationTab() {
 
       <SettingGroup
         actions={(
-          <button className="settings-mini-button" disabled={hookDoctorBusy} onClick={runDoctor} type="button">
-            {hookDoctorBusy ? t('settings.running', { defaultValue: 'Running...' }) : t('settings.runDiagnostics', { defaultValue: 'Run diagnostics' })}
-          </button>
+          <>
+            {onConnectAgent && (
+              <button className="settings-mini-button" onClick={onConnectAgent} type="button">
+                {t('settings.firstAgent.guide')}
+              </button>
+            )}
+            <button className="settings-mini-button" disabled={hookDoctorBusy} onClick={runDoctor} type="button">
+              {hookDoctorBusy ? t('settings.running', { defaultValue: 'Running...' }) : t('settings.runDiagnostics', { defaultValue: 'Run diagnostics' })}
+            </button>
+          </>
         )}
         label={t('settings.hookDoctor', { defaultValue: 'Hook Doctor' })}
       >
