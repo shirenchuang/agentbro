@@ -7,10 +7,11 @@ import { useConfigStore } from '../../../stores/configStore'
 import { selectSessionList, useSessionStore } from '../../../stores/sessionStore'
 import { getSessionAppLabel, getSessionTerminalLabel, isSessionPastDisplayTimeout, timestampToMs } from '../../../utils/sessionDisplay'
 import { isComposingKey } from '../../../utils/keyboardShortcuts'
+import { primaryModifierName } from '../../../utils/platform'
 import { formatDurationShort } from '../../../utils/time'
 import { formatTokens } from '../../../utils/tokens'
 import { PlatformIcon } from '../../platform/PlatformIcon'
-import { boardItem, lanes, nextReview, reviewTargets, type BoardItem, type BoardSelection, type ReviewQueue } from './taskBoard'
+import { boardItem, lanes, matchesBoardSearch, nextReview, reviewTargets, type BoardItem, type BoardSelection, type ReviewQueue } from './taskBoard'
 import { TaskBoardConversation } from './TaskBoardConversation'
 import { TaskBoardReply } from './TaskBoardReply'
 import './TaskBoardSection.css'
@@ -26,6 +27,7 @@ const paths = {
   branch: 'M4 3v10q0 3 3 3h5M4 6h8m4 0a2 2 0 1 1-4 0 2 2 0 0 1 4 0m0 10a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
   conversation: 'M4 3h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-5 3v-3a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2Zm2 4h8m-8 4h5',
   close: 'm5 5 10 10M5 15 15 5',
+  search: 'M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM12.5 12.5 17 17',
 }
 
 function Icon({ name }: { name: keyof typeof paths }) {
@@ -50,6 +52,11 @@ function projectOptions(items: BoardItem[]) {
   }).sort((a, b) => a[1].localeCompare(b[1])))
 }
 
+function isFindShortcut(event: KeyboardEvent) {
+  return !event.defaultPrevented && !isComposingKey(event) && (event.metaKey || event.ctrlKey)
+    && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f'
+}
+
 export function TaskBoardSection() {
   const { t } = useTranslation()
   const [sync, setSync] = useState<SessionSyncStatus>(() => isTauri() ? 'loading' : 'manual')
@@ -59,7 +66,20 @@ export function TaskBoardSection() {
   const [project, setProject] = useState('')
   const [agent, setAgent] = useState('')
   const [focus, setFocus] = useState(false)
+  const [query, setQuery] = useState('')
+  const search = useRef<HTMLInputElement>(null)
   const [selected, setSelected] = useState<BoardSelection | null>(null)
+  useEffect(() => {
+    if (selected) return
+    const find = (event: KeyboardEvent) => {
+      if (!isFindShortcut(event) || !search.current || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      search.current.focus()
+      search.current.select()
+    }
+    window.addEventListener('keydown', find)
+    return () => window.removeEventListener('keydown', find)
+  }, [selected])
   const [receipt, setReceipt] = useState<{ label: string } | null>(null)
   useEffect(() => {
     if (!receipt) return
@@ -84,8 +104,11 @@ export function TaskBoardSection() {
   const agents = [...new Set(items.map(item => item.agent))].sort()
   if (project && !projects.has(project)) setProject('')
   if (agent && !agents.includes(agent)) setAgent('')
-  const matching = items.filter(item => (!project || item.projectId === project) && (!agent || item.agent === agent))
-  const visible = focus ? matching.filter(item => item.lane === 'attention') : matching
+  const terms = query.normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean)
+  const matches = (item: BoardItem) => (!project || item.projectId === project)
+    && (!agent || item.agent === agent) && (!focus || item.lane === 'attention')
+    && matchesBoardSearch(item, terms)
+  const visible = items.filter(matches)
   const targets = reviewTargets(visible)
   const startReview = () => {
     if (!targets.length) return
@@ -95,7 +118,7 @@ export function TaskBoardSection() {
   const detail = items.find(item => item.session.id === selected?.id)
   const openDetails = (item: BoardItem) => setSelected({ id: item.session.id, requestKey: item.request?.key })
   if (selected && !detail) setSelected(selected.queue ? nextReview(selected.queue, visible, false) : null)
-  const filtered = Boolean(project || agent || focus)
+  const filtered = Boolean(project || agent || focus || terms.length)
 
   const jump = async (id: string) => {
     if (jumping) return
@@ -118,7 +141,7 @@ export function TaskBoardSection() {
 
   const finishReview = (submitted: boolean) => {
     if (selected?.queue) {
-      const live = useSessionStore.getState().sessionList.map(boardItem)
+      const live = useSessionStore.getState().sessionList.map(boardItem).filter(matches)
       const next = nextReview(selected.queue, live, submitted)
       if (next) {
         setSelected(next)
@@ -130,6 +153,7 @@ export function TaskBoardSection() {
   }
 
   const reset = () => {
+    setQuery('')
     setProject('')
     setAgent('')
     setFocus(false)
@@ -140,7 +164,7 @@ export function TaskBoardSection() {
       <header className="task-board__heading">
         <div>
           <h2 id="task-board-title">{t('taskBoard.title')}</h2>
-          <p>{t('taskBoard.summary', { total: visible.length, agents: new Set(visible.map(item => item.agent)).size, projects: new Set(visible.map(item => item.projectId)).size })}</p>
+          <p aria-live="polite">{t('taskBoard.summary', { total: visible.length, agents: new Set(visible.map(item => item.agent)).size, projects: new Set(visible.map(item => item.projectId)).size })}</p>
         </div>
         <div className="task-board__sync">
           <span role="status" data-sync={sync}>{t(`taskBoard.sync.${sync}`)}</span>
@@ -156,6 +180,28 @@ export function TaskBoardSection() {
       {items.length > 0 ? (
         <>
           <div className="task-board__filters">
+            <div className="task-board__search">
+              <Icon name="search" />
+              <input ref={search} type="search" autoComplete="off" autoCorrect="off" spellCheck={false}
+                aria-label={t('taskBoard.search')} aria-keyshortcuts="Meta+f Control+f"
+                placeholder={t('taskBoard.searchPlaceholder')} value={query}
+                onChange={event => setQuery(event.target.value)}
+                onKeyDown={event => {
+                  if (event.key !== 'Escape' || !query || isComposingKey(event.nativeEvent)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setQuery('')
+                }} />
+              {query ? (
+                <button type="button" aria-label={t('notch.sessionSearch.clear')}
+                  onClick={() => {
+                    setQuery('')
+                    search.current?.focus()
+                  }}>
+                  <Icon name="close" />
+                </button>
+              ) : <kbd aria-hidden="true">{primaryModifierName()}+F</kbd>}
+            </div>
             <select value={project} aria-label={t('taskBoard.project')} onChange={e => setProject(e.target.value)}>
               <option value="">{t('taskBoard.allProjects')}</option>
               {[...projects].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -196,7 +242,7 @@ export function TaskBoardSection() {
                 )
               })}
             </div>
-          ) : <p className="task-board__empty">{t(focus ? 'taskBoard.clear' : 'taskBoard.noMatches')}</p>}
+          ) : <p className="task-board__empty">{t(focus && !terms.length ? 'taskBoard.clear' : 'taskBoard.noMatches')}</p>}
         </>
       ) : sync !== 'error' && sync !== 'loading' && <p className="task-board__empty">{t('taskBoard.empty')}</p>}
       {detail && selected && (
@@ -343,8 +389,7 @@ function TaskDetails({ item, requestKey, canReply, onClose, onReview, queue, onF
     <dialog className="task-details" data-review={Boolean(request)} ref={dialog} aria-labelledby="task-details-title"
       data-conversation={conversation}
       onKeyDownCapture={event => {
-        if (event.defaultPrevented || isComposingKey(event.nativeEvent)) return
-        if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        if (isFindShortcut(event.nativeEvent)) {
           event.preventDefault()
           openConversation()
         }

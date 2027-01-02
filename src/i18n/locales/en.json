@@ -166,6 +166,8 @@
     "skipInterview": "Skip interview"
   },
   "taskBoard": {
+    "search": "Search tasks",
+    "searchPlaceholder": "Task, project or tool",
     "title": "Task board",
     "summary": "Sessions {{total}} · Agent types {{agents}} · Projects {{projects}}",
     "refresh": "Refresh sessions",

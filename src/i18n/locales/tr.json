@@ -166,6 +166,8 @@
     "skipInterview": "Görüşmeyi atla"
   },
   "taskBoard": {
+    "search": "Görevleri ara",
+    "searchPlaceholder": "Görev, proje veya araç",
     "title": "Görev panosu",
     "summary": "{{total}} oturum · {{agents}} ajan türü · {{projects}} proje",
     "refresh": "Oturumları yenile",
