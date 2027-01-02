@@ -167,6 +167,8 @@
     "skipInterview": "인터뷰 건너뛰기"
   },
   "taskBoard": {
+    "search": "작업 검색",
+    "searchPlaceholder": "작업, 프로젝트 또는 도구",
     "title": "작업 보드",
     "summary": "세션 {{total}}개 · 에이전트 {{agents}}종 · 프로젝트 {{projects}}개",
     "refresh": "세션 새로고침",

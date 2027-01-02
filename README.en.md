@@ -107,13 +107,15 @@ https://github.com/user-attachments/assets/374d6e53-c126-41be-a593-4e5f63485602
 
 Open **Settings → Task board** to see which sessions need attention, are running, have finished or are idle. Filter by project and agent, or select **Needs attention only** to find pending approvals, plans, questions, errors and interruptions.
 
+Press `⌘F` or `Ctrl+F` to search the board. Type `checkout Bash` to find cards matching both words, such as a checkout task requesting permission to use Bash. Search covers titles, projects, paths, remote hosts, agents, task and tool names, pending questions and plan titles. Press `Esc` in the search box to clear the words and keep your other filters. Inside a card, the same find shortcut searches that conversation.
+
 Each visible session has one card that moves as its status changes. Open a card to inspect the tasks, subagents and tools reported by the agent. Use the arrow in the upper right to return to the original window. The board follows the island’s session visibility rules and works with network monitoring off.
 
 <img src="docs/assets/screenshots/task-board.png" alt="Example task board showing nine sessions across five agents grouped by status" width="100%" />
 
 **Handle requests on the board.** Select **Review request** to inspect the tool and its arguments before choosing **Allow Once** or **Deny**. Select **Answer question** to choose options, type a reply or submit a set of answers together. You can also approve a plan under the existing permission settings or send feedback to request changes.
 
-**Review a queue.** When at least two requests in the current view can be handled on the board, select **Review queue** to work through them in order. Each submission applies to one request and opens the next. Choose **Skip for now** to leave a request pending or press `Esc` to exit. New and replacement requests stay on the board for later. The queue skips requests that have already ended.
+**Review a queue.** When at least two requests in the current view can be handled on the board, select **Review queue** to work through them in order. Each submission applies to one request and opens the next. Choose **Skip for now** to leave a request pending or press `Esc` to exit. New and replacement requests stay on the board for later. The queue skips upcoming requests that have ended or no longer match your filters.
 
 Cards marked **Draft** keep your choices, text and plan feedback while you switch tasks. Use **Clear draft** to start over. Drafts stay in memory until the request ends or you close the settings window.
 

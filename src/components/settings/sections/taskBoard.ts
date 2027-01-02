@@ -85,6 +85,20 @@ export function boardItem(session: SessionState) {
 
 export type BoardItem = ReturnType<typeof boardItem>
 
+export function matchesBoardSearch(item: BoardItem, terms: string[]) {
+  if (!terms.length) return true
+  const { session, label, project, agent, source, tasks, activeTools } = item
+  const question = session.pendingQuestion
+  const fields = [
+    label, project, session.cwd, agent, session.agentType, source, session.planTitle,
+    session.pendingPermission?.toolName, session.lastToolName, question?.header, question?.question,
+    ...tasks.map(task => task.name),
+    ...activeTools.map(tool => tool.toolName),
+    ...(question?.questions ?? []).flatMap(prompt => [prompt.header, prompt.question]),
+  ].join(' ').normalize('NFKC').toLowerCase()
+  return terms.every(term => fields.includes(term))
+}
+
 type ReviewTarget = { id: string; requestKey: string; projectId: string; agent: string }
 
 export interface ReviewQueue {

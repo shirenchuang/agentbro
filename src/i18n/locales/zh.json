@@ -166,6 +166,8 @@
     "skipInterview": "跳过访谈"
   },
   "taskBoard": {
+    "search": "搜索任务",
+    "searchPlaceholder": "任务、项目或工具",
     "title": "任务看板",
     "summary": "{{total}} 个会话 · {{agents}} 种 Agent · {{projects}} 个项目",
     "refresh": "刷新会话",

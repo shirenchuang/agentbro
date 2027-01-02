@@ -77,6 +77,7 @@
 }
 
 .task-board__filters select,
+.task-board__search,
 .task-board__filters .task-board__focus {
   min-width: 0;
   max-width: min(208px, 100%);
@@ -89,6 +90,39 @@
 }
 
 .task-board__filters select { text-overflow: ellipsis; }
+
+.task-board__search {
+  display: flex;
+  flex: 1 1 232px;
+  max-width: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--board-muted);
+  font-weight: 400;
+}
+
+.task-board__search:focus-within {
+  border-color: var(--settings-accent-strong);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--settings-accent-strong) 16%, transparent);
+}
+
+.task-board__search input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--board-ink);
+  font: inherit;
+}
+
+.task-board__search input::placeholder { color: var(--board-muted); }
+.task-board__search input::-webkit-search-cancel-button { display: none; }
+.task-board__search button { padding: 5px; margin-right: -6px; }
+.task-board__search button:hover { color: var(--board-ink); }
+.task-board__search kbd { font: inherit; font-size: 11px; }
+
 .task-board__filters .task-board__focus { gap: 6px; }
 .task-board__focus[aria-pressed="true"] { color: #9c4a06; border-color: #f0c188; background: #fff4e1; }
 .task-board__filters .task-board__reset { color: var(--settings-accent-strong); padding: 6px; }
@@ -284,10 +318,12 @@
 .task-details footer button { flex: none; border-radius: 8px; padding: 8px 12px; background: var(--settings-accent-strong); color: #fff; }
 
 @container (max-width: 925px) {
+  .task-board__search { flex-basis: 100%; }
   .task-board__lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @container (max-width: 480px) {
+  .task-board__filters .task-board__start { flex-basis: 100%; justify-content: center; }
   .task-board__lanes { grid-template-columns: minmax(0, 1fr); }
 }
 

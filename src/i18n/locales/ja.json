@@ -167,6 +167,8 @@
     "skipInterview": "インタビューをスキップ"
   },
   "taskBoard": {
+    "search": "タスクを検索",
+    "searchPlaceholder": "タスク、プロジェクト、ツール",
     "title": "タスクボード",
     "summary": "セッション {{total}} 件 · エージェント {{agents}} 種類 · プロジェクト {{projects}} 件",
     "refresh": "セッションを更新",
